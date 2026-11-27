@@ -10,7 +10,29 @@ import (
 	"strings"
 
 	"github.com/RainLib/open-review-platform/internal/domain"
+	"github.com/google/uuid"
 )
+
+type agentCriterionReviewReader interface {
+	AgentCriterionReviewForJob(context.Context, domain.ReviewJob) (*domain.AgentCriterionReviewSummary, error)
+}
+
+func (p *HTTPPublisher) completedReviewContext(ctx context.Context, job domain.ReviewJob, token string) ReviewContext {
+	review := p.loadReviewContext(ctx, job, token)
+	reader, ok := p.snapshots.(agentCriterionReviewReader)
+	if !ok || !strings.HasPrefix(job.HeadRef, "agent/") {
+		return review
+	}
+	summary, err := reader.AgentCriterionReviewForJob(ctx, job)
+	if err != nil || summary == nil {
+		return review // Optional evidence never changes the technical review verdict.
+	}
+	review.AgentCriterionReview = summary
+	if base, ok := parseConsoleLinkBase(p.consoleURL); ok && summary.TaskID != uuid.Nil && job.TenantSlug != "" {
+		review.ConsoleAgentWorkURL = consoleRouteURL(base, job.TenantSlug, "/agent-work")
+	}
+	return review
+}
 
 // loadReviewContext keeps provider API shapes out of report rendering. Failure
 // to load descriptive metadata never changes the code-review result; callers

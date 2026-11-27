@@ -1458,6 +1458,7 @@ export type AgentTaskAcceptance = {
  decision_reason?: string;
  recovery_reason?: string;
  verification_criteria?: {criterion:string;status:"passed"|"failed";evidence:string}[];
+  criterion_review?: { criterion: string; status: "passed" | "failed" | "missing_evidence"; evidence?: string }[];
   remediation_task_id?: string;
   can_decide: boolean;
   evidence?: string[];

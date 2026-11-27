@@ -90,6 +90,9 @@ func (p Processor) recoverPublication(ctx context.Context, backend publicationRe
 func (p Processor) readDraft(ctx context.Context, target store.AgentWorkflowTarget) (domain.InboundEvent, string, string, error) {
 	job := target.Job
 	event := domain.InboundEvent{Provider: job.Provider, APIBaseURL: job.APIBaseURL, InstallationExternalID: job.InstallationExternalID, Repository: job.Repository, ReviewNumber: job.ReviewNumber, DeliveryID: "agent-rereview:" + target.Attempt.ID.String() + ":" + target.Acceptance.HeadSHA, EventName: "agent_delivery", Payload: json.RawMessage(`{}`), ReceivedAt: time.Now().UTC(), TriggerKind: "manual", ActorKind: "system", ActorSubject: target.Task.RequestedBy}
+	if job.ReviewNumber < 1 || job.ReviewNumber != target.Attempt.PullRequestNumber {
+		return event, "", "", fmt.Errorf("invalid review identity")
+	}
 	base, err := url.Parse(strings.TrimSuffix(job.APIBaseURL, "/"))
 	if err != nil || base.Host == "" || base.User != nil || base.RawQuery != "" || base.Fragment != "" || (base.Scheme != "https" && !(p.AllowHTTP && base.Scheme == "http")) || job.CredentialRef == "" || p.Resolver == nil {
 		return event, "", "", fmt.Errorf("provider origin or credential unavailable")
@@ -196,6 +199,9 @@ func (p Processor) readDraft(ctx context.Context, target store.AgentWorkflowTarg
 		}
 		if json.Unmarshal(raw, &result) != nil || result.IID != job.ReviewNumber || result.SourceBranch != target.Task.ExecutionBranch || result.SourceProjectID == 0 || result.SourceProjectID != result.TargetProjectID || result.TargetBranch != job.BaseRef {
 			return event, "", "", fmt.Errorf("Draft identity changed")
+		}
+		if result.SHA != result.DiffRefs.HeadSHA {
+			return event, "", "", fmt.Errorf("Draft diff and current head do not match")
 		}
 		event.HeadSHA, event.HeadRef, event.BaseSHA, event.BaseRef, event.IsDraft = result.SHA, result.SourceBranch, result.DiffRefs.BaseSHA, result.TargetBranch, result.Draft
 		draftURL = result.WebURL

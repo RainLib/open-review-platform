@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -16,10 +17,11 @@ import (
 
 func TestAgentWorkflowPlansDeliveryRereviewAndRequirementAcceptance(t *testing.T) {
 	for _, origin := range []string{"issue", "campaign"} {
-		t.Run(origin, func(t *testing.T) { agentWorkflowClosureFixture(t, origin) })
+		t.Run("github/"+origin, func(t *testing.T) { agentWorkflowClosureFixture(t, origin, domain.ProviderGitHub) })
 	}
+	t.Run("gitlab/issue", func(t *testing.T) { agentWorkflowClosureFixture(t, "issue", domain.ProviderGitLab) })
 }
-func agentWorkflowClosureFixture(t *testing.T, origin string) {
+func agentWorkflowClosureFixture(t *testing.T, origin string, provider domain.Provider) {
 	if os.Getenv("OPEN_REVIEW_TEST_DATABASE_URL") == "" || os.Getenv("OPEN_REVIEW_TEST_ISOLATED_DATABASE") != "true" {
 		t.Skip("requires an isolated PostgreSQL database")
 	}
@@ -37,11 +39,15 @@ func agentWorkflowClosureFixture(t *testing.T, origin string) {
 			t.Fatal(err)
 		}
 	}
+	apiBase, draftURL, cloneURL, checkKind := "https://api.github.com", "https://github.com/team/repo/pull/19", "https://github.com/team/repo.git", "check_run"
+	if provider == domain.ProviderGitLab {
+		apiBase, draftURL, cloneURL, checkKind = "https://gitlab.example/api/v4", "https://gitlab.example/team/repo/-/merge_requests/19", "https://gitlab.example/team/repo.git", "job"
+	}
 	exec(`INSERT INTO tenants(id,slug,name) VALUES($1,$2,'Workflow fixture')`, tenant, slug)
 	exec(`INSERT INTO memberships(tenant_id,subject,role,active) VALUES($1,'owner','owner',true),($1,'reviewer','reviewer',true),($1,'campaign-author','admin',true)`, tenant)
-	exec(`INSERT INTO provider_installations(id,tenant_id,provider,external_id,repository_scope,api_base_url,credential_ref,verification_state) VALUES($1,$2,'github',$3,'team/repo','https://api.github.com','fixture','verified')`, installation, tenant, installation.String())
+	exec(`INSERT INTO provider_installations(id,tenant_id,provider,external_id,repository_scope,api_base_url,credential_ref,verification_state) VALUES($1,$2,$3,$4,'team/repo',$5,'fixture','verified')`, installation, tenant, provider, installation.String(), apiBase)
 	workflow := domain.AgentWorkflowPolicy{Enabled: true, RequireCriterionEvidence: true, MaxRepairCycles: 2, MaxTaskAttempts: 3, RequiredChecks: []string{"CI / tests"}}
-	policyInput := domain.AgentTaskPolicyInput{Provider: domain.ProviderGitHub, APIBaseURL: "https://api.github.com", Repository: "team/repo", Mode: "manual", DecisionBackend: "deterministic", Workflow: &workflow, MaxFeedbackCycles: 2}
+	policyInput := domain.AgentTaskPolicyInput{Provider: provider, APIBaseURL: apiBase, Repository: "team/repo", Mode: "manual", DecisionBackend: "deterministic", Workflow: &workflow, MaxFeedbackCycles: 2}
 	policy, err := s.SaveAgentTaskPolicy(ctx, "owner", slug, policyInput)
 	if err != nil {
 		t.Fatal(err)
@@ -149,7 +155,7 @@ func agentWorkflowClosureFixture(t *testing.T, origin string) {
 	if err = s.ClaimAgentTaskAdapterStart(ctx, attempt.ID, jobID); err != nil {
 		t.Fatal(err)
 	}
-	event := domain.AgentTaskAdapterEvent{AttemptID: attempt.ID, AdapterJobID: jobID, DeliveryID: "fixture-completed-" + attempt.ID.String(), Kind: "completed", Summary: "Fixture delivery", BranchName: task.ExecutionBranch, HeadSHA: strings.Repeat("b", 40), PullRequestNumber: 19, PullRequestURL: "https://github.com/team/repo/pull/19", PatchSHA256: strings.Repeat("c", 64), ChangedFileCount: 1, DiffBytes: 123}
+	event := domain.AgentTaskAdapterEvent{AttemptID: attempt.ID, AdapterJobID: jobID, DeliveryID: "fixture-completed-" + attempt.ID.String(), Kind: "completed", Summary: "Fixture delivery", BranchName: task.ExecutionBranch, HeadSHA: strings.Repeat("b", 40), PullRequestNumber: 19, PullRequestURL: draftURL, PatchSHA256: strings.Repeat("c", 64), ChangedFileCount: 1, DiffBytes: 123}
 	if _, _, err = s.RecordAgentTaskAdapterEvent(ctx, event, time.Minute); !errors.Is(err, ErrInvalidAgentTask) {
 		t.Fatalf("unverified delivery allowed: %v", err)
 	}
@@ -190,16 +196,16 @@ func agentWorkflowClosureFixture(t *testing.T, origin string) {
 	if err = s.FinishAgentWorkflowObservation(ctx, "wrong-monitor", *target, event.HeadSHA, "open"); !errors.Is(err, ErrAgentTaskClaimLost) {
 		t.Fatalf("foreign worker overwrote delivery: %v", err)
 	}
-	reviewEvent := domain.InboundEvent{Provider: task.Provider, APIBaseURL: task.APIBaseURL, InstallationExternalID: installation.String(), Repository: task.Repository, ReviewNumber: 19, CloneURL: "https://github.com/team/repo.git", HeadRef: task.ExecutionBranch, HeadSHA: event.HeadSHA, BaseRef: "main", BaseSHA: snapshot.BaseSHA, DeliveryID: "fixture-rereview-" + task.ID.String(), EventName: "agent_delivery", Payload: json.RawMessage(`{}`), ReceivedAt: time.Now(), TriggerKind: "manual", ActorKind: "system", ActorSubject: "reviewer", IsDraft: true}
+	reviewEvent := domain.InboundEvent{Provider: task.Provider, APIBaseURL: task.APIBaseURL, InstallationExternalID: installation.String(), Repository: task.Repository, ReviewNumber: 19, CloneURL: cloneURL, HeadRef: task.ExecutionBranch, HeadSHA: event.HeadSHA, BaseRef: "main", BaseSHA: snapshot.BaseSHA, DeliveryID: "fixture-rereview-" + task.ID.String(), EventName: "agent_delivery", Payload: json.RawMessage(`{}`), ReceivedAt: time.Now(), TriggerKind: "manual", ActorKind: "system", ActorSubject: "reviewer", IsDraft: true}
 	if err = s.EnsureAgentRereview(ctx, *target, reviewEvent); err != nil {
 		t.Fatal(err)
 	}
 	if err = s.EnsureAgentRereview(ctx, *target, reviewEvent); err != nil {
 		t.Fatal(err)
 	}
-	var runID uuid.UUID
+	var runID, reviewJobID uuid.UUID
 	var runs int
-	if err = s.pool.QueryRow(ctx, `SELECT count(*),min(r.id::text)::uuid FROM review_runs r JOIN review_jobs j ON j.id=r.legacy_job_id WHERE j.installation_id=$1 AND j.head_sha=$2`, installation, event.HeadSHA).Scan(&runs, &runID); err != nil || runs != 1 {
+	if err = s.pool.QueryRow(ctx, `SELECT count(*),min(r.id::text)::uuid,min(j.id::text)::uuid FROM review_runs r JOIN review_jobs j ON j.id=r.legacy_job_id WHERE j.installation_id=$1 AND j.head_sha=$2`, installation, event.HeadSHA).Scan(&runs, &runID, &reviewJobID); err != nil || runs != 1 {
 		t.Fatalf("rereview idempotency: %d %v", runs, err)
 	}
 	exec(`UPDATE review_runs SET state='completed',finished_at=now() WHERE id=$1`, runID)
@@ -224,7 +230,6 @@ func agentWorkflowClosureFixture(t *testing.T, origin string) {
 	if a.State != "reviewing" {
 		t.Fatalf("missing CI inferred as acceptance: %s", a.State)
 	}
-	exec(`INSERT INTO review_provider_check_observations(run_id,head_sha,state,checks,observed_at) VALUES($1,$2,'observed','[{"name":"CI / tests","state":"success","origin":"independent"}]',now()) ON CONFLICT(run_id) DO UPDATE SET state='observed',checks=EXCLUDED.checks,observed_at=now()`, runID, event.HeadSHA)
 	lease := func() {
 		t.Helper()
 		exec(`UPDATE agent_task_acceptances SET poll_after=now()-interval '1 second' WHERE task_id=$1`, task.ID)
@@ -234,14 +239,35 @@ func agentWorkflowClosureFixture(t *testing.T, origin string) {
 			t.Fatal(err)
 		}
 	}
-	exec(`UPDATE review_provider_check_observations SET state='queued',error_code='github_commit_status_read_forbidden' WHERE run_id=$1`, runID)
-	lease()
-	observe(event.HeadSHA, "open")
-	a = acceptance("owner")
-	if a.State != "needs_attention" || a.CanDecide || !strings.Contains(a.Reason, "Commit statuses read permission") {
-		t.Fatalf("missing provider permission inferred acceptance or hid recovery: %+v", a)
+	ci := domain.ProviderCheck{Kind: checkKind, Name: "CI / tests", State: "success", Origin: "independent", ReviewNumber: reviewEvent.ReviewNumber}
+	writeCI := func(sha string, check domain.ProviderCheck) {
+		exec(`INSERT INTO review_provider_check_observations(run_id,head_sha,state,checks,observed_at) VALUES($1,$2,'observed',$3,now()) ON CONFLICT(run_id) DO UPDATE SET head_sha=EXCLUDED.head_sha,state='observed',checks=EXCLUDED.checks,observed_at=now(),error_code=''`, runID, sha, []domain.ProviderCheck{check})
 	}
-	exec(`UPDATE review_provider_check_observations SET state='observed',error_code='' WHERE run_id=$1`, runID)
+	otherCI, ownStatus := ci, ci
+	otherCI.ReviewNumber++
+	ownStatus.Name = domain.OpenReviewAnalysisCheckName
+	for _, wrong := range []struct {
+		sha   string
+		check domain.ProviderCheck
+	}{{strings.Repeat("a", 40), ci}, {event.HeadSHA, otherCI}, {event.HeadSHA, ownStatus}} {
+		writeCI(wrong.sha, wrong.check)
+		lease()
+		observe(event.HeadSHA, "open")
+		if a = acceptance("owner"); a.State != "reviewing" || a.Decision != "" {
+			t.Fatalf("wrong SHA, wrong review, or own status counted as independent CI: %+v", a)
+		}
+	}
+	writeCI(event.HeadSHA, ci)
+	if provider == domain.ProviderGitHub {
+		exec(`UPDATE review_provider_check_observations SET state='queued',error_code='github_commit_status_read_forbidden' WHERE run_id=$1`, runID)
+		lease()
+		observe(event.HeadSHA, "open")
+		a = acceptance("owner")
+		if a.State != "needs_attention" || a.CanDecide || !strings.Contains(a.Reason, "Commit statuses read permission") {
+			t.Fatalf("missing provider permission inferred acceptance or hid recovery: %+v", a)
+		}
+		writeCI(event.HeadSHA, ci)
+	}
 	lease()
 	observe(event.HeadSHA, "open")
 	a = acceptance("owner")
@@ -249,6 +275,55 @@ func agentWorkflowClosureFixture(t *testing.T, origin string) {
 		t.Fatalf("acceptance permissions/state: %+v", a)
 	}
 	decision := domain.AgentTaskAcceptanceInput{Revision: a.Revision, HeadSHA: a.HeadSHA, Decision: "accepted", Evidence: []string{"Retry test passed", "Failure visible in regression fixture"}, Reason: "Every criterion verified at this commit"}
+	reviewJob := target.Job
+	reviewJob.ID, reviewJob.HeadRef, reviewJob.BaseSHA = reviewJobID, reviewEvent.HeadRef, reviewEvent.BaseSHA
+	assertReview := func(want []string) {
+		t.Helper()
+		summary, err := s.AgentCriterionReviewForJob(ctx, reviewJob)
+		if err != nil || summary == nil || summary.TaskID != task.ID || !slices.Equal(summary.Results, want) {
+			t.Fatalf("provider criterion projection = %+v, err=%v", summary, err)
+		}
+		rows := acceptance("reviewer").CriterionReview
+		if len(rows) != len(want) {
+			t.Fatalf("task criterion projection = %+v", rows)
+		}
+		for i, row := range rows {
+			if row.Criterion != event.VerificationCriteria[i].Criterion || row.Status != want[i] || (row.Evidence == "") != (want[i] == domain.AgentCriterionMissingEvidence) {
+				t.Fatalf("task criterion row[%d] = %+v", i, row)
+			}
+		}
+	}
+	mixed := slices.Clone(event.VerificationCriteria[:1])
+	mixed[0].Status = "failed"
+	exec(`UPDATE agent_task_publication_checkpoints SET verification_criteria=$2 WHERE attempt_id=$1`, attempt.ID, mixed)
+	assertReview([]string{"failed", domain.AgentCriterionMissingEvidence})
+	if _, err = s.DecideAgentTaskAcceptance(ctx, "owner", slug, task.ID, decision); !errors.Is(err, ErrConflict) {
+		t.Fatalf("strict acceptance inferred from incomplete proof: %v", err)
+	}
+	exec(`UPDATE agent_task_publication_checkpoints SET verification_criteria=$2,head_sha=$3 WHERE attempt_id=$1`, attempt.ID, event.VerificationCriteria, strings.Repeat("a", 40))
+	assertReview([]string{domain.AgentCriterionMissingEvidence, domain.AgentCriterionMissingEvidence})
+	exec(`UPDATE agent_task_publication_checkpoints SET head_sha=$2 WHERE attempt_id=$1`, attempt.ID, event.HeadSHA)
+	assertReview([]string{"passed", "passed"})
+	otherReview := reviewJob
+	otherReview.ReviewNumber++
+	if summary, err := s.AgentCriterionReviewForJob(ctx, otherReview); err != nil || summary != nil {
+		t.Fatalf("wrong PR/MR received criterion evidence: %+v %v", summary, err)
+	}
+	if a = acceptance("owner"); a.Decision != "" || len(a.Evidence) != 0 {
+		t.Fatalf("independent proof stood in for workspace acceptance: %+v", a)
+	}
+	// Recheck the provider evidence at the decision boundary even when the
+	// acceptance read model still reflects a previously passing observation.
+	writeCI(event.HeadSHA, otherCI)
+	if _, err = s.DecideAgentTaskAcceptance(ctx, "owner", slug, task.ID, decision); !errors.Is(err, ErrConflict) {
+		t.Fatalf("owner accepted replacement CI from the wrong PR/MR: %v", err)
+	}
+	writeCI(event.HeadSHA, ci)
+	exec(`UPDATE review_jobs SET review_number=review_number+1 WHERE id=$1`, reviewJobID)
+	if _, err = s.DecideAgentTaskAcceptance(ctx, "owner", slug, task.ID, decision); !errors.Is(err, ErrConflict) {
+		t.Fatalf("owner accepted a run with a mismatched review job: %v", err)
+	}
+	exec(`UPDATE review_jobs SET review_number=$2 WHERE id=$1`, reviewJobID, reviewEvent.ReviewNumber)
 	if _, err = s.DecideAgentTaskAcceptance(ctx, "reviewer", slug, task.ID, decision); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("reviewer accepted: %v", err)
 	}
@@ -308,7 +383,7 @@ func agentWorkflowClosureFixture(t *testing.T, origin string) {
 		t.Fatalf("workflow CI stopped after 24 hours: %+v %v", probe, probeErr)
 	}
 	now := time.Now()
-	if err = s.CompleteProviderCheckProbe(ctx, *probe, domain.ProviderCheckObservation{Provider: task.Provider, Repository: task.Repository, HeadSHA: event.HeadSHA, State: "observed", ObservedAt: &now, Checks: []domain.ProviderCheck{{Name: "CI / tests", State: "success", Origin: "independent"}}}, now.Add(time.Hour)); err != nil {
+	if err = s.CompleteProviderCheckProbe(ctx, *probe, domain.ProviderCheckObservation{Provider: task.Provider, Repository: task.Repository, HeadSHA: event.HeadSHA, State: "observed", ObservedAt: &now, Checks: []domain.ProviderCheck{ci}}, now.Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	lease()

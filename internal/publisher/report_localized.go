@@ -179,6 +179,7 @@ func localizedCompletedReport(job domain.ReviewJob, context ReviewContext, resul
 		}
 		components = append(components, Heading{Level: 3, Text: copy.findings}, BulletList{Items: items})
 	}
+	components = append(components, agentCriterionReviewComponents(job, context, copy.language)...)
 	details := make([]MarkdownComponent, 0, 7)
 	if summary.Includes("scope") {
 		for _, item := range localizedChangedFiles(context, copy) {
@@ -207,7 +208,7 @@ func localizedCompletedReport(job domain.ReviewJob, context ReviewContext, resul
 		if summary.Includes("acceptance") {
 			if evidence := localizedDeclaredEvidence(context.Contract, ContractAcceptanceMapping, summary.IncludeChangeContract, copy); evidence != nil {
 				acceptance = append(acceptance, Paragraph{Text: localizedAuthorBoundary(copy)}, evidence)
-			} else {
+			} else if context.AgentCriterionReview == nil {
 				acceptance = append(acceptance, Paragraph{Text: copy.noAcceptance})
 			}
 		}

@@ -562,7 +562,10 @@ func (s *PostgresStore) GetAgentTask(ctx context.Context, actor, tenantSlug stri
 		LEFT JOIN review_merge_gate_decisions gate ON gate.run_id=run.id
 		WHERE request.tenant_id=$1 AND request.installation_id=$2
 		  AND request.provider=$3 AND request.api_base_url=$4
-		  AND request.repository=$5 AND job.head_ref=$6
+		  AND request.repository=$5 AND job.head_ref=$6 AND job.head_sha=run.head_sha
+		  AND job.tenant_id=request.tenant_id AND job.installation_id=request.installation_id
+		  AND job.provider=request.provider AND job.api_base_url=request.api_base_url
+		  AND job.repository=request.repository AND job.review_number=request.review_number
 		  AND EXISTS (
 			SELECT 1 FROM agent_task_attempts attempt
 			WHERE attempt.task_id=$7 AND attempt.state='succeeded'
@@ -594,10 +597,14 @@ func (s *PostgresStore) GetAgentTask(ctx context.Context, actor, tenantSlug stri
 	}
 	acceptance, acceptanceErr := scanAgentAcceptance(s.pool.QueryRow(ctx, `SELECT `+agentAcceptanceColumns+` FROM agent_task_acceptances WHERE task_id=$1`, taskID))
 	if acceptanceErr == nil {
-		proofErr := s.pool.QueryRow(ctx, `SELECT verification_criteria FROM agent_task_publication_checkpoints WHERE attempt_id=$1 AND head_sha=$2 ORDER BY attempt_number DESC LIMIT 1`, acceptance.AttemptID, acceptance.HeadSHA).Scan(&acceptance.VerificationCriteria)
-		if proofErr != nil && !errors.Is(proofErr, pgx.ErrNoRows) {
+		original, proof, proofErr := loadAgentCriterionEvidence(ctx, s.pool, taskID, acceptance.AttemptID, acceptance.HeadSHA)
+		if proofErr != nil {
 			return domain.AgentTaskDetail{}, proofErr
 		}
+		if domain.ValidCriterionResults(proof) {
+			acceptance.VerificationCriteria = proof
+		}
+		acceptance.CriterionReview = domain.ReviewAgentCriteria(original, proof)
 		acceptance.CanRetryChecks = (role == "owner" || role == "admin") && acceptance.State != "superseded" && acceptance.ReviewRunID != nil
 		acceptance.CanDecide = (role == "owner" || role == "admin") && (acceptance.State == "awaiting_acceptance" || acceptance.State == "checks_failed" || acceptance.State == "changes_requested")
 		var childID *uuid.UUID

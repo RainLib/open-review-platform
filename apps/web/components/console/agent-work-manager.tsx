@@ -1685,6 +1685,9 @@ function AcceptanceControls({ detail, disabled, onChanged, org }: {
   const [pending, startTransition] = useTransition();
   const acceptance = detail.acceptance;
   if (!acceptance) return null;
+  const originalReview = new Map(acceptance.criterion_review?.map((row, index) => [row.criterion, { ...row, number: index + 1 }]));
+  const verifierReady = !detail.task.workflow?.require_criterion_evidence || acceptance.criteria.every(criterion =>
+    acceptance.verification_criteria?.some(result => result.criterion === criterion && result.status === "passed"));
   const canDecide = acceptance.can_decide === true;
   const decide = (decision: "accepted" | "changes_requested") => startTransition(async () => {
     setError(undefined);
@@ -1726,22 +1729,29 @@ function AcceptanceControls({ detail, disabled, onChanged, org }: {
       })}>{t("Refresh independent CI")}</button> : null}
       <p className="text-xs leading-5 text-[var(--ls-text-secondary)]">
         {t(" Draft delivery is separate from requirement completion. Verify each criterion at this commit; owner or administrator approval is required. ")}</p>
-      {acceptance.criteria.map((criterion, index) => (
-        <label className="grid gap-1 text-xs" key={`${acceptance.head_sha}:${index}`}>
-          <span>{index + 1}. {criterion}</span>
-          {acceptance.verification_criteria?.filter(result=>result.criterion===criterion).map(result=><p key={result.criterion} className="font-normal text-[var(--ls-text-secondary)]">{t("Independent verifier: ")}{status(result.status)} · {result.evidence}</p>)}
-          {canDecide ? (
-            <textarea
-              className="luminous-focus min-h-20 rounded-lg border border-[var(--ls-line)] p-2"
-              maxLength={2000} value={evidence[index] ?? ""} disabled={disabled || pending}
-              onChange={event => setEvidence(values => ({ ...values, [index]: event.target.value }))}
-              placeholder={t("Test result or observation supporting this criterion")}
-            />
-          ) : acceptance.evidence?.[index] ? (
-            <p className="font-normal text-[var(--ls-text-secondary)]">{acceptance.evidence[index]}</p>
-          ) : null}
-        </label>
-      ))}
+      <p className="text-xs text-[var(--ls-text-secondary)]">{t("Independent CI must match this PR or MR and commit. Workspace acceptance does not replace GitHub or GitLab approvals or merge rules.")}</p>
+      {acceptance.criteria.map((criterion, index) => {
+        const row = originalReview.get(criterion);
+        const proof = row ?? acceptance.verification_criteria?.find(result => result.criterion === criterion);
+        return (
+          <label className="grid gap-1 text-xs" key={`${acceptance.head_sha}:${index}`}>
+            <span>{row ? t("Original criterion {number}", { number: row.number }) : index + 1} · {criterion}</span>
+            {proof ? <p className="font-normal text-[var(--ls-text-secondary)]">
+              {t("Independent verifier: ")}{status(proof.status)}{proof.evidence ? ` · ${proof.evidence}` : ""}
+            </p> : null}
+            {canDecide ? (
+              <textarea
+                className="luminous-focus min-h-20 rounded-lg border border-[var(--ls-line)] p-2"
+                maxLength={2000} value={evidence[index] ?? ""} disabled={disabled || pending}
+                onChange={event => setEvidence(values => ({ ...values, [index]: event.target.value }))}
+                placeholder={t("Test result or observation supporting this criterion")}
+              />
+            ) : acceptance.evidence?.[index] ? (
+              <p className="font-normal text-[var(--ls-text-secondary)]">{acceptance.evidence[index]}</p>
+            ) : null}
+          </label>
+        );
+      })}
       {canDecide ? (
         <>
           <label className="grid gap-1 text-xs">{t("Decision reason ")}<textarea className="luminous-focus min-h-20 rounded-lg border border-[var(--ls-line)] p-2"
@@ -1750,7 +1760,7 @@ function AcceptanceControls({ detail, disabled, onChanged, org }: {
           </label>
           <div className="flex flex-wrap gap-2">
             <button className="luminous-focus rounded-lg border border-[var(--ls-line)] px-3 py-2 text-xs"
-              disabled={disabled || pending || acceptance.state !== "awaiting_acceptance" || reason.trim().length < 3 || acceptance.criteria.some((_, index) => (evidence[index] ?? "").trim().length < 3)}
+              disabled={disabled || pending || !verifierReady || acceptance.state !== "awaiting_acceptance" || reason.trim().length < 3 || acceptance.criteria.some((_, index) => (evidence[index] ?? "").trim().length < 3)}
               onClick={() => decide("accepted")}>{t("Accept requirements")}</button>
             <button className="luminous-focus rounded-lg border border-[var(--ls-line)] px-3 py-2 text-xs"
               disabled={disabled || pending || reason.trim().length < 3}

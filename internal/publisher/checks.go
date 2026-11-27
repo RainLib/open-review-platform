@@ -14,7 +14,7 @@ import (
 
 // AnalysisCheckName is deliberately stable for branch protection. Individual
 // review attempts use distinct external IDs, including re-reviews of one SHA.
-const AnalysisCheckName = "Open Review / Analysis"
+const AnalysisCheckName = domain.OpenReviewAnalysisCheckName
 
 type CheckConclusion string
 
