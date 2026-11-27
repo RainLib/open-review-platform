@@ -133,7 +133,8 @@ func TestAgentPolicyAndDirectTaskResolveRepositoryScopedInstallation(t *testing.
 	if err != nil || policy.Revision != 1 {
 		t.Fatalf("policy for second installation=%#v error=%v", policy, err)
 	}
-	taskInput := domain.AgentTaskInput{Provider: domain.ProviderGitLab, APIBaseURL: apiBaseURL, Repository: "group-b/repo", OriginKind: "issue", OriginNumber: 1, OriginRevision: "verified-issue-one", Intent: "implement"}
+	taskInput := domain.AgentTaskInput{Provider: domain.ProviderGitLab, APIBaseURL: apiBaseURL, Repository: "group-b/repo", OriginKind: "issue", OriginNumber: 1, Intent: "implement"}
+	taskInput.OriginRevision = domain.AgentIssueRevision(taskInput.Provider, taskInput.APIBaseURL, taskInput.Repository, taskInput.OriginNumber, "First Issue", "Observed retry loses state.")
 	task, err := postgres.CreateAgentTask(ctx, "owner", tenantSlug, taskInput)
 	if err != nil || task.InstallationID != secondID {
 		t.Fatalf("task must bind to repository-scoped second installation: task=%#v error=%v", task, err)
@@ -147,7 +148,7 @@ func TestAgentPolicyAndDirectTaskResolveRepositoryScopedInstallation(t *testing.
 		t.Fatalf("overlapping policy scopes error=%v, want ambiguity", err)
 	}
 	taskInput.OriginNumber = 2
-	taskInput.OriginRevision = "verified-issue-two"
+	taskInput.OriginRevision = domain.AgentIssueRevision(taskInput.Provider, taskInput.APIBaseURL, taskInput.Repository, taskInput.OriginNumber, "Changed Issue", "Observed retry loses its result.")
 	if _, err := postgres.CreateAgentTask(ctx, "owner", tenantSlug, taskInput); !errors.Is(err, ErrAmbiguousInstallation) {
 		t.Fatalf("overlapping task scopes error=%v, want ambiguity", err)
 	}
@@ -243,7 +244,7 @@ func TestAgentTasksAreDisabledByDefaultAndRequirePolicyPlanApproval(t *testing.T
 	releaseCommandSource := func(event domain.AgentTaskCommandEvent, taskID uuid.UUID) {
 		t.Helper()
 		var interactionID uuid.UUID
-		if err := postgres.pool.QueryRow(ctx, `SELECT id FROM agent_task_interactions WHERE provider=$1 AND provider_delivery_id=$2`, event.Provider, event.DeliveryID).Scan(&interactionID); err != nil {
+		if err := postgres.pool.QueryRow(ctx, `SELECT id FROM agent_task_interactions WHERE provider=$1 AND provider_delivery_id=$2`, event.Provider, providerIssueDeliveryKey(event.APIBaseURL, event.DeliveryID)).Scan(&interactionID); err != nil {
 			t.Fatal(err)
 		}
 		var before int
@@ -295,7 +296,7 @@ func TestAgentTasksAreDisabledByDefaultAndRequirePolicyPlanApproval(t *testing.T
 	if err := postgres.pool.QueryRow(ctx, `SELECT state FROM agent_tasks WHERE id=$1`, *command.TaskID).Scan(&commandTaskState); err != nil || commandTaskState != "received" {
 		t.Fatalf("command task state=%q error=%v", commandTaskState, err)
 	}
-	if err := postgres.pool.QueryRow(ctx, `SELECT payload->>'resource_kind' FROM outbox_messages WHERE aggregate_id=(SELECT id FROM agent_task_interactions WHERE provider=$1 AND provider_delivery_id=$2)`, domain.ProviderGitHub, commandEvent.DeliveryID).Scan(&responseResourceKind); err != nil || responseResourceKind != "issue" {
+	if err := postgres.pool.QueryRow(ctx, `SELECT payload->>'resource_kind' FROM outbox_messages WHERE aggregate_id=(SELECT id FROM agent_task_interactions WHERE provider=$1 AND provider_delivery_id=$2)`, domain.ProviderGitHub, providerIssueDeliveryKey(commandEvent.APIBaseURL, commandEvent.DeliveryID)).Scan(&responseResourceKind); err != nil || responseResourceKind != "issue" {
 		t.Fatalf("command response resource kind=%q error=%v", responseResourceKind, err)
 	}
 	var decision, riskLevel string
@@ -482,7 +483,8 @@ func TestAgentTasksAreDisabledByDefaultAndRequirePolicyPlanApproval(t *testing.T
 	wrongRevisionEvent := approvalEvent
 	wrongRevisionEvent.DeliveryID = "agent-task-approval-wrong-issue-" + tenantID.String()
 	wrongRevisionEvent.CommentExternalID = "103"
-	wrongRevisionEvent.IssueRevision = "different-issue-revision"
+	wrongRevisionEvent.IssueBody += " The request changed since the plan was prepared."
+	wrongRevisionEvent.IssueRevision = domain.AgentIssueRevision(wrongRevisionEvent.Provider, wrongRevisionEvent.APIBaseURL, wrongRevisionEvent.Repository, wrongRevisionEvent.IssueNumber, wrongRevisionEvent.IssueTitle, wrongRevisionEvent.IssueBody)
 	if denied, err := postgres.ProcessAgentTaskCommand(ctx, wrongRevisionEvent, "approve", wrongRevisionEvent.Body); err != nil || denied.Accepted || denied.Reason == "" {
 		t.Fatalf("wrong Issue revision approval=%#v error=%v, want rejected", denied, err)
 	}

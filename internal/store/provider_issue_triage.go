@@ -507,7 +507,7 @@ func (s *PostgresStore) RecordProviderIssueReaction(ctx context.Context, input d
 }
 
 func (s *PostgresStore) EnqueueProviderIssueAnalysis(ctx context.Context, event domain.ProviderIssueEvent) (domain.ProviderIssueAnalysisEnqueue, error) {
-	if !event.Valid() {
+	if !event.Valid() || !providerIssueScope(event.Provider, event.APIBaseURL, event.Repository).Valid() {
 		return domain.ProviderIssueAnalysisEnqueue{}, fmt.Errorf("provider issue event is invalid")
 	}
 	tx, err := s.pool.Begin(ctx)
@@ -521,11 +521,21 @@ func (s *PostgresStore) EnqueueProviderIssueAnalysis(ctx context.Context, event 
 		return domain.ProviderIssueAnalysisEnqueue{}, err
 	}
 	var deliveryID uuid.UUID
+	// Only Issue deliveries use the instance-qualified key here. Keep the
+	// existing review admission ledger, and recognize old raw Issue receipts
+	// by their recorded instance (or identical payload for skipped events).
 	err = tx.QueryRow(ctx, `
 		INSERT INTO webhook_deliveries (provider, delivery_id, event_name, payload, received_at)
-		VALUES ($1,$2,$3,$4::jsonb,$5)
+		SELECT $1,$2,$3,$4::jsonb,$5
+		WHERE NOT EXISTS (
+			SELECT 1 FROM webhook_deliveries d
+			LEFT JOIN provider_issue_analysis_receipts receipt ON receipt.delivery_id=d.id
+			LEFT JOIN provider_issue_analysis_jobs job ON job.id=receipt.job_id
+			WHERE d.provider=$1 AND d.delivery_id=$6 AND d.event_name=$3
+			  AND (job.api_base_url=$7 OR (job.id IS NULL AND d.payload=$4::jsonb))
+		)
 		ON CONFLICT (provider,delivery_id) DO NOTHING
-		RETURNING id`, event.Provider, event.DeliveryID, event.EventName, string(event.Payload), event.ReceivedAt).Scan(&deliveryID)
+		RETURNING id`, event.Provider, providerIssueDeliveryKey(event.APIBaseURL, event.DeliveryID), event.EventName, string(event.Payload), event.ReceivedAt, event.DeliveryID, event.APIBaseURL).Scan(&deliveryID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		if err := tx.Commit(ctx); err != nil {
 			return domain.ProviderIssueAnalysisEnqueue{}, fmt.Errorf("commit duplicate provider issue delivery: %w", err)

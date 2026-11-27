@@ -32,7 +32,8 @@ func TestResolverDoesNotFollowProviderCredentialRedirect(t *testing.T) {
 		w.WriteHeader(http.StatusTemporaryRedirect)
 	}))
 	defer source.Close()
-	task := domain.AgentTask{Provider: domain.ProviderGitLab, APIBaseURL: source.URL + "/api/v4", Repository: "acme/widgets", OriginKind: "issue", OriginNumber: 7, OriginRevision: "frozen-revision"}
+	task := domain.AgentTask{Provider: domain.ProviderGitLab, APIBaseURL: source.URL + "/api/v4", Repository: "acme/widgets", OriginKind: "issue", OriginNumber: 7}
+	task.OriginRevision = domain.AgentIssueRevision(task.Provider, task.APIBaseURL, task.Repository, task.OriginNumber, "Original Issue", "Original body")
 	if err := (Resolver{AllowGitLabHTTP: true}).VerifyOrigin(context.Background(), task, "read-token"); err == nil {
 		t.Fatal("redirected provider metadata must fail closed")
 	}

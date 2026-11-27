@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/RainLib/open-review-platform/internal/agenttasksource/identity"
 	"github.com/RainLib/open-review-platform/internal/domain"
 )
 
@@ -173,17 +174,21 @@ func NormalizeGitHubAgentTaskIssueComment(deliveryID string, body []byte) (domai
 	if payload.Action != "created" || payload.Issue.PullRequest != nil {
 		return domain.AgentTaskCommandEvent{}, false, nil
 	}
-	if deliveryID == "" || payload.Installation.ID == "" || payload.Repository.FullName == "" || payload.Repository.CloneURL == "" || payload.Issue.Number <= 0 || payload.Comment.ID == "" || payload.Comment.User.ID == "" {
+	installationID := providerActorID(payload.Installation.ID)
+	commentID := providerActorID(payload.Comment.ID)
+	actorID := providerActorID(payload.Comment.User.ID)
+	apiBase := githubIssueAPIBaseURL(payload.Repository.CloneURL, payload.Repository.FullName)
+	if deliveryID == "" || installationID == "" || apiBase == "" || payload.Issue.Number <= 0 || commentID == "" || actorID == "" {
 		return domain.AgentTaskCommandEvent{}, false, fmt.Errorf("GitHub agent Issue comment payload is missing required fields")
 	}
-	revision := domain.AgentIssueRevision(domain.ProviderGitHub, githubAPIBaseURL(payload.Repository.CloneURL), payload.Repository.FullName, payload.Issue.Number, payload.Issue.Title, payload.Issue.Body)
+	revision := domain.AgentIssueRevision(domain.ProviderGitHub, apiBase, payload.Repository.FullName, payload.Issue.Number, payload.Issue.Title, payload.Issue.Body)
 	labels := make([]string, 0, len(payload.Issue.Labels))
 	for _, label := range payload.Issue.Labels {
 		if name := strings.TrimSpace(label.Name); name != "" {
 			labels = append(labels, name)
 		}
 	}
-	return domain.AgentTaskCommandEvent{Provider: domain.ProviderGitHub, APIBaseURL: githubAPIBaseURL(payload.Repository.CloneURL), DeliveryID: deliveryID, InstallationExternalID: payload.Installation.ID.String(), Repository: payload.Repository.FullName, IssueNumber: payload.Issue.Number, IssueRevision: revision, CommentExternalID: payload.Comment.ID.String(), ActorExternalID: payload.Comment.User.ID.String(), Body: payload.Comment.Body, IssueTitle: payload.Issue.Title, IssueBody: payload.Issue.Body, IssueLabels: labels}, true, nil
+	return domain.AgentTaskCommandEvent{Provider: domain.ProviderGitHub, APIBaseURL: apiBase, DeliveryID: deliveryID, InstallationExternalID: installationID, Repository: payload.Repository.FullName, IssueNumber: payload.Issue.Number, IssueRevision: revision, CommentExternalID: commentID, ActorExternalID: actorID, Body: payload.Comment.Body, IssueTitle: payload.Issue.Title, IssueBody: payload.Issue.Body, IssueLabels: labels}, true, nil
 }
 
 // NormalizeGitHubAgentTaskPullRequestComment extracts the narrow input for a
@@ -264,7 +269,9 @@ func NormalizeGitHubIssue(deliveryID string, body []byte, now time.Time) (domain
 	if payload.Issue.PullRequest != nil || strings.EqualFold(payload.Issue.User.Type, "Bot") || strings.Contains(payload.Issue.Body, "open-review-platform:external-issue:") {
 		return domain.ProviderIssueEvent{}, false, nil
 	}
-	if deliveryID == "" || payload.Installation.ID == "" || payload.Repository.FullName == "" || payload.Repository.CloneURL == "" || payload.Issue.Number <= 0 || strings.TrimSpace(payload.Issue.Title) == "" {
+	installationID := providerActorID(payload.Installation.ID)
+	apiBase := githubIssueAPIBaseURL(payload.Repository.CloneURL, payload.Repository.FullName)
+	if deliveryID == "" || installationID == "" || apiBase == "" || payload.Issue.Number <= 0 || strings.TrimSpace(payload.Issue.Title) == "" {
 		return domain.ProviderIssueEvent{}, false, fmt.Errorf("GitHub issues payload is missing required fields")
 	}
 	labels := make([]string, 0, len(payload.Issue.Labels))
@@ -274,8 +281,8 @@ func NormalizeGitHubIssue(deliveryID string, body []byte, now time.Time) (domain
 		}
 	}
 	return domain.ProviderIssueEvent{
-		Provider: domain.ProviderGitHub, APIBaseURL: githubAPIBaseURL(payload.Repository.CloneURL), DeliveryID: deliveryID,
-		EventName: "issues", InstallationExternalID: payload.Installation.ID.String(), Repository: payload.Repository.FullName,
+		Provider: domain.ProviderGitHub, APIBaseURL: apiBase, DeliveryID: deliveryID,
+		EventName: "issues", InstallationExternalID: installationID, Repository: payload.Repository.FullName,
 		IssueNumber: payload.Issue.Number, Action: payload.Action, Title: boundedRunes(payload.Issue.Title, 500),
 		Body: boundedRunes(payload.Issue.Body, 30000), Author: boundedRunes(payload.Issue.User.Login, 255), AuthorType: payload.Issue.User.Type,
 		Labels: labels, Payload: append(json.RawMessage(nil), body...), ReceivedAt: now.UTC(),
@@ -429,9 +436,10 @@ func NormalizeGitLabAgentTaskIssueNote(deliveryID string, body []byte) (domain.A
 			HTTPURL           string      `json:"http_url"`
 		} `json:"project"`
 		Issue struct {
-			IID         int    `json:"iid"`
-			Title       string `json:"title"`
-			Description string `json:"description"`
+			IID         int         `json:"iid"`
+			ProjectID   json.Number `json:"project_id"`
+			Title       string      `json:"title"`
+			Description string      `json:"description"`
 			Labels      []struct {
 				Title string `json:"title"`
 			} `json:"labels"`
@@ -439,6 +447,7 @@ func NormalizeGitLabAgentTaskIssueNote(deliveryID string, body []byte) (domain.A
 		ObjectAttributes struct {
 			Action       string      `json:"action"`
 			ID           json.Number `json:"id"`
+			ProjectID    json.Number `json:"project_id"`
 			Note         string      `json:"note"`
 			NoteableType string      `json:"noteable_type"`
 		} `json:"object_attributes"`
@@ -460,8 +469,15 @@ func NormalizeGitLabAgentTaskIssueNote(deliveryID string, body []byte) (domain.A
 	}
 	cloneURL := gitLabProjectCloneURL(payload.Project.GitHTTPURL, payload.Project.HTTPURL)
 	providerAPIBase := gitLabAPIBaseURL(cloneURL, payload.Project.PathWithNamespace)
-	if payload.Project.ID == "" || payload.Project.PathWithNamespace == "" || providerAPIBase == "" || payload.Issue.IID <= 0 || payload.ObjectAttributes.ID == "" || payload.User.ID == "" {
+	scope := identity.RepositoryIdentity{Provider: domain.ProviderGitLab, APIBaseURL: providerAPIBase, Repository: payload.Project.PathWithNamespace}
+	projectID := providerActorID(payload.Project.ID)
+	commentID := providerActorID(payload.ObjectAttributes.ID)
+	actorID := providerActorID(payload.User.ID)
+	if projectID == "" || !scope.Valid() || payload.Issue.IID <= 0 || commentID == "" || actorID == "" {
 		return domain.AgentTaskCommandEvent{}, false, fmt.Errorf("GitLab agent Issue note payload is missing required fields")
+	}
+	if !gitLabIssueProjectMatches(projectID, payload.Issue.ProjectID, payload.ObjectAttributes.ProjectID) {
+		return domain.AgentTaskCommandEvent{}, false, fmt.Errorf("GitLab agent Issue note project identity does not match")
 	}
 	revision := domain.AgentIssueRevision(domain.ProviderGitLab, providerAPIBase, payload.Project.PathWithNamespace, payload.Issue.IID, payload.Issue.Title, payload.Issue.Description)
 	labels := make([]string, 0, len(payload.Issue.Labels))
@@ -470,7 +486,7 @@ func NormalizeGitLabAgentTaskIssueNote(deliveryID string, body []byte) (domain.A
 			labels = append(labels, title)
 		}
 	}
-	return domain.AgentTaskCommandEvent{Provider: domain.ProviderGitLab, APIBaseURL: providerAPIBase, DeliveryID: deliveryID, InstallationExternalID: payload.Project.ID.String(), Repository: payload.Project.PathWithNamespace, IssueNumber: payload.Issue.IID, IssueRevision: revision, CommentExternalID: payload.ObjectAttributes.ID.String(), ActorExternalID: payload.User.ID.String(), Body: payload.ObjectAttributes.Note, IssueTitle: payload.Issue.Title, IssueBody: payload.Issue.Description, IssueLabels: labels}, true, nil
+	return domain.AgentTaskCommandEvent{Provider: domain.ProviderGitLab, APIBaseURL: providerAPIBase, DeliveryID: deliveryID, InstallationExternalID: projectID, Repository: payload.Project.PathWithNamespace, IssueNumber: payload.Issue.IID, IssueRevision: revision, CommentExternalID: commentID, ActorExternalID: actorID, Body: payload.ObjectAttributes.Note, IssueTitle: payload.Issue.Title, IssueBody: payload.Issue.Description, IssueLabels: labels}, true, nil
 }
 
 func NormalizeGitLabAgentTaskMergeRequestNote(deliveryID string, body []byte) (domain.AgentTaskFeedbackEvent, bool, error) {
@@ -528,10 +544,11 @@ func NormalizeGitLabIssue(deliveryID string, body []byte, now time.Time) (domain
 			WebURL            string      `json:"web_url"`
 		} `json:"project"`
 		ObjectAttributes struct {
-			Action      string `json:"action"`
-			IID         int    `json:"iid"`
-			Title       string `json:"title"`
-			Description string `json:"description"`
+			Action      string      `json:"action"`
+			ProjectID   json.Number `json:"project_id"`
+			IID         int         `json:"iid"`
+			Title       string      `json:"title"`
+			Description string      `json:"description"`
 		} `json:"object_attributes"`
 		User struct {
 			Username string `json:"username"`
@@ -562,8 +579,13 @@ func NormalizeGitLabIssue(deliveryID string, body []byte, now time.Time) (domain
 		cloneURL = strings.TrimSpace(payload.Project.WebURL)
 	}
 	providerAPIBase := gitLabAPIBaseURL(cloneURL, payload.Project.PathWithNamespace)
-	if payload.Project.ID == "" || payload.Project.PathWithNamespace == "" || providerAPIBase == "" || payload.ObjectAttributes.IID <= 0 || strings.TrimSpace(payload.ObjectAttributes.Title) == "" {
+	scope := identity.RepositoryIdentity{Provider: domain.ProviderGitLab, APIBaseURL: providerAPIBase, Repository: payload.Project.PathWithNamespace}
+	projectID := providerActorID(payload.Project.ID)
+	if projectID == "" || !scope.Valid() || payload.ObjectAttributes.IID <= 0 || strings.TrimSpace(payload.ObjectAttributes.Title) == "" {
 		return domain.ProviderIssueEvent{}, false, fmt.Errorf("GitLab issue payload is missing required fields")
+	}
+	if !gitLabIssueProjectMatches(projectID, payload.ObjectAttributes.ProjectID) {
+		return domain.ProviderIssueEvent{}, false, fmt.Errorf("GitLab Issue project identity does not match")
 	}
 	labels := make([]string, 0, len(payload.Labels))
 	for _, label := range payload.Labels {
@@ -573,7 +595,7 @@ func NormalizeGitLabIssue(deliveryID string, body []byte, now time.Time) (domain
 	}
 	return domain.ProviderIssueEvent{
 		Provider: domain.ProviderGitLab, APIBaseURL: providerAPIBase, DeliveryID: deliveryID,
-		EventName: "Issue Hook", InstallationExternalID: payload.Project.ID.String(), Repository: payload.Project.PathWithNamespace,
+		EventName: "Issue Hook", InstallationExternalID: projectID, Repository: payload.Project.PathWithNamespace,
 		IssueNumber: payload.ObjectAttributes.IID, Action: payload.ObjectAttributes.Action, Title: boundedRunes(payload.ObjectAttributes.Title, 500),
 		Body: boundedRunes(payload.ObjectAttributes.Description, 30000), Author: boundedRunes(payload.User.Username, 255), AuthorType: "User",
 		Labels: labels, Payload: append(json.RawMessage(nil), body...), ReceivedAt: now.UTC(),
@@ -850,13 +872,22 @@ func gitLabProjectCloneURL(gitHTTPURL, legacyHTTPURL string) string {
 	return strings.TrimSpace(legacyHTTPURL)
 }
 
+func gitLabIssueProjectMatches(projectID string, otherIDs ...json.Number) bool {
+	for _, id := range otherIDs {
+		if id != "" && providerActorID(id) != projectID {
+			return false
+		}
+	}
+	return true
+}
+
 // The provider API root includes a relative URL prefix when self-managed
 // GitLab is mounted below the host root. Derive that prefix only by removing
 // the exact webhook repository path; a different project path cannot choose
 // an arbitrary API origin for admission.
 func gitLabAPIBaseURL(cloneURL, repository string) string {
 	parsed, err := url.Parse(strings.TrimSpace(cloneURL))
-	if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+	if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Hostname() == "" || parsed.User != nil || parsed.ForceQuery || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.RawPath != "" {
 		return ""
 	}
 	projectPath := strings.Trim(strings.TrimSpace(repository), "/")
@@ -877,4 +908,25 @@ func githubAPIBaseURL(cloneURL string) string {
 		return "https://api.github.com"
 	}
 	return parsed.Scheme + "://" + parsed.Host + "/api/v3"
+}
+
+// Issue work may later carry write permission. Bind the API instance derived
+// from the signed repository URL to that same repository, not merely the URL
+// host. Normal fork PR and review-comment routing stays separate.
+func githubIssueAPIBaseURL(cloneURL, repository string) string {
+	parsed, err := url.Parse(cloneURL)
+	if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" ||
+		parsed.User != nil || parsed.ForceQuery || parsed.RawQuery != "" || parsed.Fragment != "" ||
+		parsed.RawPath != "" || path.Clean(parsed.Path) != parsed.Path {
+		return ""
+	}
+	clonePath := strings.TrimSuffix(parsed.Path, ".git")
+	if !strings.EqualFold(clonePath, "/"+repository) {
+		return ""
+	}
+	base := githubAPIBaseURL(cloneURL)
+	if !(identity.RepositoryIdentity{Provider: domain.ProviderGitHub, APIBaseURL: base, Repository: repository}).Valid() {
+		return ""
+	}
+	return base
 }
