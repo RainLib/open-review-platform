@@ -34,6 +34,16 @@ Repeated starts return an existing receipt and repeated identical imports do not
 
 A local Orca 1.4.278 smoke run created a dedicated worktree at the exact pinned SHA, executed Codex, observed a durable `worker_done` receipt, replayed the same launch receipt, and imported the exported patch with the matching SHA-256. This was a disposable local task, not a provider Issue or Draft publication. GitHub and GitLab source/target and exact-head review behavior must be checked with both providers in the eventual live pilot, including a real operator hold and reconnect. A paired server and production isolation/approval binding must be verified before expanding this pilot.
 
+## Native Issue and review evidence
+
+An admitted source is identified by provider, API instance, repository, Issue number and revision. GitHub Issues deliver to GitHub PRs and GitLab Issues deliver to GitLab MRs in the same admitted repository. A stale source revision cannot authorize delivery, and replaying the same event does not queue another task.
+
+Agent Work shows each original criterion as passed, failed or missing evidence. The PR/MR summary publishes only criterion ordinals and states, and links back to the authenticated evidence view. These results are separate from technical findings and human acceptance.
+
+Agent acceptance requires a fresh independent CI snapshot for the exact PR/MR and head SHA. GitHub uses Check Run associations for the PR. GitLab uses MR-scoped pipelines and their jobs. Statuses without an exact association and Open Review's own status do not qualify. Older snapshots without the explicit binding must be refreshed before acceptance. Neither the review nor the acceptance receipt merges the change. [GitHub Check Runs](https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference) · [GitLab MR pipelines](https://docs.gitlab.com/api/merge_requests/#list-merge-request-pipelines)
+
+The combined branch passed the Go suite with migrations applied to an isolated PostgreSQL database. The regression fixtures cover GitHub and GitLab Issue admission, replay/instance separation, exact-head review and CI evidence, a GitLab credential lease after distinct-author approval, and rejection of evidence from another Draft. The frontend workflow tests, type check, lint, and translation checks passed against the same frontend source.
+
 ## Repository context and task pickup proposal
 
 pstack is a reference for reusable engineering skills, not for the source of truth. Its `recall`, `reflect` and `correct` patterns fit this pipeline as read, propose and enforce. Keep any first skills small and local. Do not import upstream autopilot, merge, worktree cleanup or model routing defaults into production.

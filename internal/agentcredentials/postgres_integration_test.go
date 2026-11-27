@@ -2,6 +2,7 @@ package agentcredentials
 
 import (
 	"context"
+	"errors"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -45,7 +46,7 @@ func TestGitLabBrokerRequiresApprovedStartedTaskInPostgres(t *testing.T) {
 	if _, err := conn.Exec(ctx, `INSERT INTO tenants(id,slug,name) VALUES($1,$2,'GitLab broker integration')`, tenantID, tenantSlug); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := conn.Exec(ctx, `INSERT INTO memberships(tenant_id,subject,role,active) VALUES($1,'owner','owner',TRUE)`, tenantID); err != nil {
+	if _, err := conn.Exec(ctx, `INSERT INTO memberships(tenant_id,subject,role,active) VALUES($1,'owner','owner',TRUE),($1,'planner','admin',TRUE)`, tenantID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := conn.Exec(ctx, `INSERT INTO provider_installations(id,tenant_id,provider,external_id,repository_scope,api_base_url,credential_ref,verification_state) VALUES($1,$2,'gitlab','review-only-installation',$3,$4,'review-only-reference','verified')`, installationID, tenantID, repository, apiBaseURL); err != nil {
@@ -93,12 +94,17 @@ func TestGitLabBrokerRequiresApprovedStartedTaskInPostgres(t *testing.T) {
 	if _, err := postgres.RecordAgentTaskSourceSnapshot(ctx, task.ID, snapshot); err != nil {
 		t.Fatal(err)
 	}
-	plan, err := postgres.CreateAgentTaskPlan(ctx, "owner", tenantSlug, task.ID, domain.AgentTaskPlanInput{Summary: "Fix only the bounded worker retry state and add focused regression coverage."})
+	plan, err := postgres.CreateAgentTaskPlan(ctx, "planner", tenantSlug, task.ID, domain.AgentTaskPlanInput{Summary: "Fix only the bounded worker retry state and add focused regression coverage."})
 	if err != nil {
 		t.Fatal(err)
 	}
 	assertDenied("before owner approval")
-	approved, err := postgres.ApproveAgentTaskPlan(ctx, "owner", tenantSlug, task.ID, plan.ID, domain.AgentTaskPlanApprovalInput{Revision: plan.Revision})
+	approval := domain.AgentTaskPlanApprovalInput{Revision: plan.Revision}
+	if _, err := postgres.ApproveAgentTaskPlan(ctx, "planner", tenantSlug, task.ID, plan.ID, approval); !errors.Is(err, store.ErrForbidden) {
+		t.Fatalf("plan author could approve their own plan: %v", err)
+	}
+	assertDenied("after rejected self-approval")
+	approved, err := postgres.ApproveAgentTaskPlan(ctx, "owner", tenantSlug, task.ID, plan.ID, approval)
 	if err != nil {
 		t.Fatal(err)
 	}

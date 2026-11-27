@@ -185,7 +185,23 @@ func TestIssueAggregationTracksResolutionRegressionAndPullRequests(t *testing.T)
 	if _, err := postgres.DecideRuleException(ctx, "rule-admin", tenantSlug, expiring.ID, domain.RuleExceptionDecisionInput{Decision: "approved"}); err != nil {
 		t.Fatalf("approve expiring exception: %v", err)
 	}
-	if _, err := postgres.pool.Exec(ctx, `UPDATE rule_exceptions SET expires_at = now() - interval '1 millisecond' WHERE id = $1`, expiring.ID); err != nil {
+	// Advance the two fixtures' age while preserving both their lifetime
+	// constraints and the Issue detail's newest-request ordering.
+	if _, err := postgres.pool.Exec(ctx, `
+		UPDATE rule_exceptions
+		SET created_at = created_at - interval '2 hours',
+		    decided_at = decided_at - interval '2 hours',
+		    revoked_at = revoked_at - interval '2 hours',
+		    expires_at = expires_at - interval '2 hours'
+		WHERE id = $1`, exception.ID); err != nil {
+		t.Fatalf("age revoked exception fixture: %v", err)
+	}
+	if _, err := postgres.pool.Exec(ctx, `
+		UPDATE rule_exceptions
+		SET created_at = now() - interval '1 hour',
+		    decided_at = now() - interval '30 minutes',
+		    expires_at = now() - interval '1 second'
+		WHERE id = $1`, expiring.ID); err != nil {
 		t.Fatalf("expire linked exception fixture: %v", err)
 	}
 	// The background reconciler must restore this Issue even if no user opens
@@ -198,7 +214,7 @@ func TestIssueAggregationTracksResolutionRegressionAndPullRequests(t *testing.T)
 		t.Fatalf("replayed background expiry reconciliation=%d err=%v, want zero", reconciled, err)
 	}
 	expired, err := postgres.GetIssue(ctx, "owner", tenantSlug, issueID)
-	if err != nil || expired.Status != domain.IssueOpen || expired.DispositionKind != "" || expired.ExceptionRequest == nil || expired.ExceptionRequest.EffectiveState != "expired" || expired.Events[0].Action != "exception_expired" {
+	if err != nil || expired.Status != domain.IssueOpen || expired.DispositionKind != "" || expired.ExceptionRequest == nil || expired.ExceptionRequest.ID != expiring.ID || expired.ExceptionRequest.EffectiveState != "expired" || expired.Events[0].Action != "exception_expired" {
 		t.Fatalf("expired exception issue=%#v error=%v", expired, err)
 	}
 	viewerDetail, err := postgres.GetIssue(ctx, "viewer", tenantSlug, issueID)
