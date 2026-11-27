@@ -198,3 +198,21 @@ func TestCloseGitLabExternalIssueUsesRecordedIID(t *testing.T) {
 		t.Fatalf("unexpected GitLab close body: %#v", body)
 	}
 }
+
+func TestWorkPlanIssueMarkerRecoveryRequiresExactText(t *testing.T) {
+	id := uuid.New()
+	marker := domain.WorkPlanIssueMarker(id)
+	issue := providerExternalIssue{Number: 17, Title: "Bound approved contract", Body: "Original text\n\n" + marker,
+		HTMLURL: "https://github.com/team/repo/issues/17"}
+	input := domain.ExternalIssuePublication{Title: issue.Title, Body: issue.Body, Marker: marker}
+	if recovered, found, err := recoverExternalIssue([]providerExternalIssue{issue}, input, domain.ProviderGitHub); err != nil || !found || recovered.ExternalID != "17" {
+		t.Fatalf("did not recover an exact plan Issue: %+v %v %v", recovered, found, err)
+	}
+	copy := issue
+	copy.Body = "Different Issue text\n\n" + marker
+	for _, match := range [][]providerExternalIssue{{copy}, {issue, issue}} {
+		if _, _, err := recoverExternalIssue(match, input, domain.ProviderGitHub); err == nil {
+			t.Fatalf("resolved a copied or ambiguous marker: %+v", match)
+		}
+	}
+}

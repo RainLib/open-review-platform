@@ -977,6 +977,9 @@ func (err callbackStatusError) Error() string {
 }
 
 func (service *Service) validSubmission(submission Submission) bool {
+	if !domain.ValidWorkPlanPrerequisites(submission.Task.WorkPlanPrerequisites) {
+		return false
+	}
 	if !submission.Limits.Workflow.Valid() || (submission.Task.Campaign != nil && (!submission.Limits.Workflow.Enabled || !submission.Limits.Workflow.RequireCriterionEvidence)) {
 		return false
 	}

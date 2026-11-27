@@ -13,6 +13,7 @@ import {
   GitPullRequest,
   Languages,
   ListChecks,
+  ListTree,
   MessagesSquare,
   LogOut,
   Monitor,
@@ -73,12 +74,13 @@ const railItems = [
   { key: "reviews", label: "pullRequests", icon: GitPullRequest },
   { key: "agent-work", label: "agentWork", icon: SquareTerminal },
   { key: "agent-campaigns", label: "agentCampaigns", icon: SquareTerminal },
+  { key: "work-plans", label: "workPlans", icon: ListTree },
   { key: "rules", label: "policyStudio", icon: ShieldCheck },
   { key: "connect", label: "operate", icon: Settings2 },
   { key: "settings/members", label: "enterprise", icon: Building2 },
 ] as const;
 
-const mobileItems = [railItems[2], railItems[1], railItems[3], railItems[4], railItems[5]];
+const mobileItems = [railItems[2], railItems[1], railItems[3], railItems[4], railItems[5], railItems[6]];
 
 export function LuminousConsoleShell({
   children,
@@ -333,7 +335,7 @@ export function LuminousConsoleShell({
             const Icon = item.icon;
             return (
               <Fragment key={item.key}>
-                {sidebarExpanded && (index === 1 || index === 5) ? <p className="px-3 pb-1 pt-4 text-[10px] font-medium tracking-wide text-[var(--ls-text-tertiary)]">{index === 1 ? (language === "zh-CN" ? "工作区" : "Workspace") : (language === "zh-CN" ? "管理" : "Manage")}</p> : null}
+                {sidebarExpanded && (index === 1 || item.key === "rules") ? <p className="px-3 pb-1 pt-4 text-[10px] font-medium tracking-wide text-[var(--ls-text-tertiary)]">{index === 1 ? (language === "zh-CN" ? "工作区" : "Workspace") : (language === "zh-CN" ? "管理" : "Manage")}</p> : null}
               <Tooltip open={sidebarExpanded ? false : undefined}>
                 <TooltipTrigger asChild>
                   <Link
@@ -384,7 +386,7 @@ export function LuminousConsoleShell({
         />
       ) : null}
 
-      <nav aria-hidden={commandOpen || undefined} aria-label="Mobile navigation" className="luminous-frosted fixed inset-x-0 bottom-0 z-40 grid grid-cols-5 border-t border-[var(--ls-line)] px-2 pb-[max(.5rem,env(safe-area-inset-bottom))] pt-2 md:hidden">
+      <nav aria-hidden={commandOpen || undefined} aria-label="Mobile navigation" className="luminous-frosted fixed inset-x-0 bottom-0 z-40 grid grid-cols-6 border-t border-[var(--ls-line)] px-2 pb-[max(.5rem,env(safe-area-inset-bottom))] pt-2 md:hidden">
         {mobileItems.map((item) => {
           const href = `/${org}/${item.key}`;
           const active = pathname.startsWith(href) || (item.key === "issues" && pathname.startsWith(`/${org}/provider-issues`));
@@ -393,7 +395,7 @@ export function LuminousConsoleShell({
             <Link
               aria-current={active ? "page" : undefined}
               className={cn(
-                "luminous-focus flex flex-col items-center gap-1 rounded-[10px] py-1.5 text-[10px] font-medium",
+                "luminous-focus flex flex-col items-center gap-1 rounded-[10px] py-1.5 text-center text-[10px] font-medium",
                 active ? "text-[var(--ls-accent)]" : "text-[var(--ls-text-tertiary)]",
               )}
               href={href}
@@ -455,6 +457,7 @@ function commandItemsFor(org: string, language: UiLanguage): CommandItem[] {
     { label: label("Pull requests", "合并请求"), description: label("Review decisions and revision-bound evidence", "审核结论和版本关联证据"), href: route("/reviews"), icon: GitPullRequest },
     { label: label("Work queue", "工作队列"), description: label("Running and needs-attention review runs", "执行中及需要人工处理的审核"), href: route("/tasks?tab=running"), icon: CircleGauge },
     { label: label("Agent work", "Agent 任务"), description: label("Issue-to-PR admission, classification, plans, and approvals", "Issue 到 PR 的准入、分类、计划与审批"), href: route("/agent-work"), icon: SquareTerminal },
+    { label: label("Work plans", "工作计划"), description: label("Plan and release work across repositories", "跨仓拆单、审批和依赖门禁"), href: route("/work-plans"), icon: ListTree },
     { label: label("CLI reviews", "CLI 审核"), description: label("Review admission and reproducible CLI evidence", "CLI 审核准入与可复现证据"), href: route("/cli-reviews"), icon: SquareTerminal },
     { label: label("Review commands", "审核命令"), description: label("Provider comment commands and Console shortcuts", "平台评论命令和控制台快捷操作"), href: route("/review-commands"), icon: SquareTerminal },
     { label: label("Review settings", "审核设置"), description: label("Scope, prompts, summaries, and lifecycle messages", "审核范围、提示词、摘要和状态消息"), href: route("/review-config/general"), icon: ShieldCheck },

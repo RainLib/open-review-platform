@@ -266,7 +266,7 @@ func NormalizeGitHubIssue(deliveryID string, body []byte, now time.Time) (domain
 	if payload.Action != "opened" && payload.Action != "edited" && payload.Action != "reopened" {
 		return domain.ProviderIssueEvent{}, false, nil
 	}
-	if payload.Issue.PullRequest != nil || strings.EqualFold(payload.Issue.User.Type, "Bot") || strings.Contains(payload.Issue.Body, "open-review-platform:external-issue:") {
+	if payload.Issue.PullRequest != nil || strings.EqualFold(payload.Issue.User.Type, "Bot") || openReviewIssueMarker(payload.Issue.Body) {
 		return domain.ProviderIssueEvent{}, false, nil
 	}
 	installationID := providerActorID(payload.Installation.ID)
@@ -567,7 +567,7 @@ func NormalizeGitLabIssue(deliveryID string, body []byte, now time.Time) (domain
 	if payload.ObjectKind != "issue" || (payload.ObjectAttributes.Action != "open" && payload.ObjectAttributes.Action != "update" && payload.ObjectAttributes.Action != "reopen") {
 		return domain.ProviderIssueEvent{}, false, nil
 	}
-	if payload.User.Bot || strings.HasSuffix(strings.ToLower(payload.User.Username), "-bot") || strings.Contains(payload.ObjectAttributes.Description, "open-review-platform:external-issue:") {
+	if payload.User.Bot || strings.HasSuffix(strings.ToLower(payload.User.Username), "-bot") || openReviewIssueMarker(payload.ObjectAttributes.Description) {
 		return domain.ProviderIssueEvent{}, false, nil
 	}
 	if deliveryID == "" {
@@ -600,6 +600,10 @@ func NormalizeGitLabIssue(deliveryID string, body []byte, now time.Time) (domain
 		Body: boundedRunes(payload.ObjectAttributes.Description, 30000), Author: boundedRunes(payload.User.Username, 255), AuthorType: "User",
 		Labels: labels, Payload: append(json.RawMessage(nil), body...), ReceivedAt: now.UTC(),
 	}, true, nil
+}
+
+func openReviewIssueMarker(body string) bool {
+	return strings.Contains(body, "open-review-platform:external-issue:") || strings.Contains(body, domain.WorkPlanMarkerPrefix)
 }
 
 func boundedRunes(value string, maximum int) string {

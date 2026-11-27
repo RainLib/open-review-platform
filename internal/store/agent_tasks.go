@@ -123,8 +123,10 @@ func (s *PostgresStore) CreateAgentTask(ctx context.Context, actor, tenantSlug s
 }
 
 type agentIssueSelection struct {
-	analysisID       uuid.UUID
-	expectedRevision int
+	analysisID         uuid.UUID
+	expectedRevision   int
+	workPlanItemID     uuid.UUID
+	workPlanGeneration int
 }
 
 func (s *PostgresStore) createAgentTask(ctx context.Context, actor, tenantSlug string, input domain.AgentTaskInput, selection *agentIssueSelection) (domain.AgentTask, error) {
@@ -150,7 +152,37 @@ func (s *PostgresStore) createAgentTask(ctx context.Context, actor, tenantSlug s
 	}
 	var expectedInstallationID uuid.UUID
 	var automaticRevision string
-	if selection != nil {
+	requestedBy := actor
+	workPlanSelection := selection != nil && selection.workPlanItemID != uuid.Nil
+	if workPlanSelection {
+		item, itemErr := loadWorkPlanDeliveryTx(ctx, tx, selection.workPlanItemID)
+		if errors.Is(itemErr, pgx.ErrNoRows) {
+			return domain.AgentTask{}, ErrNotFound
+		}
+		if itemErr != nil {
+			return domain.AgentTask{}, itemErr
+		}
+		if !workPlanOwner(role) || item.Actor != actor || item.TenantID != tenantID {
+			return domain.AgentTask{}, ErrForbidden
+		}
+		if item.Generation != selection.workPlanGeneration || item.IssueState != "published" || item.Number <= 0 {
+			return domain.AgentTask{}, ErrConflict
+		}
+		if item.AgentTaskID != nil {
+			return scanAgentTask(tx.QueryRow(ctx, `SELECT `+agentTaskColumns+` FROM agent_tasks WHERE id=$1 AND tenant_id=$2`, *item.AgentTaskID, tenantID))
+		}
+		if item.AdmittedAt != nil {
+			return domain.AgentTask{}, ErrConflict
+		}
+		var ready bool
+		if err = tx.QueryRow(ctx, `SELECT work_plan_item_ready($1)`, item.ID).Scan(&ready); err != nil {
+			return domain.AgentTask{}, err
+		}
+		if !ready {
+			return domain.AgentTask{}, errWorkPlanDependenciesPending
+		}
+		input, expectedInstallationID, requestedBy = item.input(), item.Node.InstallationID, item.RequestedBy
+	} else if selection != nil {
 		var title, body string
 		var labels []string
 		var revision int
@@ -186,6 +218,15 @@ func (s *PostgresStore) createAgentTask(ctx context.Context, actor, tenantSlug s
 	}
 	if expectedInstallationID != uuid.Nil && installationID != expectedInstallationID {
 		return domain.AgentTask{}, ErrUnknownInstallation
+	}
+	if !workPlanSelection {
+		controlled, err := workPlanOwnsIssueTx(ctx, tx, tenantID, installationID, input.Repository, input.OriginNumber)
+		if err != nil {
+			return domain.AgentTask{}, err
+		}
+		if controlled {
+			return domain.AgentTask{}, ErrConflict
+		}
 	}
 	var policyMode string
 	var policyRevision, maxAttempts, maxExecutionSeconds, maxFeedbackCycles int
@@ -241,7 +282,7 @@ func (s *PostgresStore) createAgentTask(ctx context.Context, actor, tenantSlug s
 	result, err := scanAgentTask(tx.QueryRow(ctx, `
 		INSERT INTO agent_tasks(id,tenant_id,installation_id,provider,api_base_url,repository,origin_kind,origin_number,origin_revision,intent,policy_revision,max_attempts,max_execution_seconds,max_feedback_cycles,executor_profile,decision_backend,execution_branch,requested_by)
 		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
-		RETURNING `+agentTaskColumns, taskID, tenantID, installationID, input.Provider, input.APIBaseURL, input.Repository, input.OriginKind, input.OriginNumber, input.OriginRevision, input.Intent, policyRevision, maxAttempts, maxExecutionSeconds, maxFeedbackCycles, executorProfile, decisionBackend, "agent/"+taskID.String(), actor))
+		RETURNING `+agentTaskColumns, taskID, tenantID, installationID, input.Provider, input.APIBaseURL, input.Repository, input.OriginKind, input.OriginNumber, input.OriginRevision, input.Intent, policyRevision, maxAttempts, maxExecutionSeconds, maxFeedbackCycles, executorProfile, decisionBackend, "agent/"+taskID.String(), requestedBy))
 	if isUniqueViolation(err) {
 		return domain.AgentTask{}, ErrConflict
 	}
@@ -250,6 +291,19 @@ func (s *PostgresStore) createAgentTask(ctx context.Context, actor, tenantSlug s
 	}
 	if _, err = recordAgentTaskClassification(ctx, tx, result, agentdecision.Classify(result, "", "", nil)); err != nil {
 		return domain.AgentTask{}, err
+	}
+	if workPlanSelection {
+		if !result.Workflow.Enabled || !result.Workflow.RequireCriterionEvidence || len(result.Workflow.RequiredChecks) == 0 {
+			return domain.AgentTask{}, ErrAgentTaskDisabled
+		}
+		tag, linkErr := tx.Exec(ctx, `UPDATE work_plan_items SET agent_task_id=$3,admitted_at=now(),error_code='' WHERE id=$1 AND generation=$2 AND admitted_at IS NULL`,
+			selection.workPlanItemID, selection.workPlanGeneration, result.ID)
+		if linkErr != nil {
+			return domain.AgentTask{}, linkErr
+		}
+		if tag.RowsAffected() != 1 {
+			return domain.AgentTask{}, ErrConflict
+		}
 	}
 	if err = queueAgentTaskSourceResolution(ctx, tx, result.ID); err != nil {
 		return domain.AgentTask{}, err
@@ -290,6 +344,13 @@ func (s *PostgresStore) ProcessAutomaticAgentTask(ctx context.Context, event dom
 	installation, err := resolveInboundInstallation(ctx, tx, event.Provider, event.APIBaseURL, event.InstallationExternalID, event.Repository)
 	if err != nil {
 		return domain.AgentTaskCommandOutcome{}, err
+	}
+	controlled, err := workPlanOwnsIssueTx(ctx, tx, installation.TenantID, installation.ID, event.Repository, event.IssueNumber)
+	if err != nil {
+		return domain.AgentTaskCommandOutcome{}, err
+	}
+	if controlled || strings.Contains(event.Body, domain.WorkPlanMarkerPrefix) {
+		return domain.AgentTaskCommandOutcome{Reason: "Agent admission for this Issue is managed by its Work Plan"}, nil
 	}
 	var mode, profile, label, decisionBackend string
 	var policyRevision, maxAttempts, maxExecutionSeconds, maxFeedbackCycles int
@@ -1430,6 +1491,9 @@ func (s *PostgresStore) RecordAgentTaskSourceSnapshot(ctx context.Context, taskI
 			!source.MatchesContent(snapshot.Issue.Title, snapshot.Issue.Body, snapshot.Issue.Labels) {
 			return domain.AgentTask{}, ErrInvalidAgentTask
 		}
+		if err := checkWorkPlanIssueAdmissionTx(ctx, tx, task, snapshot.Issue.Body); err != nil {
+			return domain.AgentTask{}, err
+		}
 		task.SourceBaseRef = snapshot.BaseRef
 		delivery, err := identity.DeliveryTargetForIssue(task)
 		if err != nil || (snapshot.TargetBranch != "" && snapshot.TargetBranch != delivery.TargetBranch) ||
@@ -1599,6 +1663,13 @@ func (s *PostgresStore) ClaimAgentTaskAttempt(ctx context.Context, workerID stri
 	if !allowed {
 		return nil, ErrNoQueuedAgentTask
 	}
+	allowed, e = workPlanExecutionAllowedTx(ctx, tx, task)
+	if e != nil {
+		return nil, e
+	}
+	if !allowed {
+		return nil, ErrNoQueuedAgentTask
+	}
 	// The first claimant advances the task revision to executing inside this
 	// transaction. A broker redelivery may reclaim an expired pre-adapter
 	// lease, but an attached job may already have run code and belongs to the
@@ -1672,6 +1743,9 @@ func (s *PostgresStore) ClaimAgentTaskAttempt(ctx context.Context, workerID stri
 	}
 	if err != nil {
 		return nil, fmt.Errorf("lease agent task attempt: %w", err)
+	}
+	if err = freezeWorkPlanAttemptDependencies(ctx, tx, task, attempt.ID); err != nil {
+		return nil, err
 	}
 	if queued {
 		if _, err = tx.Exec(ctx, `UPDATE agent_tasks SET state='executing',revision=revision+1,updated_at=now() WHERE id=$1 AND state='execution_queued' AND revision=$2`, request.TaskID, request.TaskRevision); err != nil {
@@ -1790,6 +1864,10 @@ func (s *PostgresStore) LoadAgentTaskAttemptTarget(ctx context.Context, attemptI
 		return domain.AgentTaskAttemptTarget{}, fmt.Errorf("load approved agent plan target: %w", err)
 	}
 	target := domain.AgentTaskAttemptTarget{Attempt: attempt, Task: task, Plan: plan}
+	target.WorkPlanPrerequisites, err = s.loadWorkPlanAttemptDependencies(ctx, attempt.ID)
+	if err != nil {
+		return target, err
+	}
 	target.Campaign, err = s.loadCampaignBinding(ctx, task)
 	if err != nil {
 		return target, err
@@ -1888,6 +1966,13 @@ func (s *PostgresStore) ClaimAgentTaskAdapterStart(ctx context.Context, attemptI
 	}
 	if err != nil {
 		return fmt.Errorf("claim agent adapter start: %w", err)
+	}
+	allowed, err := workPlanStartAllowedTx(ctx, tx, taskID, attemptID)
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		return ErrAgentTaskClaimLost
 	}
 	if _, err = tx.Exec(ctx, `INSERT INTO audit_events(tenant_id,actor_subject,action,target,metadata)
 		SELECT tenant_id,'agent-adapter','agent_task.adapter_started',$1::text,jsonb_build_object('adapter_job_id',$2::text)
@@ -2317,6 +2402,15 @@ func (s *PostgresStore) ProcessAgentTaskCommand(ctx context.Context, event domai
 	}
 	if !canManageAgentTasks(role) {
 		return reject("your workspace role is not allowed to request Agent tasks")
+	}
+	if command == "implement" {
+		controlled, err := workPlanOwnsIssueTx(ctx, tx, installation.TenantID, installation.ID, event.Repository, event.IssueNumber)
+		if err != nil {
+			return domain.AgentTaskCommandOutcome{}, err
+		}
+		if controlled || strings.Contains(event.IssueBody, domain.WorkPlanMarkerPrefix) {
+			return reject("Agent admission for this Issue is managed by its Work Plan")
+		}
 	}
 	issueRevisions := []string{source.Revision, domain.AgentAutomaticIssueRevision(source.Provider, source.APIBaseURL, source.Repository, source.Number, event.IssueTitle, event.IssueBody, event.IssueLabels)}
 	if command == "approve" {

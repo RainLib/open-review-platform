@@ -30,6 +30,7 @@ type providerExternalIssue struct {
 	IID         int64  `json:"iid"`
 	HTMLURL     string `json:"html_url"`
 	WebURL      string `json:"web_url"`
+	Title       string `json:"title"`
 	Body        string `json:"body"`
 	Description string `json:"description"`
 }
@@ -111,10 +112,8 @@ func (p *HTTPPublisher) publishGitHubExternalIssue(ctx context.Context, publicat
 	if err != nil {
 		return ExternalIssueResult{}, fmt.Errorf("list GitHub external issues: %w", err)
 	}
-	for _, issue := range issues {
-		if strings.Contains(issue.Body, publication.Marker) {
-			return externalIssueResult(issue, "github")
-		}
+	if existing, found, err := recoverExternalIssue(issues, publication, domain.ProviderGitHub); found || err != nil {
+		return existing, err
 	}
 	payload := map[string]any{"title": publication.Title, "body": publication.Body}
 	if len(publication.Labels) > 0 {
@@ -140,10 +139,8 @@ func (p *HTTPPublisher) publishGitLabExternalIssue(ctx context.Context, publicat
 	if err != nil {
 		return ExternalIssueResult{}, fmt.Errorf("list GitLab external issues: %w", err)
 	}
-	for _, issue := range issues {
-		if strings.Contains(issue.Description, publication.Marker) {
-			return externalIssueResult(issue, "gitlab")
-		}
+	if existing, found, err := recoverExternalIssue(issues, publication, domain.ProviderGitLab); found || err != nil {
+		return existing, err
 	}
 	payload := map[string]any{"title": publication.Title, "description": publication.Body}
 	if len(publication.Labels) > 0 {
@@ -188,6 +185,36 @@ func (p *HTTPPublisher) gitLabExternalIssues(ctx context.Context, endpoint, toke
 		}
 		return issues, nil
 	})
+}
+
+// A work plan receipt is an executable source binding. Do not adopt a
+// copied marker attached to different text or pick an arbitrary duplicate.
+func recoverExternalIssue(issues []providerExternalIssue, p domain.ExternalIssuePublication, provider domain.Provider) (ExternalIssueResult, bool, error) {
+	workPlan := strings.HasPrefix(p.Marker, domain.WorkPlanMarkerPrefix)
+	var matched *providerExternalIssue
+	for i := range issues {
+		issue := &issues[i]
+		body := issue.Body
+		if provider == domain.ProviderGitLab {
+			body = issue.Description
+		}
+		if !strings.Contains(body, p.Marker) {
+			continue
+		}
+		if !workPlan {
+			result, err := externalIssueResult(*issue, string(provider))
+			return result, true, err
+		}
+		if matched != nil || strings.TrimSpace(issue.Title) != strings.TrimSpace(p.Title) || strings.TrimSpace(body) != strings.TrimSpace(p.Body) {
+			return ExternalIssueResult{}, false, fmt.Errorf("work plan Issue marker does not identify one exact approved Issue")
+		}
+		matched = issue
+	}
+	if matched == nil {
+		return ExternalIssueResult{}, false, nil
+	}
+	result, err := externalIssueResult(*matched, string(provider))
+	return result, true, err
 }
 
 func externalIssueResult(issue providerExternalIssue, provider string) (ExternalIssueResult, error) {

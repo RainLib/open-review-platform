@@ -1,0 +1,267 @@
+"use client";
+
+import Link from "next/link";
+import { ExternalLink, ListTree, Plus, RefreshCw } from "lucide-react";
+import { useEffect, useState, type FormEvent } from "react";
+
+import type { ProviderInstallation } from "@/lib/control-api";
+import type { CampaignRepository } from "@/lib/agent-campaign";
+import { useUiLanguage, useWorkflowStatus } from "./ui-language-context";
+
+type Installation = Pick<ProviderInstallation, "id" | "provider" | "repository_scope">;
+type Summary = { id: string; title: string; state: "draft" | "approved"; revision: number };
+type Node = {
+  key: string; repository: string; title: string; description: string; scope: string;
+  acceptance_criteria: string[]; depends_on: string[];
+};
+type Item = {
+  id: string; node: Node; provider: "github" | "gitlab"; issue_state: "unpublished" | "queued" | "failed" | "published";
+  issue_number?: number; issue_url?: string; agent_task_id?: string; agent_task_state?: string;
+  acceptance_state?: string; dependencies_ready: boolean; blocked_by: string[]; error_code?: string;
+};
+type Detail = Summary & {
+  draft: { requirement: string; concurrency: number }; plan_sha256: string;
+  items: Item[]; can_edit: boolean; can_approve: boolean; can_retry: boolean;
+};
+
+const panel = "rounded-xl border border-[var(--ls-line)] bg-[var(--ls-surface)] p-4 sm:p-5";
+const button = "luminous-focus inline-flex min-h-10 items-center justify-center gap-2 rounded-lg border border-[var(--ls-line)] px-3 py-2 text-sm disabled:opacity-40";
+const secondary = "text-sm text-[var(--ls-text-secondary)]";
+const link = "luminous-focus inline-flex items-center gap-1 text-sm font-medium text-[var(--ls-accent)]";
+
+async function api<T>(path: string, method: "GET" | "POST" | "PUT" = "GET", body?: unknown, signal?: AbortSignal): Promise<T> {
+  const result = await fetch(path, { method, signal, cache: "no-store",
+    body: body === undefined ? undefined : JSON.stringify(body),
+    headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+  });
+  const data = await result.json().catch(() => ({}));
+  if (!result.ok) throw new Error(data.error ?? `HTTP ${result.status}`);
+  return data as T;
+}
+
+function draftTemplate() {
+  return JSON.stringify({
+    idempotency_key: crypto.randomUUID(),
+    title: "",
+    requirement: "",
+    concurrency: 2,
+    items: [{
+      key: "first-deliverable", installation_id: "", repository: "", title: "",
+      description: "", scope: "", acceptance_criteria: [""], depends_on: [],
+    }],
+  }, null, 2);
+}
+
+export function WorkPlanManager({ org, canDraft, installations }: { org: string; canDraft: boolean; installations: Installation[] }) {
+  const zh = useUiLanguage() === "zh-CN";
+  const workflowStatus = useWorkflowStatus();
+  const endpoint = `/api/tenants/${encodeURIComponent(org)}/work-plans`;
+  const [plans, setPlans] = useState<Summary[]>([]);
+  const [detail, setDetail] = useState<Detail>();
+  const [raw, setRaw] = useState<string>();
+  const [busy, setBusy] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [installation, setInstallation] = useState(installations[0]?.id ?? "");
+  const [catalog, setCatalog] = useState<{ repositories: CampaignRepository[]; complete: boolean }>();
+  const saved = detail ? JSON.stringify(detail.draft, null, 2) : undefined;
+  const dirty = raw !== undefined && raw !== saved;
+
+  useEffect(() => {
+    const controller = new AbortController();
+    api<{ work_plans: Summary[] }>(endpoint, "GET", undefined, controller.signal)
+      .then(result => { if (!controller.signal.aborted) setPlans(result.work_plans); })
+      .catch((err: Error) => { if (!controller.signal.aborted) setError(err.message); })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [endpoint]);
+
+  async function perform(action: () => Promise<void>) {
+    setBusy(true);
+    setError("");
+    try { await action(); }
+    catch (err) { setError(err instanceof Error ? err.message : zh ? "操作失败" : "Operation failed"); }
+    finally { setBusy(false); }
+  }
+
+  function show(next: Detail) {
+    setDetail(next);
+    setRaw(next.can_edit ? JSON.stringify(next.draft, null, 2) : undefined);
+  }
+
+  async function refresh() {
+    const [list, next] = await Promise.all([
+      api<{ work_plans: Summary[] }>(endpoint),
+      detail ? api<Detail>(`${endpoint}/${detail.id}`) : Promise.resolve(undefined),
+    ]);
+    setPlans(list.work_plans);
+    if (next) show(next);
+  }
+
+  function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    void perform(async () => {
+      let value: unknown;
+      try { value = JSON.parse(raw ?? ""); }
+      catch { throw new Error(zh ? "请输入有效的 JSON 工作计划。" : "Enter a valid JSON work plan."); }
+      const next = detail
+        ? await api<Detail>(`${endpoint}/${detail.id}`, "PUT", { revision: detail.revision, draft: value })
+        : await api<Detail>(endpoint, "POST", value);
+      setPlans(items => [next, ...items.filter(item => item.id !== next.id)]);
+      show(next);
+    });
+  }
+
+  function approve() {
+    if (!detail?.can_approve || dirty) return;
+    void perform(async () => {
+      const next = await api<Detail>(`${endpoint}/${detail.id}/approve`, "POST", {
+        revision: detail.revision, plan_sha256: detail.plan_sha256,
+      });
+      setPlans(items => items.map(item => item.id === next.id ? next : item));
+      show(next);
+    });
+  }
+
+  function retry(item: Item) {
+    if (!detail?.can_retry) return;
+    void perform(async () => {
+      await api(`${endpoint}/${detail.id}/items/${item.id}/retry`, "POST", {});
+      show(await api<Detail>(`${endpoint}/${detail.id}`));
+    });
+  }
+
+  const issueLabel = zh
+    ? { unpublished: "未发单", queued: "等待发单", failed: "发单待确认", published: "已发单" }
+    : { unpublished: "Not published", queued: "Queued", failed: "Publication unconfirmed", published: "Published" };
+  const planLabel = zh ? { draft: "草稿", approved: "已批准" } : { draft: "Draft", approved: "Approved" };
+  const issueError: Record<string, string> = zh ? {
+    publication_actor_unavailable: "批准人不再拥有发布权限。可由当前管理员重试。",
+    repository_unavailable: "仓库连接、范围或 Agent 策略不可用。恢复配置后重试。",
+    repository_changed: "仓库连接目标已变化。核对原计划后重试。",
+    provider_issue_unconfirmed: "未确认 Issue 回执。重试会先查已创建的 Issue。",
+    agent_admission_blocked: "Issue 已保留，Agent 任务尚未接收。重试不会重复建单。",
+  } : {
+    publication_actor_unavailable: "The approving operator no longer has permission. A current admin can retry.",
+    repository_unavailable: "Restore the repository connection, scope or Agent policy, then retry.",
+    repository_changed: "The provider route changed. Verify the original target before retrying.",
+    provider_issue_unconfirmed: "The Issue receipt is unconfirmed. A retry checks for an existing Issue first.",
+    agent_admission_blocked: "The Issue is retained, but Agent intake is blocked. A retry does not create another Issue.",
+  };
+
+  return (
+    <div className="space-y-5">
+      <header className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <h1 className="flex items-center gap-2 text-2xl font-semibold"><ListTree className="size-5" aria-hidden="true" />{zh ? "跨仓工作计划" : "Cross-repository work plans"}</h1>
+          <p className={`mt-2 max-w-3xl ${secondary}`}>{zh ? "导入拆单 Bot 的计划，审阅每个仓库的交付范围与依赖。批准后发单，上游验收后才启动依赖任务。" : "Import a planner draft and review delivery scope and dependencies by repository. Approval publishes Issues. Accepted prerequisites release dependent work."}</p>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <button className={button} disabled={busy || loading || dirty} onClick={() => void perform(refresh)}><RefreshCw className="size-4" aria-hidden="true" />{zh ? "刷新状态" : "Refresh status"}</button>
+          {canDraft && <button className={button} disabled={busy || loading || dirty} onClick={() => { setError(""); setDetail(undefined); setRaw(draftTemplate()); }}><Plus className="size-4" aria-hidden="true" />{zh ? "导入 Bot 草稿" : "Import planner draft"}</button>}
+        </div>
+      </header>
+
+      {error && <p role="alert" className="rounded-lg border border-red-500/30 bg-red-500/5 p-3 text-sm">{error}</p>}
+
+      <div className="grid items-start gap-4 lg:grid-cols-[minmax(13rem,18rem)_minmax(0,1fr)]">
+        <aside className={panel} aria-label={zh ? "工作计划列表" : "Work plan list"}>
+          <h2 className="mb-3 font-semibold">{zh ? "工作计划" : "Work plans"}</h2>
+          {loading ? <p className={secondary}>{zh ? "加载中…" : "Loading…"}</p> : plans.length === 0 ? <p className={secondary}>{zh ? "暂无计划。" : "No work plans yet."}</p> : (
+            <ul className="space-y-1">{plans.map(plan => (
+              <li key={plan.id}>
+                <button className="luminous-focus block w-full break-words rounded-lg p-2 text-left text-sm hover:bg-[var(--ls-surface-muted)] aria-pressed:bg-[var(--ls-accent-soft)]" aria-pressed={detail?.id === plan.id}
+                  disabled={busy || dirty} onClick={() => void perform(async () => show(await api<Detail>(`${endpoint}/${plan.id}`)))}>
+                  <span className="block font-medium">{plan.title}</span><span className={secondary}>{planLabel[plan.state]} · r{plan.revision}</span>
+                </button>
+              </li>
+            ))}</ul>
+          )}
+        </aside>
+
+        <div className="min-w-0 space-y-4">
+          {raw !== undefined && (
+            <form className={`${panel} space-y-3`} onSubmit={save}>
+              <div className="space-y-1">
+                <label htmlFor="work-plan-draft" className="block font-semibold">{detail ? zh ? "编辑工作计划" : "Edit draft" : zh ? "粘贴 Bot 输出的 JSON" : "Paste the planner's JSON"}</label>
+                <p className={secondary}>{zh ? "使用仓库内的 openreview-work-planner 技能生成草稿。保存草稿不会发单。" : "Use the repository's openreview-work-planner skill. Saving a draft does not create Issues."}</p>
+              </div>
+              <textarea id="work-plan-draft" spellCheck={false} rows={detail ? 8 : 14} value={raw} onChange={event => setRaw(event.target.value)}
+                className="luminous-focus w-full rounded-lg border border-[var(--ls-line)] bg-[var(--ls-surface-muted)] p-3 font-mono text-xs" disabled={busy} />
+              <div className="flex flex-wrap gap-2">
+                <button type="submit" className={button} disabled={busy || !dirty}>{zh ? "保存草稿" : "Save draft"}</button>
+                {dirty && <button type="button" className={button} disabled={busy} onClick={() => setRaw(saved)}>{zh ? "放弃未保存更改" : "Discard unsaved changes"}</button>}
+              </div>
+              {installations.length > 0 && (
+                <details className={secondary}>
+                  <summary className="cursor-pointer">{zh ? "查询已连接仓库及路由 ID" : "Look up connected repositories and routing IDs"}</summary>
+                  <div className="my-2 flex flex-wrap gap-2">
+                    <select aria-label={zh ? "连接" : "Installation"} value={installation} onChange={event => { setInstallation(event.target.value); setCatalog(undefined); }}
+                      className="max-w-full rounded-lg border border-[var(--ls-line)] bg-[var(--ls-surface)] p-2" disabled={busy}>
+                      {installations.map(item => <option key={item.id} value={item.id}>{item.provider} · {item.repository_scope}</option>)}
+                    </select>
+                    <button type="button" className={button} disabled={busy || !installation} onClick={() => void perform(async () => {
+                      setCatalog(await api<{ repositories: CampaignRepository[]; complete: boolean }>(`/api/tenants/${encodeURIComponent(org)}/agent-campaign-repositories?installation_id=${encodeURIComponent(installation)}`));
+                    })}>{zh ? "查询" : "Look up"}</button>
+                  </div>
+                  {catalog && <>
+                    {!catalog.complete && <p>{zh ? "清单可能不完整，请刷新连接库存。" : "The inventory may be incomplete. Refresh the connection inventory."}</p>}
+                    {catalog.repositories.length === 0 ? <p>{zh ? "没有可用仓库。" : "No repositories available."}</p> : <ul className="max-h-56 space-y-1 overflow-auto">{catalog.repositories.map(repo => <li key={repo.repository} className="break-all"><code>{repo.repository} · {repo.installation_id}</code></li>)}</ul>}
+                  </>}
+                </details>
+              )}
+            </form>
+          )}
+
+          {detail && (
+            <section className="space-y-3" aria-label={detail.title}>
+              <div className={panel}>
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h2 className="break-words text-lg font-semibold">{detail.title}</h2>
+                    <p className={secondary}>{planLabel[detail.state]} · r{detail.revision} · {zh ? "最大并行数" : "Concurrency"} {detail.draft.concurrency}</p>
+                  </div>
+                  {detail.can_approve && <button className={`${button} bg-[var(--ls-accent-soft)] text-[var(--ls-accent)]`} disabled={busy || dirty} onClick={approve}>
+                    {zh ? `批准并发出 ${detail.items.length} 个 Issue` : `Approve and publish ${detail.items.length} Issues`}
+                  </button>}
+                </div>
+                <p className={`mt-3 whitespace-pre-wrap break-words ${secondary}`}>{detail.draft.requirement}</p>
+              </div>
+              {detail.items.map(item => (
+                <article className={panel} key={item.id}>
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className={`break-all ${secondary}`}>{item.provider} / {item.node.repository} · <code>{item.node.key}</code></p>
+                      <h3 className="mt-1 break-words font-semibold">{item.node.title}</h3>
+                    </div>
+                    <span className={secondary}>{issueLabel[item.issue_state]}</span>
+                  </div>
+                  {item.node.depends_on.length > 0 && (
+                    <p className={`mt-2 break-words ${secondary}`}>
+                      {item.dependencies_ready
+                        ? (zh ? "上游验收通过" : "Prerequisites accepted")
+                        : (zh ? "等待上游验收" : "Waiting on acceptance")} · {(item.dependencies_ready ? item.node.depends_on : item.blocked_by).join(", ")}
+                    </p>
+                  )}
+                  <details className="mt-3 text-sm">
+                    <summary className="cursor-pointer font-medium">{zh ? "实施范围和验收" : "Scope and acceptance"}</summary>
+                    <p className="mt-2 whitespace-pre-wrap break-words">{item.node.description}</p>
+                    <p className={`mt-1 whitespace-pre-wrap break-words ${secondary}`}>{item.node.scope}</p>
+                    <ul className="mt-2 list-disc space-y-1 pl-5">{item.node.acceptance_criteria.map(criterion => <li key={criterion} className="break-words">{criterion}</li>)}</ul>
+                  </details>
+                  <div className="mt-3 flex flex-wrap items-center gap-3">
+                    {item.issue_url && <a className={link} href={item.issue_url} target="_blank" rel="noreferrer">Issue #{item.issue_number} <ExternalLink className="size-3" aria-hidden="true" /></a>}
+                    {item.agent_task_id && <Link className={link} href={`/${encodeURIComponent(org)}/agent-work?task=${encodeURIComponent(item.agent_task_id)}`}>{zh ? "Agent 任务" : "Agent task"} · {workflowStatus(item.agent_task_state ?? "")}</Link>}
+                    {item.acceptance_state && <span className={secondary}>{item.acceptance_state === "stale_acceptance" ? (zh ? "验收凭据需刷新" : "Acceptance evidence needs refresh") : workflowStatus(item.acceptance_state)}</span>}
+                    {detail.can_retry && !item.agent_task_id && item.error_code && <button className={button} disabled={busy} onClick={() => retry(item)}>{zh ? "重试此项" : "Retry this item"}</button>}
+                  </div>
+                  {item.error_code && <p className={`mt-2 ${secondary}`}>{issueError[item.error_code] ?? item.error_code}</p>}
+                </article>
+              ))}
+            </section>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

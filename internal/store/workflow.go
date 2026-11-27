@@ -2870,7 +2870,7 @@ func (s *PostgresStore) ClaimOutbox(ctx context.Context, relayID string, limit i
 				WHEN topic = 'review.interaction.admission' THEN 24
 				WHEN topic IN ('review.run.cancelled', 'review.run.superseded', 'review.run.failed', 'review.run.needs_attention') THEN 16
 				WHEN topic = 'review.run.admitted' AND payload ->> 'review_mode' = 'security' THEN 8
-				WHEN topic = 'external.issue.create' THEN 8
+				WHEN topic IN ('external.issue.create','work.plan.issue.create') THEN 8
 				WHEN topic = 'notification.destination.test' THEN 6
 				ELSE 4
 			END DESC, created_at, id

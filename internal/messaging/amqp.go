@@ -51,6 +51,7 @@ func topologyBindings() []topologyBinding {
 		{"openreview.interaction.response.v1", "review.interaction.response"},
 		{"openreview.interaction.admission.v1", "review.interaction.admission"},
 		{"openreview.external-issue.publish.v1", "external.issue.create"},
+		{"openreview.external-issue.publish.v1", domain.WorkPlanIssueTopic},
 		{"openreview.external-issue.publish.v1", "external.issue.close"},
 		{"openreview.provider-issue.triage.v1", "provider.issue.acknowledge"},
 		{"openreview.provider-issue.triage.v1", "provider.issue.analyze"},
@@ -361,7 +362,7 @@ func outboxMessagePriority(message domain.OutboxMessage) uint8 {
 		return 16
 	case "review.run.cancelled", "review.run.superseded", "review.run.failed", "review.run.needs_attention":
 		return 16
-	case "external.issue.create", "external.issue.close", "provider.issue.acknowledge":
+	case "external.issue.create", "external.issue.close", domain.WorkPlanIssueTopic, "provider.issue.acknowledge":
 		return 8
 	case "provider.issue.analyze":
 		return 4

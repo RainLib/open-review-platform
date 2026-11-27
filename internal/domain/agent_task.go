@@ -264,11 +264,12 @@ type AgentTaskAttempt struct {
 // isolated adapter. It deliberately omits any provider credential, clone URL,
 // host workspace path, shell argument or unrestricted user prompt.
 type AgentTaskAttemptTarget struct {
-	Campaign *AgentCampaignBinding     `json:"-"`
-	Attempt  AgentTaskAttempt          `json:"attempt"`
-	Task     AgentTask                 `json:"task"`
-	Plan     AgentTaskPlan             `json:"plan"`
-	Feedback *AgentTaskFeedbackBinding `json:"-"`
+	WorkPlanPrerequisites []WorkPlanPrerequisite    `json:"-"`
+	Campaign              *AgentCampaignBinding     `json:"-"`
+	Attempt               AgentTaskAttempt          `json:"attempt"`
+	Task                  AgentTask                 `json:"task"`
+	Plan                  AgentTaskPlan             `json:"plan"`
+	Feedback              *AgentTaskFeedbackBinding `json:"-"`
 }
 
 // AgentTaskSourceTarget is an internal worker-only provider read request. Its
