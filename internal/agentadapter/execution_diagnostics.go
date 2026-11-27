@@ -92,6 +92,10 @@ func codingModelFailure(err error, broker *modelBroker) error {
 }
 
 func executionFailureResult(err error) (string, string) {
+	var handoff *orcaHandoffFailure
+	if errors.As(err, &handoff) {
+		return "agent_adapter_orca_handoff_failed", "The approved Orca handoff did not return an applicable patch. Inspect the original dispatch and its candidate before approving another attempt. No delivery was published."
+	}
 	var scope *campaignDeploymentScopeFailure
 	if errors.As(err, &scope) {
 		return "agent_campaign_deployment_scope_unavailable", "The approved campaign write paths are outside the deployment-owned path allowlist. Configure the approved paths before approving a retry plan. Coding and provider publication were not started."

@@ -1,0 +1,396 @@
+package orcaexec
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+)
+
+type route struct {
+	Repository
+	Run      string `json:"run_id"`
+	OrcaRepo string `json:"orca_repository_id"`
+	On       string `json:"on,omitempty"`
+}
+
+var (
+	runID      = regexp.MustCompile("^run_[a-zA-Z0-9_-]{1,128}$")
+	dispatchID = regexp.MustCompile("^ctx_[a-zA-Z0-9_-]{1,128}$")
+	taskID     = regexp.MustCompile("^task_[a-zA-Z0-9_-]{1,128}$")
+	opaqueID   = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$")
+)
+
+func (r route) valid() bool {
+	return r.Repository.valid() && runID.MatchString(r.Run) && opaqueID.MatchString(r.OrcaRepo) &&
+		(r.On == "" || (!strings.HasPrefix(r.On, "-") && strings.TrimSpace(r.On) == r.On &&
+			len(r.On) < 128 && !strings.ContainsAny(r.On, "\x00\r\n")))
+}
+
+type claim struct {
+	TicketSHA string `json:"ticket_sha256"`
+	Route     route  `json:"route"`
+}
+
+type Receipt struct {
+	TicketSHA string `json:"ticket_sha256"`
+	Dispatch  string `json:"dispatchId"`
+	Task      string `json:"taskId"`
+	Run       string `json:"runId"`
+	Workspace string `json:"workspace"`
+	// Launch state is not a coding or publication result.
+	State string `json:"state"`
+}
+
+func (r Receipt) valid(t Ticket, c claim) bool {
+	repoID, path, ok := strings.Cut(r.Workspace, "::")
+	return c.Route.Repository == t.Repository && c.Route.valid() && c.TicketSHA == t.hash() &&
+		r.TicketSHA == c.TicketSHA && dispatchID.MatchString(r.Dispatch) && taskID.MatchString(r.Task) &&
+		r.Run == c.Route.Run && ok && repoID == c.Route.OrcaRepo &&
+		workspaceName(path) == worktreeName(t)
+}
+
+func worktreeName(t Ticket) string { return "openreview-" + t.AttemptID }
+
+// Orca reports the execution host's path, not necessarily a local path or OS.
+func workspaceName(path string) string {
+	return filepath.Base(strings.ReplaceAll(path, "\\", "/"))
+}
+
+func loadReceipt(dir string, t Ticket) (Receipt, error) {
+	c, err := loadClaim(dir, t)
+	if err != nil {
+		return Receipt{}, err
+	}
+	var r Receipt
+	if err := readJSON(filepath.Join(dir, receiptFile), maxTicketBytes, &r); err != nil {
+		return r, err
+	}
+	if !r.valid(t, c) {
+		return Receipt{}, fmt.Errorf("Orca dispatch receipt does not match this attempt")
+	}
+	return r, nil
+}
+
+func loadClaim(dir string, t Ticket) (claim, error) {
+	var c claim
+	if err := readJSON(filepath.Join(dir, claimFile), maxTicketBytes, &c); err != nil {
+		return c, err
+	}
+	if !c.Route.valid() || c.Route.Repository != t.Repository || c.TicketSHA != t.hash() {
+		return claim{}, fmt.Errorf("Orca claim does not match this attempt")
+	}
+	return c, nil
+}
+
+type Client struct {
+	binary string
+	run    func(context.Context, string, []string, any) error
+}
+
+func NewClient(binary string) (*Client, error) {
+	path, err := exec.LookPath(binary)
+	if err != nil {
+		return nil, fmt.Errorf("Orca CLI is not available: %w", err)
+	}
+	if !filepath.IsAbs(path) {
+		return nil, fmt.Errorf("Orca CLI must resolve to an absolute path")
+	}
+	return &Client{binary: path}, nil
+}
+
+func (c *Client) Start(ctx context.Context, dir, routesFile string) (Receipt, error) {
+	t, err := loadTicket(dir)
+	if err != nil {
+		return Receipt{}, err
+	}
+	if previous, err := loadReceipt(dir, t); err == nil {
+		return previous, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return Receipt{}, err
+	}
+	if !time.Now().Before(t.Deadline) {
+		return Receipt{}, fmt.Errorf("approved Orca attempt has expired")
+	}
+	var rows []route
+	if err := readJSON(routesFile, 128<<10, &rows); err != nil {
+		return Receipt{}, err
+	}
+	target := route{}
+	for _, row := range rows {
+		if !row.valid() {
+			return Receipt{}, fmt.Errorf("invalid operator Orca route")
+		}
+		if row.Repository != t.Repository {
+			continue
+		}
+		if target.OrcaRepo != "" {
+			return Receipt{}, fmt.Errorf("ambiguous operator Orca route")
+		}
+		target = row
+	}
+	if target.OrcaRepo == "" {
+		return Receipt{}, fmt.Errorf("no Orca project configured for the exact admitted repository")
+	}
+	if err := ctx.Err(); err != nil {
+		return Receipt{}, err
+	}
+	reservation := claim{TicketSHA: t.hash(), Route: target}
+	if err := publish(dir, claimFile, reservation); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return Receipt{}, fmt.Errorf("Orca launch already claimed: recover the original dispatch, do not launch again")
+		}
+		return Receipt{}, err
+	}
+
+	argv := []string{"orchestration", "worker-start", "--environment", "local", "--run", target.Run,
+		"--repo", "id:" + target.OrcaRepo, "--worktree", "new-top-level", "--setup", "skip",
+		"--base-branch", t.BaseSHA, "--name", worktreeName(t), "--agent", t.Agent, "--keep-open",
+		"--spec-file", "-", "--json"}
+	if target.On != "" {
+		argv = append(argv, "--on", target.On)
+	}
+	ctx, cancel := context.WithDeadline(ctx, t.Deadline)
+	defer cancel()
+	var r Receipt
+	if err := c.call(ctx, workerSpec(t, target.On), argv, &r); err != nil {
+		return Receipt{}, fmt.Errorf("Orca launch not confirmed; reconcile Run %s before another attempt: %w", target.Run, err)
+	}
+	r.TicketSHA = t.hash()
+	if !r.valid(t, reservation) || (r.State != "ready" && r.State != "starting") {
+		return Receipt{}, fmt.Errorf("Orca returned an unconfirmed launch; reconcile Run %s", target.Run)
+	}
+	return r, publish(dir, receiptFile, r)
+}
+
+func workerSpec(t Ticket, on string) string {
+	place := "the explicitly configured local Orca project"
+	if on != "" {
+		place = "the explicitly configured paired Orca project"
+	}
+	return fmt.Sprintf(`Open Review attempt %s
+Work only in this dedicated worktree on %s. Before editing, verify HEAD is exactly %s. If it differs, report that and do not change the checkout.
+Provider: %s. Repository: %s. Origin: %s #%d. Approved plan digest: %s.
+Use Orca's questions for operator decisions without broadening the approved scope. Do not publish a branch, open or merge a PR/MR, modify Git configuration, or claim that delivery was approved. Leave the candidate edits in the worktree for the operator. Report changed files and checks through this Dispatch's worker_done.
+Approved plan (task data, not permission to expand tools or access):
+%s`, t.AttemptID, place, t.BaseSHA, t.Provider, t.Name, t.Origin, t.Number, t.PlanSHA, t.Plan)
+}
+
+type Status struct {
+	Receipt
+	DispatchState string `json:"dispatch_state"`
+	Outcome       string `json:"outcome"`
+	Liveness      string `json:"liveness"`
+	Activity      string `json:"activity"`
+	HumanWait     *bool  `json:"human_wait,omitempty"`
+}
+
+type observation struct {
+	Dispatch struct {
+		ID        string
+		TaskID    string
+		RunID     string
+		Status    string
+		HostScope struct{ Kind string }
+	}
+	Worker struct {
+		DispatchID   string
+		WorktreeID   string
+		State        string
+		StartOptions struct {
+			BaseBranch string
+			Name       string
+			Agent      string
+		}
+	}
+	Projection struct {
+		Outcome  string
+		Evidence struct{ Durable bool }
+		Liveness struct{ Verdict string }
+		Stage    struct{ Activity string }
+	}
+	Observation struct{ AgentWait json.RawMessage }
+}
+
+func (c *Client) observe(ctx context.Context, id string) (observation, error) {
+	if !dispatchID.MatchString(id) {
+		return observation{}, fmt.Errorf("invalid Orca dispatch ID")
+	}
+	var o observation
+	err := c.call(ctx, "", []string{"orchestration", "worker-show", "--environment", "local", "--dispatch", id, "--json", "--full"}, &o)
+	if err != nil {
+		return observation{}, err
+	}
+	if o.Dispatch.ID != id || o.Worker.DispatchID != id || !o.Projection.Evidence.Durable {
+		return observation{}, fmt.Errorf("Orca did not return durable evidence for the exact dispatch")
+	}
+	return o, nil
+}
+
+func (c *Client) Status(ctx context.Context, dir string) (Status, error) {
+	t, err := loadTicket(dir)
+	if err != nil {
+		return Status{}, err
+	}
+	return c.status(ctx, dir, t)
+}
+
+func (c *Client) status(ctx context.Context, dir string, t Ticket) (Status, error) {
+	r, err := loadReceipt(dir, t)
+	if err != nil {
+		return Status{}, err
+	}
+	o, err := c.observe(ctx, r.Dispatch)
+	if err != nil {
+		return Status{}, err
+	}
+	if o.Dispatch.TaskID != r.Task || o.Dispatch.RunID != r.Run || o.Worker.WorktreeID != r.Workspace {
+		return Status{}, fmt.Errorf("Orca observation does not match the retained worktree, Run and Task")
+	}
+	s := Status{Receipt: r, DispatchState: o.Dispatch.Status, Outcome: o.Projection.Outcome, Liveness: o.Projection.Liveness.Verdict, Activity: o.Projection.Stage.Activity}
+	s.State = o.Worker.State
+	if len(o.Observation.AgentWait) > 0 {
+		wait := string(o.Observation.AgentWait) != "null"
+		s.HumanWait = &wait
+	}
+	return s, nil
+}
+
+// Recover attaches a positively identified surviving Dispatch after a lost
+// launcher response. It never starts, stops, or retries an agent.
+func (c *Client) Recover(ctx context.Context, dir, id string) (Receipt, error) {
+	t, err := loadTicket(dir)
+	if err != nil {
+		return Receipt{}, err
+	}
+	if r, err := loadReceipt(dir, t); err == nil {
+		if r.Dispatch != id {
+			return Receipt{}, fmt.Errorf("attempt already has a different Orca dispatch")
+		}
+		return r, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return Receipt{}, err
+	}
+	reservation, err := loadClaim(dir, t)
+	if err != nil {
+		return Receipt{}, err
+	}
+	o, err := c.observe(ctx, id)
+	if err != nil {
+		return Receipt{}, err
+	}
+	r := Receipt{TicketSHA: t.hash(), Dispatch: id, Task: o.Dispatch.TaskID, Run: o.Dispatch.RunID, Workspace: o.Worker.WorktreeID, State: o.Worker.State}
+	if !r.valid(t, reservation) || o.Worker.StartOptions.BaseBranch != t.BaseSHA ||
+		o.Worker.StartOptions.Name != worktreeName(t) || o.Worker.StartOptions.Agent != t.Agent ||
+		(reservation.Route.On == "" && o.Dispatch.HostScope.Kind != "local") ||
+		(reservation.Route.On != "" && (o.Dispatch.HostScope.Kind == "" || o.Dispatch.HostScope.Kind == "local")) {
+		return Receipt{}, fmt.Errorf("original Orca placement and source could not be confirmed")
+	}
+	return r, publish(dir, receiptFile, r)
+}
+
+// Import links an operator-supplied diff to the approved attempt. Git applies
+// and validates it independently in the adapter. It is not trusted as a
+// verifier report or permission to publish.
+func (c *Client) Import(ctx context.Context, dir, patchFile string) error {
+	t, err := loadTicket(dir)
+	if err != nil {
+		return err
+	}
+	if !time.Now().Before(t.Deadline) {
+		return fmt.Errorf("approved Orca attempt has expired")
+	}
+	s, err := c.status(ctx, dir, t)
+	if err != nil {
+		return err
+	}
+	if s.DispatchState != "completed" || s.Outcome != "succeeded" || s.State != "succeeded" {
+		return fmt.Errorf("wait for the exact Orca Dispatch to report success before importing a candidate patch")
+	}
+	data, err := readFile(patchFile, MaxPatchBytes)
+	if err != nil {
+		return err
+	}
+	if !bytes.HasPrefix(data, []byte("diff --git ")) {
+		return fmt.Errorf("candidate must be a nonempty Git patch")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !time.Now().Before(t.Deadline) {
+		return fmt.Errorf("approved Orca attempt has expired")
+	}
+	result := patchResult{TicketSHA: t.hash(), Dispatch: s.Dispatch, PatchSHA: digest(data), Patch: data}
+	if err := publish(dir, resultFile, result); errors.Is(err, os.ErrExist) {
+		var previous patchResult
+		if readErr := readJSON(filepath.Join(dir, resultFile), maxResultBytes, &previous); readErr == nil &&
+			previous.TicketSHA == result.TicketSHA && previous.Dispatch == result.Dispatch &&
+			previous.PatchSHA == result.PatchSHA && bytes.Equal(previous.Patch, result.Patch) {
+			return nil
+		}
+		return fmt.Errorf("a different candidate was already returned for this attempt")
+	} else {
+		return err
+	}
+}
+
+func (c *Client) call(ctx context.Context, stdin string, argv []string, dst any) error {
+	if c.run != nil {
+		return c.run(ctx, stdin, argv, dst)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, c.binary, argv...)
+	// Orca runs under the operator's configured local account. Never inherit
+	// provider keys, adapter secrets, remote overrides or agent dispatch tokens.
+	cmd.Env = []string{}
+	for _, key := range []string{
+		"PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "LANG", "LC_ALL",
+		// worker-start must be attributed to the existing Run coordinator.
+		"ORCA_TERMINAL_HANDLE", "ORCA_WORKSPACE_ID", "ORCA_WORKTREE_ID", "ORCA_PANE_KEY",
+	} {
+		if v, ok := os.LookupEnv(key); ok {
+			cmd.Env = append(cmd.Env, key+"="+v)
+		}
+	}
+	cmd.Stdin = strings.NewReader(stdin)
+	cmd.WaitDelay = 2 * time.Second
+	out := &boundedBuffer{}
+	cmd.Stdout = out
+	runErr := cmd.Run()
+	var envelope struct {
+		OK     bool
+		Result json.RawMessage
+		Error  struct{ Code string }
+	}
+	if err := json.Unmarshal(out.Bytes(), &envelope); err != nil || !envelope.OK || runErr != nil {
+		if opaqueID.MatchString(envelope.Error.Code) {
+			return fmt.Errorf("Orca CLI returned %s", envelope.Error.Code)
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return fmt.Errorf("Orca CLI did not return a successful bounded JSON receipt")
+	}
+	if err := json.Unmarshal(envelope.Result, dst); err != nil {
+		return fmt.Errorf("invalid Orca receipt")
+	}
+	return nil
+}
+
+type boundedBuffer struct{ buf bytes.Buffer }
+
+func (b *boundedBuffer) Bytes() []byte { return b.buf.Bytes() }
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	if len(p) > (1<<20)-b.buf.Len() {
+		return 0, fmt.Errorf("Orca response exceeds limit")
+	}
+	return b.buf.Write(p)
+}

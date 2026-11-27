@@ -783,6 +783,10 @@ func matchesPublicationCheckpoint(result ExecutionResult, checkpoint *Publicatio
 }
 
 func executionFailureStage(err error) string {
+	var handoff *orcaHandoffFailure
+	if errors.As(err, &handoff) {
+		return "orca_handoff"
+	}
 	var scope *campaignDeploymentScopeFailure
 	if errors.As(err, &scope) {
 		return "campaign_deployment_scope"

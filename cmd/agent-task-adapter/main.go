@@ -18,6 +18,7 @@ import (
 
 	"github.com/RainLib/open-review-platform/internal/agentadapter"
 	"github.com/RainLib/open-review-platform/internal/agentcredentials"
+	"github.com/RainLib/open-review-platform/internal/orcaexec"
 )
 
 func main() {
@@ -86,6 +87,18 @@ func main() {
 			WorkspaceVolume: strings.TrimSpace(os.Getenv("AGENT_ADAPTER_SANDBOX_WORKSPACE_VOLUME")),
 			AdapterHost:     strings.TrimSpace(os.Getenv("AGENT_ADAPTER_SANDBOX_ADAPTER_HOST")),
 		}
+	}
+	handoffDir := strings.TrimSpace(os.Getenv("AGENT_ADAPTER_ORCA_HANDOFF_DIR"))
+	handoffRepos := strings.TrimSpace(os.Getenv("AGENT_ADAPTER_ORCA_REPOSITORIES_FILE"))
+	if handoffDir != "" || handoffRepos != "" {
+		if !strings.EqualFold(environment, "development") || !containerSandbox || pipeline.VerificationProfileFile == "" {
+			log.Fatal("the Orca handoff pilot requires ENVIRONMENT=development and the fixed Docker verifier with repository profiles")
+		}
+		handoff, err := orcaexec.OpenQueue(handoffDir, handoffRepos)
+		if err != nil {
+			log.Fatal(err)
+		}
+		pipeline.OrcaHandoff = handoff
 	}
 	identityPoolSize := intEnv("AGENT_ADAPTER_EXECUTOR_IDENTITY_POOL_SIZE", 0)
 	if identityPoolSize > 0 {

@@ -25,6 +25,7 @@ import (
 	"github.com/RainLib/open-review-platform/internal/agenttasksource"
 	"github.com/RainLib/open-review-platform/internal/domain"
 	"github.com/RainLib/open-review-platform/internal/httpguard"
+	"github.com/RainLib/open-review-platform/internal/orcaexec"
 	"github.com/google/uuid"
 )
 
@@ -56,6 +57,7 @@ type Pipeline struct {
 	CodeModelBroker           ModelBrokerConfig
 	ClaudeModelBroker         ModelBrokerConfig
 	DockerSandbox             *DockerSandboxConfig
+	OrcaHandoff               *orcaexec.Queue
 	jobModelBroker            *modelBroker
 	repairFeedback            string
 	verifyCommand             func(context.Context, string, VerificationProfile) (VerificationEvidence, error)
@@ -83,6 +85,10 @@ func (pipeline Pipeline) Execute(ctx context.Context, jobID string, submission S
 	}
 	if !submission.Limits.Workflow.Valid() || (submission.Task.Campaign != nil && (!submission.Limits.Workflow.Enabled || !submission.Limits.Workflow.RequireCriterionEvidence)) {
 		return ExecutionResult{}, fmt.Errorf("invalid frozen workflow policy")
+	}
+	useOrca := submission.Task.OriginKind != "campaign" && pipeline.OrcaHandoff.Includes(orcaRepository(submission))
+	if useOrca && (!submission.Limits.Workflow.Enabled || verificationProfile == nil) {
+		return ExecutionResult{}, fmt.Errorf("Orca handoff requires the approved repository verification workflow")
 	}
 	if submission.Limits.Workflow.Enabled && verificationProfile == nil {
 		return ExecutionResult{}, fmt.Errorf("complete workflow requires approved repository verification")
@@ -151,6 +157,8 @@ func (pipeline Pipeline) Execute(ctx context.Context, jobID string, submission S
 	}
 	if submission.Task.OriginKind == "campaign" && submission.Task.Campaign != nil && submission.Task.Campaign.Mode == "replace" {
 		err = applyCampaignReplacement(workspace, *submission.Task.Campaign)
+	} else if useOrca {
+		err = pipeline.importOrcaCandidate(ctx, workspace, submission, deadline)
 	} else {
 		err = pipeline.runAgent(ctx, workspace, submission)
 	}
