@@ -39,6 +39,9 @@ type Processor struct {
 }
 
 func (p Processor) Handle(ctx context.Context, message domain.OutboxMessage) error {
+	if message.Topic == domain.WorkPlanAggregateStatusTopic {
+		return p.handleAggregateStatus(ctx, message)
+	}
 	if message.Topic == domain.WorkPlanIssueTopic {
 		return p.handleWorkPlanItem(ctx, message)
 	}
@@ -107,6 +110,21 @@ func (p Processor) handleWorkPlanItem(ctx context.Context, message domain.Outbox
 		result, err := p.Provider.PublishExternalIssue(ctx, input)
 		return result.ExternalID, result.ExternalURL, err
 	})
+}
+
+func (p Processor) handleAggregateStatus(ctx context.Context, message domain.OutboxMessage) error {
+	backend, ok := p.WorkPlans.(interface {
+		PublishWorkPlanAggregateStatus(context.Context, uuid.UUID, store.WorkPlanAggregateStatusWriter) error
+	})
+	provider, publishOK := p.Provider.(interface {
+		PublishWorkPlanAggregateStatus(context.Context, domain.WorkPlanAggregateStatus) error
+	})
+	raw, _ := message.Payload["plan_id"].(string)
+	id, err := uuid.Parse(raw)
+	if !ok || !publishOK || err != nil || id == uuid.Nil || id != message.AggregateID {
+		return fmt.Errorf("invalid work plan aggregate status envelope")
+	}
+	return backend.PublishWorkPlanAggregateStatus(ctx, id, provider.PublishWorkPlanAggregateStatus)
 }
 
 func ReceiptIDFromPayload(payload map[string]any) (uuid.UUID, error) {

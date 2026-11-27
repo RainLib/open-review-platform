@@ -52,6 +52,7 @@ type ExecutionResult struct {
 // It proves which locally validated commit may be reconciled after a crash;
 // the checkpoint alone never proves that a branch or Draft was published.
 type PublicationCheckpoint struct {
+	AggregateProof            *domain.AgentAggregateProof   `json:"aggregate_proof,omitempty"`
 	VerificationCriteria      []domain.AgentCriterionResult `json:"verification_criteria,omitempty"`
 	HeadSHA                   string                        `json:"head_sha"`
 	PatchSHA256               string                        `json:"patch_sha256"`
@@ -711,7 +712,7 @@ func (service *Service) run(ctx context.Context, job *serviceJob) {
 			AttemptID: parseAdapterUUID(job.submission.AttemptID), AdapterJobID: job.id,
 			DeliveryID: "adapter:" + job.id + ":publication-checkpoint", Kind: "publication_checkpoint",
 			BranchName: job.submission.Task.BranchName, HeadSHA: checkpoint.HeadSHA,
-			PatchSHA256: checkpoint.PatchSHA256, ChangedFileCount: checkpoint.ChangedFileCount, DiffBytes: checkpoint.DiffBytes,
+			PatchSHA256: checkpoint.PatchSHA256, ChangedFileCount: checkpoint.ChangedFileCount, DiffBytes: checkpoint.DiffBytes, AggregateProof: checkpoint.AggregateProof,
 			VerificationProfileSHA256: checkpoint.VerificationProfileSHA256, VerificationOutputSHA256: checkpoint.VerificationOutputSHA256, VerificationOutputBytes: checkpoint.VerificationOutputBytes, VerificationCriteria: checkpoint.VerificationCriteria,
 		}
 		if err := service.callback(checkCtx, job, event); err != nil {
@@ -783,6 +784,10 @@ func matchesPublicationCheckpoint(result ExecutionResult, checkpoint *Publicatio
 }
 
 func executionFailureStage(err error) string {
+	var aggregate *aggregateExecutionFailure
+	if errors.As(err, &aggregate) {
+		return "aggregate_workspace"
+	}
 	var handoff *orcaHandoffFailure
 	if errors.As(err, &handoff) {
 		return "orca_handoff"
@@ -843,6 +848,9 @@ func completedAdapterEvent(job *serviceJob, result ExecutionResult, suffix strin
 }
 
 func validPublicationCheckpoint(checkpoint PublicationCheckpoint) bool {
+	if checkpoint.AggregateProof != nil && !checkpoint.AggregateProof.Valid() {
+		return false
+	}
 	if !domain.ValidCriterionResults(checkpoint.VerificationCriteria) || (len(checkpoint.VerificationCriteria) > 0 && checkpoint.VerificationProfileSHA256 == "") {
 		return false
 	}
@@ -977,7 +985,7 @@ func (err callbackStatusError) Error() string {
 }
 
 func (service *Service) validSubmission(submission Submission) bool {
-	if !domain.ValidWorkPlanPrerequisites(submission.Task.WorkPlanPrerequisites) {
+	if !validAggregateSubmission(submission) || !domain.ValidWorkPlanPrerequisites(submission.Task.WorkPlanPrerequisites) {
 		return false
 	}
 	if !submission.Limits.Workflow.Valid() || (submission.Task.Campaign != nil && (!submission.Limits.Workflow.Enabled || !submission.Limits.Workflow.RequireCriterionEvidence)) {

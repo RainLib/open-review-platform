@@ -116,7 +116,7 @@ Review Configuration、Policy、PR/Review、Connections/Notifications 和企业�
 
 核心布局的 1440/1024/390 适配、扩展 Dark 页面和语义色对比度审计见 [17-responsive-dark-validation.md](17-responsive-dark-validation.md)。
 
-前置拆单 Bot 与同工作空间的跨仓编排见 [36-work-plans.md](36-work-plans.md)。
+前置拆单 Bot 与同工作空间的跨仓编排见 [36-work-plans.md](36-work-plans.md)。 聚合仓总 Issue、共享 CLI 与逐仓 Draft 见 [37-aggregate-work-plans.md](37-aggregate-work-plans.md)。
 
 ## 5. 设计评审门禁
 

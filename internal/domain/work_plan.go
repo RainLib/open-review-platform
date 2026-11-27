@@ -22,11 +22,12 @@ var workPlanKey = regexp.MustCompile("^[a-z][a-z0-9-]{0,39}$")
 // WorkPlanDraft is planner output. Provider origins and credentials are resolved
 // server-side from the exact workspace installation and retained inventory.
 type WorkPlanDraft struct {
-	IdempotencyKey uuid.UUID           `json:"idempotency_key"`
-	Title          string              `json:"title"`
-	Requirement    string              `json:"requirement"`
-	Concurrency    int                 `json:"concurrency"`
-	Items          []WorkPlanItemInput `json:"items"`
+	Aggregate      *WorkPlanAggregateInput `json:"aggregate,omitempty"`
+	IdempotencyKey uuid.UUID               `json:"idempotency_key"`
+	Title          string                  `json:"title"`
+	Requirement    string                  `json:"requirement"`
+	Concurrency    int                     `json:"concurrency"`
+	Items          []WorkPlanItemInput     `json:"items"`
 }
 
 type WorkPlanItemInput struct {
@@ -51,13 +52,15 @@ type WorkPlanSummary struct {
 
 type WorkPlanDetail struct {
 	WorkPlanSummary
-	Draft      WorkPlanDraft  `json:"draft"`
-	PlanSHA    string         `json:"plan_sha256"`
-	ApprovedBy string         `json:"approved_by,omitempty"`
-	CanEdit    bool           `json:"can_edit"`
-	CanApprove bool           `json:"can_approve"`
-	CanRetry   bool           `json:"can_retry"`
-	Items      []WorkPlanItem `json:"items"`
+	Draft             WorkPlanDraft            `json:"draft"`
+	AggregateSource   *WorkPlanAggregateSource `json:"aggregate_source,omitempty"`
+	JointVerification *AgentAggregateProof     `json:"joint_verification,omitempty"`
+	PlanSHA           string                   `json:"plan_sha256"`
+	ApprovedBy        string                   `json:"approved_by,omitempty"`
+	CanEdit           bool                     `json:"can_edit"`
+	CanApprove        bool                     `json:"can_approve"`
+	CanRetry          bool                     `json:"can_retry"`
+	Items             []WorkPlanItem           `json:"items"`
 }
 
 type WorkPlanItem struct {
@@ -70,6 +73,8 @@ type WorkPlanItem struct {
 	IssueURL          string            `json:"issue_url,omitempty"`
 	AgentTaskID       *uuid.UUID        `json:"agent_task_id,omitempty"`
 	AgentTaskState    string            `json:"agent_task_state,omitempty"`
+	DraftURL          string            `json:"draft_url,omitempty"`
+	DraftHeadSHA      string            `json:"draft_head_sha,omitempty"`
 	AcceptanceState   string            `json:"acceptance_state,omitempty"`
 	DependenciesReady bool              `json:"dependencies_ready"`
 	BlockedBy         []string          `json:"blocked_by"`
@@ -93,6 +98,18 @@ func NormalizeWorkPlan(input WorkPlanDraft) (WorkPlanDraft, error) {
 	if input.IdempotencyKey == uuid.Nil || !workPlanText(input.Title, 3, 180, true) || !workPlanText(input.Requirement, 3, 6000, false) ||
 		input.Concurrency < 1 || input.Concurrency > 8 || len(input.Items) == 0 || len(input.Items) > 12 {
 		return WorkPlanDraft{}, fmt.Errorf("a draft needs a title, requirement, idempotency key, concurrency of 1–8 and 1–12 items")
+	}
+	if input.Aggregate != nil {
+		if input.Aggregate.AnalysisID == uuid.Nil || input.Aggregate.Revision < 1 || len(input.Items) < 2 || len(input.Items) > MaxAggregateRepositories || input.Concurrency < len(input.Items) {
+			return WorkPlanDraft{}, fmt.Errorf("an aggregate needs a retained parent Issue revision and 2–4 child repositories with one lease per item")
+		}
+		parent := *input.Aggregate
+		input.Aggregate = &parent
+		for _, n := range input.Items {
+			if len(n.DependsOn) > 0 {
+				return WorkPlanDraft{}, fmt.Errorf("aggregate members execute and verify together; use an ordinary work plan for sequential dependencies")
+			}
+		}
 	}
 	input.Items = append([]WorkPlanItemInput(nil), input.Items...)
 	nodes := make(map[string][]string, len(input.Items))
@@ -185,7 +202,7 @@ func WorkPlanIssueMarker(itemID uuid.UUID) string {
 
 // Quote supplied prose to keep the ordered criteria unambiguous to the
 // existing Issue planner, including when the description contains headings.
-func WorkPlanIssueBody(planID, itemID uuid.UUID, node WorkPlanItemInput) string {
+func WorkPlanIssueBody(planID, itemID uuid.UUID, node WorkPlanItemInput, parentURL ...string) string {
 	var b strings.Builder
 	b.WriteString("## Acceptance criteria\n")
 	for _, criterion := range node.AcceptanceCriteria {
@@ -194,6 +211,9 @@ func WorkPlanIssueBody(planID, itemID uuid.UUID, node WorkPlanItemInput) string 
 	fmt.Fprintf(&b, "\n## Work\n> %s\n\n## Scope\n> %s\n", strings.ReplaceAll(node.Description, "\n", "\n> "), strings.ReplaceAll(node.Scope, "\n", "\n> "))
 	if len(node.DependsOn) > 0 {
 		fmt.Fprintf(&b, "\n## Dependencies\nBlocked until Open Review verifies acceptance of: %s.\n", strings.Join(node.DependsOn, ", "))
+	}
+	if len(parentURL) == 1 && parentURL[0] != "" {
+		fmt.Fprintf(&b, "\n## Aggregate\n[Parent Issue](%s)\n", parentURL[0])
 	}
 	fmt.Fprintf(&b, "\nOpen Review work plan %s, item %s.\n\n%s", planID, node.Key, WorkPlanIssueMarker(itemID))
 	return b.String()

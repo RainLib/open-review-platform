@@ -58,6 +58,8 @@ type Pipeline struct {
 	ClaudeModelBroker         ModelBrokerConfig
 	DockerSandbox             *DockerSandboxConfig
 	OrcaHandoff               *orcaexec.Queue
+	Aggregate                 *AggregateCoordinator
+	aggregateAgent            func(context.Context, string, Submission) error
 	jobModelBroker            *modelBroker
 	repairFeedback            string
 	verifyCommand             func(context.Context, string, VerificationProfile) (VerificationEvidence, error)
@@ -69,7 +71,7 @@ type Pipeline struct {
 	executorOutput func(string)
 }
 
-func (pipeline Pipeline) Execute(ctx context.Context, jobID string, submission Submission) (ExecutionResult, error) {
+func (pipeline Pipeline) Execute(ctx context.Context, jobID string, submission Submission) (_ ExecutionResult, resultErr error) {
 	if err := pipeline.valid(); err != nil {
 		return ExecutionResult{}, err
 	}
@@ -86,7 +88,10 @@ func (pipeline Pipeline) Execute(ctx context.Context, jobID string, submission S
 	if !submission.Limits.Workflow.Valid() || (submission.Task.Campaign != nil && (!submission.Limits.Workflow.Enabled || !submission.Limits.Workflow.RequireCriterionEvidence)) {
 		return ExecutionResult{}, fmt.Errorf("invalid frozen workflow policy")
 	}
-	useOrca := submission.Task.OriginKind != "campaign" && pipeline.OrcaHandoff.Includes(orcaRepository(submission))
+	if !validAggregateSubmission(submission) || (submission.Task.Aggregate != nil && pipeline.Aggregate == nil) {
+		return ExecutionResult{}, &aggregateExecutionFailure{cause: fmt.Errorf("aggregate workspace binding or adapter is unavailable")}
+	}
+	useOrca := submission.Task.Aggregate == nil && submission.Task.OriginKind != "campaign" && pipeline.OrcaHandoff.Includes(orcaRepository(submission))
 	if useOrca && (!submission.Limits.Workflow.Enabled || verificationProfile == nil) {
 		return ExecutionResult{}, fmt.Errorf("Orca handoff requires the approved repository verification workflow")
 	}
@@ -144,7 +149,7 @@ func (pipeline Pipeline) Execute(ctx context.Context, jobID string, submission S
 	if pipeline.ExecutorKind == "claude" {
 		modelConfig = pipeline.ClaudeModelBroker
 	}
-	if modelConfig.APIBaseURL != "" {
+	if modelConfig.APIBaseURL != "" && submission.Task.Aggregate == nil {
 		if pipeline.DockerSandbox != nil {
 			pipeline.jobModelBroker, err = startModelBrokerOn(ctx, modelConfig, "0.0.0.0:0", pipeline.DockerSandbox.AdapterHost)
 		} else {
@@ -155,7 +160,26 @@ func (pipeline Pipeline) Execute(ctx context.Context, jobID string, submission S
 		}
 		defer pipeline.jobModelBroker.Close()
 	}
-	if submission.Task.OriginKind == "campaign" && submission.Task.Campaign != nil && submission.Task.Campaign.Mode == "replace" {
+	var group *aggregateRun
+	var candidate aggregateCandidate
+	if submission.Task.Aggregate != nil {
+		var ready bool
+		group, ready, err = pipeline.Aggregate.join(pipeline, workspace, submission, deadline)
+		if err != nil {
+			return ExecutionResult{}, &aggregateExecutionFailure{cause: err}
+		}
+		stop := context.AfterFunc(ctx, func() { group.fail(ctx.Err()) })
+		defer stop()
+		defer func() { group.fail(resultErr) }()
+		if ready {
+			group.code(pipeline)
+		}
+		candidate, err = group.candidate(ctx, submission.Task.Aggregate.Role)
+		if err != nil {
+			return ExecutionResult{}, &aggregateExecutionFailure{cause: err}
+		}
+		err = pipeline.applyOrcaCandidate(ctx, workspace, []byte(candidate.patch))
+	} else if submission.Task.OriginKind == "campaign" && submission.Task.Campaign != nil && submission.Task.Campaign.Mode == "replace" {
 		err = applyCampaignReplacement(workspace, *submission.Task.Campaign)
 	} else if useOrca {
 		err = pipeline.importOrcaCandidate(ctx, workspace, submission, deadline)
@@ -181,9 +205,18 @@ func (pipeline Pipeline) Execute(ctx context.Context, jobID string, submission S
 	if len(files) == 0 {
 		return ExecutionResult{}, fmt.Errorf("agent produced no allowed source change")
 	}
+	if group != nil && patchSHA256 != candidate.digest {
+		return ExecutionResult{}, &aggregateExecutionFailure{cause: fmt.Errorf("member patch differs from the shared candidate")}
+	}
 	var verification *VerificationEvidence
 	if verificationProfile != nil {
-		verification, files, diffBytes, patchSHA256, err = pipeline.verifyAndRepair(ctx, workspace, submission, *verificationProfile, gitConfig, files, diffBytes, patchSHA256)
+		verificationInput := submission
+		if group != nil {
+			// A single-repo repair would change the joint change set. The
+			// first grouped handoff either attests the entire set or stops.
+			verificationInput.Limits.Workflow.MaxRepairCycles = 0
+		}
+		verification, files, diffBytes, patchSHA256, err = pipeline.verifyAndRepair(ctx, workspace, verificationInput, *verificationProfile, gitConfig, files, diffBytes, patchSHA256)
 		if err != nil {
 			return ExecutionResult{}, err
 		}
@@ -209,6 +242,15 @@ func (pipeline Pipeline) Execute(ctx context.Context, jobID string, submission S
 	headSHA = strings.TrimSpace(headSHA)
 	if !validSourcePair("commit", headSHA) {
 		return ExecutionResult{}, fmt.Errorf("patch revision is invalid")
+	}
+	var aggregateProof *domain.AgentAggregateProof
+	if group != nil {
+		aggregateProof, err = group.verify(ctx, pipeline, domain.AgentAggregateHead{
+			Key: submission.Task.Aggregate.Role, AttemptID: parseAdapterUUID(submission.AttemptID), HeadSHA: headSHA, PatchSHA: patchSHA256,
+		})
+		if err != nil {
+			return ExecutionResult{}, &aggregateExecutionFailure{cause: err}
+		}
 	}
 	if pipeline.CredentialSource != nil {
 		if err = requirePublicationLease(ctx, "pre-credential-refresh"); err != nil {
@@ -240,6 +282,7 @@ func (pipeline Pipeline) Execute(ctx context.Context, jobID string, submission S
 	// never authorizes a second push or coding execution.
 	checkpoint := PublicationCheckpoint{
 		HeadSHA: headSHA, PatchSHA256: patchSHA256, ChangedFileCount: len(files), DiffBytes: diffBytes,
+		AggregateProof: aggregateProof,
 	}
 	if verification != nil {
 		checkpoint.VerificationCriteria = verification.Criteria
@@ -250,6 +293,14 @@ func (pipeline Pipeline) Execute(ctx context.Context, jobID string, submission S
 	if err = retainPublicationCheckpoint(ctx, checkpoint); err != nil {
 		return ExecutionResult{}, err
 	}
+	if group != nil {
+		if err = group.awaitPublication(ctx, submission.Task.Aggregate.Role); err != nil {
+			return ExecutionResult{}, &aggregateExecutionFailure{cause: err}
+		}
+		if err = requirePublicationLease(ctx, "pre-aggregate-push"); err != nil {
+			return ExecutionResult{}, err
+		}
+	}
 	// Push the exact validated commit, not a mutable local branch ref. Ignore
 	// repository-defined pre-push hooks and never read a modified origin URL.
 	if _, err = pipeline.git(ctx, workspace, gitAuth, "push", "--no-verify", branchLease, cloneURL, headSHA+":refs/heads/"+submission.Task.BranchName); err != nil {
@@ -259,7 +310,7 @@ func (pipeline Pipeline) Execute(ctx context.Context, jobID string, submission S
 		return ExecutionResult{}, err
 	}
 	deletedFiles := deletedAgentFiles(workspace, files)
-	draft, err := pipeline.createDraftPullRequest(ctx, submission, headSHA, draftEvidence{Files: files, DeletedFiles: deletedFiles, DiffBytes: diffBytes, PatchSHA256: patchSHA256, Verification: verification})
+	draft, err := pipeline.createDraftPullRequest(ctx, submission, headSHA, draftEvidence{Files: files, DeletedFiles: deletedFiles, DiffBytes: diffBytes, PatchSHA256: patchSHA256, Verification: verification, AggregateProof: aggregateProof})
 	if err != nil {
 		return ExecutionResult{}, err
 	}
@@ -1016,12 +1067,13 @@ type draftChange struct {
 }
 
 type draftEvidence struct {
-	Files        []string
-	FileURLs     map[string]string
-	DeletedFiles map[string]bool
-	DiffBytes    int64
-	PatchSHA256  string
-	Verification *VerificationEvidence
+	AggregateProof *domain.AgentAggregateProof
+	Files          []string
+	FileURLs       map[string]string
+	DeletedFiles   map[string]bool
+	DiffBytes      int64
+	PatchSHA256    string
+	Verification   *VerificationEvidence
 }
 
 func deletedAgentFiles(workspace string, files []string) map[string]bool {
@@ -1366,6 +1418,15 @@ func agentDraftDescription(submission Submission, headSHA string, evidence ...dr
 		fmt.Fprintf(&body, "\n## Acceptance mapping\nCampaign %s request digest `%s` requires human criterion acceptance at this delivered commit. The adapter did not attest product acceptance.\n", submission.Task.Campaign.CampaignID, submission.Task.Campaign.RequestSHA256)
 	} else {
 		fmt.Fprintf(&body, "\n## Acceptance mapping\nIssue #%d acceptance criteria require human verification against this diff; the adapter did not attest product acceptance.\n", submission.Task.OriginNumber)
+	}
+	if submission.Task.Aggregate != nil {
+		member, ok := submission.Task.Aggregate.Member()
+		if ok {
+			fmt.Fprintf(&body, "\n## Related Issues\n- [Repository Issue](%s)\n- [Aggregate parent Issue](%s)\n", member.IssueURL, submission.Task.Aggregate.Parent.URL)
+		}
+		if patch.AggregateProof != nil {
+			fmt.Fprintf(&body, "\nJoint verification receipt %s includes this exact commit.\n", code(patch.AggregateProof.SHA256()))
+		}
 	}
 	fmt.Fprintf(&body, "\n## Invariants\nFrozen source %s → proposed head %s on %s. This workflow did not request a merge.\n", code(submission.Task.SourceBaseSHA), code(headSHA), code(submission.Task.BranchName))
 	body.WriteString("\n## Verification\nPath allowlist, changed-file/diff budgets, whitespace, and basic secret-pattern checks passed before publication. ")

@@ -1864,6 +1864,10 @@ func (s *PostgresStore) LoadAgentTaskAttemptTarget(ctx context.Context, attemptI
 		return domain.AgentTaskAttemptTarget{}, fmt.Errorf("load approved agent plan target: %w", err)
 	}
 	target := domain.AgentTaskAttemptTarget{Attempt: attempt, Task: task, Plan: plan}
+	target.Aggregate, err = loadAgentAggregateBinding(ctx, s.pool, task.ID)
+	if err != nil {
+		return target, err
+	}
 	target.WorkPlanPrerequisites, err = s.loadWorkPlanAttemptDependencies(ctx, attempt.ID)
 	if err != nil {
 		return target, err
@@ -2063,6 +2067,9 @@ func (s *PostgresStore) RecordAgentTaskAdapterEvent(ctx context.Context, event d
 		return attempt, false, nil
 	}
 	if event.Kind == "publication_checkpoint" || event.Kind == "completed" {
+		if err := recordAgentAggregateProofTx(ctx, tx, attempt, event); err != nil {
+			return domain.AgentTaskAttempt{}, false, err
+		}
 		var frozenWorkflow domain.AgentWorkflowPolicy
 		var sectionsRaw []byte
 		if err = tx.QueryRow(ctx, `SELECT t.workflow,p.sections FROM agent_tasks t JOIN agent_task_plans p ON p.id=$2 WHERE t.id=$1`, attempt.TaskID, attempt.PlanID).Scan(&frozenWorkflow, &sectionsRaw); err != nil {
@@ -2166,6 +2173,9 @@ func (s *PostgresStore) RecordAgentTaskAdapterEvent(ctx context.Context, event d
 		}
 	}
 	if err = queueAgentTaskAdapterTerminalStatus(ctx, tx, task, attempt, event); err != nil {
+		return domain.AgentTaskAttempt{}, false, err
+	}
+	if err = queueAggregateStatusForTask(ctx, tx, task, "terminal:"+attempt.ID.String()); err != nil {
 		return domain.AgentTaskAttempt{}, false, err
 	}
 	if _, err = tx.Exec(ctx, `INSERT INTO audit_events(tenant_id,actor_subject,action,target,metadata) VALUES($1,$2,$3,$4,jsonb_build_object('adapter_job_id',$5::text,'kind',$6::text,'delivery_id',$7::text))`, task.TenantID, "agent-adapter", "agent_task.adapter_"+event.Kind, attempt.ID.String(), event.AdapterJobID, event.Kind, event.DeliveryID); err != nil {

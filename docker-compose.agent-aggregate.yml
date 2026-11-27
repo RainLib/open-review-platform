@@ -1,0 +1,7 @@
+# Opt-in joint verifier, in addition to the per-repository verifier overlay.
+services:
+  agent-task-adapter:
+    environment:
+      AGENT_ADAPTER_AGGREGATE_PROFILES_FILE: /run/secrets/agent-aggregate-profiles.json
+    volumes:
+      - ${AGENT_ADAPTER_AGGREGATE_PROFILES_HOST_PATH:?set a private 0600 aggregate verification profile JSON file}:/run/secrets/agent-aggregate-profiles.json:ro

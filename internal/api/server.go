@@ -273,6 +273,8 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/tenants/{slug}/rule-rollouts/{rolloutID}/comparisons", s.listRuleRolloutComparisons)
 	mux.HandleFunc("GET /v1/tenants/{slug}/agent-task-policies", s.listAgentTaskPolicies)
 	mux.HandleFunc("GET /v1/tenants/{slug}/agent-campaign-repositories", s.agentCampaignRepositories)
+	mux.HandleFunc("GET /v1/tenants/{slug}/work-plan-repository-groups", s.workPlanRepositoryGroups)
+	mux.HandleFunc("PUT /v1/tenants/{slug}/work-plan-repository-groups", s.workPlanRepositoryGroups)
 	mux.HandleFunc("GET /v1/tenants/{slug}/work-plans", s.workPlans)
 	mux.HandleFunc("POST /v1/tenants/{slug}/work-plans", s.workPlans)
 	mux.HandleFunc("GET /v1/tenants/{slug}/work-plans/{planID}", s.workPlans)

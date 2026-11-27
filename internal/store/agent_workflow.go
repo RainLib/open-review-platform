@@ -396,6 +396,9 @@ func (s *PostgresStore) FinishAgentWorkflowObservation(ctx context.Context, work
 		return err
 	}
 	if state != a.State {
+		if err = queueAggregateStatusForTask(ctx, tx, target.Task, fmt.Sprintf("observed:%s:%d", a.TaskID, a.Revision+1)); err != nil {
+			return err
+		}
 		if _, err = tx.Exec(ctx, `INSERT INTO audit_events(tenant_id,actor_subject,action,target,metadata) VALUES($1,'agent:delivery-monitor','agent_task.delivery_state_changed',$2,jsonb_build_object('head_sha',$3::text,'state',$4::text))`, target.Task.TenantID, a.TaskID.String(), a.HeadSHA, state); err != nil {
 			return err
 		}
@@ -523,6 +526,9 @@ func (s *PostgresStore) DecideAgentTaskAcceptance(ctx context.Context, actor, sl
 	// delayed publication cannot replace the current delivery status.
 	body := "### Agent requirement acceptance recorded\n\nDecision: **" + input.Decision + "** for commit `" + a.HeadSHA + "`.\n\n" + safeAgentTaskCommentText(input.Reason) + "\n\nThis receipt records a workspace owner/admin decision at " + a.DecidedAt.UTC().Format(time.RFC3339) + ". It is not a GitHub/GitLab approval. Later commits require their own review and acceptance. No merge or deployment was performed."
 	if err = queueAgentTaskAttemptProviderComment(ctx, tx, task.ID, a.AttemptID, fmt.Sprintf("acceptance-%d", a.Revision), body); err != nil {
+		return a, err
+	}
+	if err = queueAggregateStatusForTask(ctx, tx, task, fmt.Sprintf("decision:%s:%d", a.TaskID, a.Revision)); err != nil {
 		return a, err
 	}
 	return a, tx.Commit(ctx)

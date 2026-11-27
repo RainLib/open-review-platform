@@ -88,6 +88,16 @@ func main() {
 			AdapterHost:     strings.TrimSpace(os.Getenv("AGENT_ADAPTER_SANDBOX_ADAPTER_HOST")),
 		}
 	}
+	if profile := strings.TrimSpace(os.Getenv("AGENT_ADAPTER_AGGREGATE_PROFILES_FILE")); profile != "" {
+		if !containerSandbox || pipeline.VerificationProfileFile == "" {
+			log.Fatal("aggregate workspaces require the isolated Docker executor and per-repository verification profiles")
+		}
+		coordinator, err := agentadapter.OpenAggregateCoordinator(profile)
+		if err != nil {
+			log.Fatal(err)
+		}
+		pipeline.Aggregate = coordinator
+	}
 	handoffDir := strings.TrimSpace(os.Getenv("AGENT_ADAPTER_ORCA_HANDOFF_DIR"))
 	handoffRepos := strings.TrimSpace(os.Getenv("AGENT_ADAPTER_ORCA_REPOSITORIES_FILE"))
 	if handoffDir != "" || handoffRepos != "" {

@@ -20,6 +20,7 @@ type workPlanDelivery struct {
 	Provider                          domain.Provider
 	APIBase, Actor, Slug, IssueState  string
 	RequestedBy, ProviderRepositoryID string
+	ParentIssueURL                    string
 	Number                            int
 	Generation                        int
 	AgentTaskID                       *uuid.UUID
@@ -32,18 +33,23 @@ type workPlanDelivery struct {
 func loadWorkPlanDeliveryTx(ctx context.Context, tx pgx.Tx, id uuid.UUID) (workPlanDelivery, error) {
 	var d workPlanDelivery
 	err := tx.QueryRow(ctx, `SELECT i.id,i.plan_id,p.tenant_id,i.node,i.provider,i.api_base_url,i.provider_repository_id,
-		COALESCE(NULLIF(i.dispatch_by,''),p.approved_by),p.requested_by,t.slug,i.issue_state,COALESCE(i.issue_number,0),i.generation,i.agent_task_id,i.admitted_at
+		COALESCE(NULLIF(i.dispatch_by,''),p.approved_by),p.requested_by,t.slug,i.issue_state,COALESCE(i.issue_number,0),i.generation,i.agent_task_id,i.admitted_at,COALESCE(a.source->>'issue_url','')
 		FROM work_plan_items i JOIN work_plans p ON p.id=i.plan_id JOIN tenants t ON t.id=p.tenant_id
+		LEFT JOIN work_plan_aggregates a ON a.plan_id=p.id
 		WHERE i.id=$1 AND p.state='approved' FOR UPDATE OF i`, id).
-		Scan(&d.ID, &d.PlanID, &d.TenantID, &d.Node, &d.Provider, &d.APIBase, &d.ProviderRepositoryID, &d.Actor, &d.RequestedBy, &d.Slug, &d.IssueState, &d.Number, &d.Generation, &d.AgentTaskID, &d.AdmittedAt)
+		Scan(&d.ID, &d.PlanID, &d.TenantID, &d.Node, &d.Provider, &d.APIBase, &d.ProviderRepositoryID, &d.Actor, &d.RequestedBy, &d.Slug, &d.IssueState, &d.Number, &d.Generation, &d.AgentTaskID, &d.AdmittedAt, &d.ParentIssueURL)
 	return d, err
 }
 
 func (d workPlanDelivery) input() domain.AgentTaskInput {
 	return domain.AgentTaskInput{
 		Provider: d.Provider, APIBaseURL: d.APIBase, Repository: d.Node.Repository, OriginKind: "issue", OriginNumber: d.Number, Intent: "implement",
-		OriginRevision: domain.AgentIssueRevision(d.Provider, d.APIBase, d.Node.Repository, d.Number, d.Node.Title, domain.WorkPlanIssueBody(d.PlanID, d.ID, d.Node)),
+		OriginRevision: domain.AgentIssueRevision(d.Provider, d.APIBase, d.Node.Repository, d.Number, d.Node.Title, d.issueBody()),
 	}
+}
+
+func (d workPlanDelivery) issueBody() string {
+	return domain.WorkPlanIssueBody(d.PlanID, d.ID, d.Node, d.ParentIssueURL)
 }
 
 type WorkPlanIssueWriter func(context.Context, domain.ExternalIssuePublication) (string, string, error)
@@ -78,6 +84,9 @@ func (s *PostgresStore) DeliverWorkPlanItem(ctx context.Context, id uuid.UUID, g
 		if err != nil {
 			return err
 		}
+		if err = queueWorkPlanAggregateStatus(ctx, tx, d.PlanID, fmt.Sprintf("issue:%s:%d:%s", id, generation, code)); err != nil {
+			return err
+		}
 		return tx.Commit(ctx)
 	}
 	var role string
@@ -103,7 +112,7 @@ func (s *PostgresStore) DeliverWorkPlanItem(ctx context.Context, id uuid.UUID, g
 			ExternalIssueReceipt: domain.ExternalIssueReceipt{ID: d.ID, IssueID: d.ID, Provider: d.Provider, Repository: d.Node.Repository},
 			TenantID:             d.TenantID, APIBaseURL: d.APIBase,
 			InstallationExternalID: repo.ExternalID, CredentialRef: repo.CredentialRef,
-			Title: d.Node.Title, Body: domain.WorkPlanIssueBody(d.PlanID, d.ID, d.Node), Marker: domain.WorkPlanIssueMarker(d.ID),
+			Title: d.Node.Title, Body: d.issueBody(), Marker: domain.WorkPlanIssueMarker(d.ID),
 		}
 		providerCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
 		number, link, writeErr := write(providerCtx, publication)
@@ -119,6 +128,9 @@ func (s *PostgresStore) DeliverWorkPlanItem(ctx context.Context, id uuid.UUID, g
 			return err
 		}
 		if err = auditWorkPlan(ctx, tx, d.TenantID, d.Actor, d.PlanID, "issue_published", id.String()); err != nil {
+			return err
+		}
+		if err = queueWorkPlanAggregateStatus(ctx, tx, d.PlanID, fmt.Sprintf("issue:%s:%d:published", id, generation)); err != nil {
 			return err
 		}
 		d.Number = n
@@ -209,11 +221,13 @@ func workPlanExecutionAllowedTx(ctx context.Context, tx pgx.Tx, task domain.Agen
 	}
 	var ready bool
 	var running int
-	err = tx.QueryRow(ctx, `SELECT work_plan_item_ready($1),(
+	err = tx.QueryRow(ctx, `SELECT work_plan_item_ready($1) AND (
+		NOT $4::bool OR NOT EXISTS(SELECT 1 FROM work_plan_aggregates WHERE plan_id=$2) OR work_plan_aggregate_can_claim($2)
+	),(
 		SELECT count(*) FROM work_plan_items i JOIN agent_tasks root ON root.id=i.agent_task_id
 		JOIN agent_tasks t ON t.tenant_id=root.tenant_id AND t.execution_branch=root.execution_branch
 		JOIN agent_task_attempts a ON a.task_id=t.id AND a.state='running'
-		WHERE i.plan_id=$2 AND t.id<>$3)`, itemID, planID, task.ID).Scan(&ready, &running)
+		WHERE i.plan_id=$2 AND t.id<>$3)`, itemID, planID, task.ID, task.ParentTaskID == nil).Scan(&ready, &running)
 	return ready && running < limit, err
 }
 
@@ -290,7 +304,9 @@ func workPlanStartAllowedTx(ctx context.Context, tx pgx.Tx, taskID, attemptID uu
 	err := tx.QueryRow(ctx, `SELECT NOT EXISTS (
 		SELECT 1 FROM agent_tasks t JOIN agent_tasks root ON root.tenant_id=t.tenant_id AND root.execution_branch=t.execution_branch
 		JOIN work_plan_items i ON i.agent_task_id=root.id JOIN work_plans p ON p.id=i.plan_id
-		WHERE t.id=$1 AND (p.state<>'approved' OR EXISTS (
+		WHERE t.id=$1 AND (p.state<>'approved' OR
+		  (t.parent_task_id IS NULL AND EXISTS(SELECT 1 FROM work_plan_aggregates WHERE plan_id=p.id) AND NOT work_plan_aggregate_can_claim(p.id))
+		  OR EXISTS (
 			SELECT 1 FROM work_plan_edges e
 			LEFT JOIN LATERAL work_plan_current_acceptance(e.prerequisite_id) a ON TRUE
 			LEFT JOIN work_plan_attempt_dependencies d ON d.prerequisite_id=e.prerequisite_id AND d.attempt_id=$2

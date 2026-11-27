@@ -126,3 +126,42 @@ func (s *Server) workPlans(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, status, detail)
 }
+
+type workPlanGroupStore interface {
+	SaveWorkPlanAggregateGroup(context.Context, string, string, domain.WorkPlanAggregateGroup) (domain.WorkPlanAggregateGroup, error)
+	GetWorkPlanAggregateGroup(context.Context, string, string, domain.WorkPlanRepoRoute) (domain.WorkPlanAggregateGroup, error)
+}
+
+func (s *Server) workPlanRepositoryGroups(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.authenticateUser(w, r)
+	if !ok {
+		return
+	}
+	backend, ok := s.store.(workPlanGroupStore)
+	if !ok {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Work plan repository grouping is unavailable."})
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	var group domain.WorkPlanAggregateGroup
+	var err error
+	if r.Method == http.MethodPut {
+		if !decodeJSON(w, r, &group) {
+			return
+		}
+		group, err = backend.SaveWorkPlanAggregateGroup(r.Context(), principal.Subject, r.PathValue("slug"), group)
+	} else {
+		repository := r.URL.Query().Get("repository")
+		installationID, inputErr := uuid.Parse(r.URL.Query().Get("installation_id"))
+		if inputErr != nil || installationID == uuid.Nil || repository == "" {
+			workPlanError(w, store.ErrInvalidWorkPlan)
+			return
+		}
+		group, err = backend.GetWorkPlanAggregateGroup(r.Context(), principal.Subject, r.PathValue("slug"), domain.WorkPlanRepoRoute{InstallationID: installationID, Repository: repository})
+	}
+	if err != nil {
+		workPlanError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, group)
+}

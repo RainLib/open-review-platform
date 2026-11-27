@@ -136,6 +136,9 @@ func (s *PostgresStore) CreateWorkPlan(ctx context.Context, actor, slug string, 
 		if err = insertWorkPlanItems(ctx, tx, tenant, id, draft.Items); err != nil {
 			return domain.WorkPlanDetail{}, err
 		}
+		if err = saveWorkPlanAggregateTx(ctx, tx, tenant, id, draft.Aggregate); err != nil {
+			return domain.WorkPlanDetail{}, err
+		}
 		if err = auditWorkPlan(ctx, tx, tenant, actor, id, "created", draft.SHA256()); err != nil {
 			return domain.WorkPlanDetail{}, err
 		}
@@ -218,6 +221,12 @@ func (s *PostgresStore) EditWorkPlan(ctx context.Context, actor, slug string, pl
 	if err = insertWorkPlanItems(ctx, tx, tenant, planID, draft.Items); err != nil {
 		return domain.WorkPlanDetail{}, err
 	}
+	if _, err = tx.Exec(ctx, `DELETE FROM work_plan_aggregates WHERE plan_id=$1`, planID); err != nil {
+		return domain.WorkPlanDetail{}, err
+	}
+	if err = saveWorkPlanAggregateTx(ctx, tx, tenant, planID, draft.Aggregate); err != nil {
+		return domain.WorkPlanDetail{}, err
+	}
 	if _, err = tx.Exec(ctx, `UPDATE work_plans SET draft=$2,plan_sha256=$3,revision=revision+1,updated_at=now() WHERE id=$1`, planID, raw, draft.SHA256()); err != nil {
 		return domain.WorkPlanDetail{}, err
 	}
@@ -273,11 +282,20 @@ func (s *PostgresStore) GetWorkPlan(ctx context.Context, actor, slug string, pla
 		return d, err
 	}
 	d.Title = d.Draft.Title
+	if d.Draft.Aggregate != nil {
+		err = tx.QueryRow(ctx, `SELECT a.source,(SELECT evidence FROM work_plan_aggregate_proofs WHERE plan_id=a.plan_id
+			ORDER BY created_at DESC,proof_sha DESC LIMIT 1) FROM work_plan_aggregates a WHERE a.plan_id=$1`, planID).
+			Scan(&d.AggregateSource, &d.JointVerification)
+		if err != nil {
+			return d, err
+		}
+	}
 	d.CanEdit = d.State == "draft" && canManageAgentTasks(role) && (workPlanOwner(role) || d.CreatedBy == actor)
 	d.CanApprove = d.State == "draft" && workPlanOwner(role)
 	d.CanRetry = d.State == "approved" && workPlanOwner(role)
 	rows, err := tx.Query(ctx, `SELECT i.id,i.node,i.provider,i.api_base_url,i.issue_state,COALESCE(i.issue_number,0),i.issue_url,
 		COALESCE(latest.id,i.agent_task_id),CASE WHEN i.admitted_at IS NOT NULL AND i.agent_task_id IS NULL THEN 'task_record_unavailable' ELSE COALESCE(latest.state,'') END,
+		COALESCE(draft.pull_request_url,''),COALESCE(draft.head_sha,''),
 		CASE WHEN a.state='accepted' AND NOT work_plan_item_accepted(i.id) THEN 'stale_acceptance' ELSE COALESCE(a.state,'') END,work_plan_item_ready(i.id),
 		ARRAY(SELECT prerequisite.item_key FROM work_plan_edges e JOIN work_plan_items prerequisite ON prerequisite.id=e.prerequisite_id
 			WHERE e.plan_id=i.plan_id AND e.item_id=i.id AND NOT work_plan_item_accepted(e.prerequisite_id) ORDER BY prerequisite.position),
@@ -285,6 +303,9 @@ func (s *PostgresStore) GetWorkPlan(ctx context.Context, actor, slug string, pla
 		FROM work_plan_items i LEFT JOIN agent_tasks root ON root.id=i.agent_task_id
 		LEFT JOIN LATERAL (SELECT t.id,t.state FROM agent_tasks t WHERE t.tenant_id=root.tenant_id AND t.execution_branch=root.execution_branch
 			ORDER BY t.created_at DESC,t.id DESC LIMIT 1) latest ON TRUE
+		LEFT JOIN LATERAL (SELECT att.pull_request_url,att.head_sha FROM agent_task_attempts att JOIN agent_tasks t ON t.id=att.task_id
+			WHERE t.tenant_id=root.tenant_id AND t.execution_branch=root.execution_branch AND att.state='succeeded' AND att.pull_request_url<>''
+			ORDER BY att.finished_at DESC,att.id DESC LIMIT 1) draft ON TRUE
 		LEFT JOIN agent_task_acceptances a ON a.task_id=latest.id
 		WHERE i.plan_id=$1 ORDER BY i.position`, planID)
 	if err != nil {
@@ -294,7 +315,7 @@ func (s *PostgresStore) GetWorkPlan(ctx context.Context, actor, slug string, pla
 	d.Items = []domain.WorkPlanItem{}
 	for rows.Next() {
 		var i domain.WorkPlanItem
-		if err = rows.Scan(&i.ID, &i.Node, &i.Provider, &i.APIBaseURL, &i.IssueState, &i.IssueNumber, &i.IssueURL, &i.AgentTaskID, &i.AgentTaskState, &i.AcceptanceState, &i.DependenciesReady, &i.BlockedBy, &i.ErrorCode); err != nil {
+		if err = rows.Scan(&i.ID, &i.Node, &i.Provider, &i.APIBaseURL, &i.IssueState, &i.IssueNumber, &i.IssueURL, &i.AgentTaskID, &i.AgentTaskState, &i.DraftURL, &i.DraftHeadSHA, &i.AcceptanceState, &i.DependenciesReady, &i.BlockedBy, &i.ErrorCode); err != nil {
 			return d, err
 		}
 		d.Items = append(d.Items, i)
@@ -355,6 +376,9 @@ func (s *PostgresStore) ApproveWorkPlan(ctx context.Context, actor, slug string,
 			return d, ErrConflict
 		}
 	}
+	if err = validateWorkPlanAggregateApproval(ctx, tx, tenant, planID, draft.Aggregate); err != nil {
+		return d, err
+	}
 	if _, err = tx.Exec(ctx, `UPDATE work_plans SET state='approved',approved_by=$2,approved_at=now(),revision=revision+1,updated_at=now() WHERE id=$1`, planID, actor); err != nil {
 		return d, err
 	}
@@ -363,6 +387,9 @@ func (s *PostgresStore) ApproveWorkPlan(ctx context.Context, actor, slug string,
 	) INSERT INTO outbox_messages(aggregate_type,aggregate_id,topic,dedupe_key,payload)
 	SELECT 'work_plan_item',id,$2,'work-plan-issue:'||id::text||':'||generation,
 		jsonb_build_object('item_id',id::text,'generation',generation) FROM ready`, planID, domain.WorkPlanIssueTopic); err != nil {
+		return d, err
+	}
+	if err = queueWorkPlanAggregateStatus(ctx, tx, planID, "approved"); err != nil {
 		return d, err
 	}
 	if err = auditWorkPlan(ctx, tx, tenant, actor, planID, "approved", sha); err != nil {

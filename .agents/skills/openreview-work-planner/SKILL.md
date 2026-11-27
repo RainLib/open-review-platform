@@ -14,3 +14,7 @@ Produce an editable Work Plan **draft**. Work Plans coordinate independent engin
 5. Check for cycles, missing or duplicate item keys, and criteria the downstream tests can actually verify. Generate a single UUID for the draft's `idempotency_key` and retain it on resend and edits. Return strict JSON for the **Work plans** editor or the authenticated draft API. Unless the operator has directly authorized a draft save, return the artifact for review. Never post provider Issues, approve a plan, launch a coding agent or claim that CI passed.
 
 Use the [schema and example](../../../docs/iter-01/36-work-plans.md). A draft supports 1–12 items and a concurrency limit of 1–8. Preserve the user's language in the plan body unless asked otherwise.
+
+## Shared workspace from a parent Issue
+
+Use this mode only when the requested repositories must be edited and tested together. Read the retained parent Issue's analysis ID and current revision, and the authorized parent-to-child registry in [Aggregate Work Plans](../../../docs/iter-01/37-aggregate-work-plans.md). Include the top-level `aggregate` object containing `analysis_id` and `revision`. Pick 2–4 distinct registered child repositories, set concurrency to at least their count, and keep `depends_on` empty for the shared execution. Use the directory names expected by the deployment-owned joint verifier as the item keys. Do not draft a parent repository code change unless it is a separate, later plan. State why this change must be tested together, and retain each repository's own acceptance criteria.

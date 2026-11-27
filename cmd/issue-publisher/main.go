@@ -56,7 +56,7 @@ func main() {
 		if err != nil {
 			return err
 		}
-		if message.Topic != "external.issue.create" && message.Topic != "external.issue.close" && message.Topic != domain.WorkPlanIssueTopic {
+		if message.Topic != "external.issue.create" && message.Topic != "external.issue.close" && message.Topic != domain.WorkPlanIssueTopic && message.Topic != domain.WorkPlanAggregateStatusTopic {
 			return fmt.Errorf("unexpected external issue topic %q", message.Topic)
 		}
 		return messaging.HandleExactlyOnce(ctx, database, externalIssueConsumer, message, func(ctx context.Context, message domain.OutboxMessage) error {

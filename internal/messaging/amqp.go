@@ -52,6 +52,7 @@ func topologyBindings() []topologyBinding {
 		{"openreview.interaction.admission.v1", "review.interaction.admission"},
 		{"openreview.external-issue.publish.v1", "external.issue.create"},
 		{"openreview.external-issue.publish.v1", domain.WorkPlanIssueTopic},
+		{"openreview.external-issue.publish.v1", domain.WorkPlanAggregateStatusTopic},
 		{"openreview.external-issue.publish.v1", "external.issue.close"},
 		{"openreview.provider-issue.triage.v1", "provider.issue.acknowledge"},
 		{"openreview.provider-issue.triage.v1", "provider.issue.analyze"},

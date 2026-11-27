@@ -264,6 +264,7 @@ type AgentTaskAttempt struct {
 // isolated adapter. It deliberately omits any provider credential, clone URL,
 // host workspace path, shell argument or unrestricted user prompt.
 type AgentTaskAttemptTarget struct {
+	Aggregate             *AgentAggregateBinding    `json:"-"`
 	WorkPlanPrerequisites []WorkPlanPrerequisite    `json:"-"`
 	Campaign              *AgentCampaignBinding     `json:"-"`
 	Attempt               AgentTaskAttempt          `json:"attempt"`
@@ -429,6 +430,7 @@ func (snapshot AgentTaskSourceSnapshot) Valid() bool {
 // delivery ID is still persisted because a valid HMAC can be retried or
 // duplicated by a transport; terminal state changes must remain idempotent.
 type AgentTaskAdapterEvent struct {
+	AggregateProof            *AgentAggregateProof   `json:"aggregate_proof,omitempty"`
 	VerificationCriteria      []AgentCriterionResult `json:"verification_criteria,omitempty"`
 	AttemptID                 uuid.UUID              `json:"attempt_id"`
 	AdapterJobID              string                 `json:"adapter_job_id"`
@@ -449,6 +451,9 @@ type AgentTaskAdapterEvent struct {
 }
 
 func (event AgentTaskAdapterEvent) Valid() bool {
+	if event.AggregateProof != nil && (event.Kind != "publication_checkpoint" || !event.AggregateProof.Valid()) {
+		return false
+	}
 	if !ValidCriterionResults(event.VerificationCriteria) || (len(event.VerificationCriteria) > 0 && ((event.Kind != "publication_checkpoint" && event.Kind != "completed") || event.VerificationProfileSHA256 == "")) {
 		return false
 	}

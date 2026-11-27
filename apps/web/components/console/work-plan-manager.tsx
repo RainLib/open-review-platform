@@ -10,6 +10,10 @@ import { useUiLanguage, useWorkflowStatus } from "./ui-language-context";
 
 type Installation = Pick<ProviderInstallation, "id" | "provider" | "repository_scope">;
 type Summary = { id: string; title: string; state: "draft" | "approved"; revision: number };
+export type AggregateDraftOrigin = {
+  analysis_id: string; revision: number; repository: string; issue_number: number; title: string;
+  members: { installation_id: string; repository: string }[];
+};
 type Node = {
   key: string; repository: string; title: string; description: string; scope: string;
   acceptance_criteria: string[]; depends_on: string[];
@@ -17,10 +21,13 @@ type Node = {
 type Item = {
   id: string; node: Node; provider: "github" | "gitlab"; issue_state: "unpublished" | "queued" | "failed" | "published";
   issue_number?: number; issue_url?: string; agent_task_id?: string; agent_task_state?: string;
+  draft_url?: string; draft_head_sha?: string;
   acceptance_state?: string; dependencies_ready: boolean; blocked_by: string[]; error_code?: string;
 };
 type Detail = Summary & {
   draft: { requirement: string; concurrency: number }; plan_sha256: string;
+  aggregate_source?: { repository: string; issue_number: number; issue_url: string };
+  joint_verification?: { heads: { key: string; head_sha: string }[] };
   items: Item[]; can_edit: boolean; can_approve: boolean; can_retry: boolean;
 };
 
@@ -52,7 +59,19 @@ function draftTemplate() {
   }, null, 2);
 }
 
-export function WorkPlanManager({ org, canDraft, installations }: { org: string; canDraft: boolean; installations: Installation[] }) {
+function aggregateTemplate(origin: AggregateDraftOrigin) {
+  return JSON.stringify({
+    aggregate: { analysis_id: origin.analysis_id, revision: origin.revision },
+    idempotency_key: crypto.randomUUID(), title: origin.title, requirement: "", concurrency: 2,
+    items: Array.from({ length: 2 }, (_, i) => ({
+      key: "", installation_id: origin.members.length === 2 ? origin.members[i].installation_id : "",
+      repository: origin.members.length === 2 ? origin.members[i].repository : "",
+      title: "", description: "", scope: "", acceptance_criteria: [""], depends_on: [],
+    })),
+  }, null, 2);
+}
+
+export function WorkPlanManager({ org, canDraft, installations, origin }: { org: string; canDraft: boolean; installations: Installation[]; origin?: AggregateDraftOrigin }) {
   const zh = useUiLanguage() === "zh-CN";
   const workflowStatus = useWorkflowStatus();
   const endpoint = `/api/tenants/${encodeURIComponent(org)}/work-plans`;
@@ -162,6 +181,22 @@ export function WorkPlanManager({ org, canDraft, installations }: { org: string;
         </div>
       </header>
 
+      {canDraft && origin && (
+        <section className={panel}>
+          <h2 className="font-semibold">{zh ? "从总 Issue 创建联动计划" : "Shared workspace from parent Issue"}</h2>
+          <p className={`mt-1 break-words ${secondary}`}>{origin.repository} #{origin.issue_number} · r{origin.revision} · {origin.title}</p>
+          {origin.members.length >= 2 ? (
+            <>
+              <p className={`mt-2 ${secondary}`}>{zh ? "从已登记的子仓选择 2–4 个需要一起改动的仓库，交给拆单 Bot 或填写草稿。" : "Select 2–4 registered repositories that must change together, then use the planning skill or fill the draft."}</p>
+              <ul className="my-2 max-h-40 overflow-auto break-all text-xs">
+                {origin.members.map(member => <li key={`${member.installation_id}/${member.repository}`}><code>{member.repository} · {member.installation_id}</code></li>)}
+              </ul>
+              <button className={button} disabled={busy || loading || dirty} onClick={() => { setDetail(undefined); setError(""); setRaw(aggregateTemplate(origin)); }}>{zh ? "填入总 Issue 草稿" : "Fill a parent Issue draft"}</button>
+            </>
+          ) : <p className={`mt-2 ${secondary}`}>{zh ? "未找到可用的关联仓库。请让工作空间管理员登记至少两个已验证的子仓。" : "No eligible group was found. Ask a workspace administrator to register at least two verified child repositories."}</p>}
+        </section>
+      )}
+
       {error && <p role="alert" className="rounded-lg border border-red-500/30 bg-red-500/5 p-3 text-sm">{error}</p>}
 
       <div className="grid items-start gap-4 lg:grid-cols-[minmax(13rem,18rem)_minmax(0,1fr)]">
@@ -226,6 +261,23 @@ export function WorkPlanManager({ org, canDraft, installations }: { org: string;
                   </button>}
                 </div>
                 <p className={`mt-3 whitespace-pre-wrap break-words ${secondary}`}>{detail.draft.requirement}</p>
+                {detail.aggregate_source && (
+                  <div className={`mt-3 space-y-2 ${secondary}`}>
+                    <a className={link} href={detail.aggregate_source.issue_url} target="_blank" rel="noreferrer">
+                      {zh ? "总 Issue" : "Parent Issue"} · {detail.aggregate_source.repository} #{detail.aggregate_source.issue_number}
+                      <ExternalLink className="size-3" aria-hidden="true" />
+                    </a>
+                    {detail.joint_verification ? (
+                      <div>
+                        <p>{zh ? "联调通过的提交组合" : "Exact commits tested together"}</p>
+                        <ul>{detail.joint_verification.heads.map(head => <li key={head.key} className="break-all"><code>{head.key} · {head.head_sha}</code></li>)}</ul>
+                        {!detail.joint_verification.heads.every(head => detail.items.some(item => item.node.key === head.key && item.draft_head_sha === head.head_sha)) && (
+                          <p>{zh ? "凭据仅覆盖上述提交，不代表所有 Draft 已发布或通过验收。" : "This receipt covers only those commits. It does not imply every Draft was published or accepted."}</p>
+                        )}
+                      </div>
+                    ) : <p>{zh ? "所有子仓代码方案获批后启动一个共享 CLI，整组联调通过后才发布。" : "One CLI starts after all child code plans are approved. Publication waits for the joint verifier."}</p>}
+                  </div>
+                )}
               </div>
               {detail.items.map(item => (
                 <article className={panel} key={item.id}>
@@ -251,6 +303,7 @@ export function WorkPlanManager({ org, canDraft, installations }: { org: string;
                   </details>
                   <div className="mt-3 flex flex-wrap items-center gap-3">
                     {item.issue_url && <a className={link} href={item.issue_url} target="_blank" rel="noreferrer">Issue #{item.issue_number} <ExternalLink className="size-3" aria-hidden="true" /></a>}
+                    {item.draft_url && <a className={link} href={item.draft_url} target="_blank" rel="noreferrer">{zh ? "查看 Draft PR/MR" : "Open Draft PR/MR"} <ExternalLink className="size-3" aria-hidden="true" /></a>}
                     {item.agent_task_id && <Link className={link} href={`/${encodeURIComponent(org)}/agent-work?task=${encodeURIComponent(item.agent_task_id)}`}>{zh ? "Agent 任务" : "Agent task"} · {workflowStatus(item.agent_task_state ?? "")}</Link>}
                     {item.acceptance_state && <span className={secondary}>{item.acceptance_state === "stale_acceptance" ? (zh ? "验收凭据需刷新" : "Acceptance evidence needs refresh") : workflowStatus(item.acceptance_state)}</span>}
                     {detail.can_retry && !item.agent_task_id && item.error_code && <button className={button} disabled={busy} onClick={() => retry(item)}>{zh ? "重试此项" : "Retry this item"}</button>}
