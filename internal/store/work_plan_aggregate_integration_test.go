@@ -13,7 +13,7 @@ import (
 	"github.com/google/uuid"
 )
 
-func TestAggregateWorkPlanFreezesParentAndRequiresOneJointProof(t *testing.T) {
+func TestParentIssueWorkPlanDispatchesRepositoriesIndependently(t *testing.T) {
 	ctx := context.Background()
 	s, err := Open(ctx, isolatedQueueDatabase(t))
 	if err != nil {
@@ -66,7 +66,7 @@ func TestAggregateWorkPlanFreezesParentAndRequiresOneJointProof(t *testing.T) {
 		}
 	}
 	input := domain.WorkPlanDraft{IdempotencyKey: uuid.New(), Title: "Align shared example format", Requirement: "A shared README value for API and Web.", Concurrency: 2,
-		Aggregate: &domain.WorkPlanAggregateInput{AnalysisID: analysis, Revision: 1}, Items: []domain.WorkPlanItemInput{node("api"), node("web")}}
+		OrcaRunID: "run_parent_fixture", ParentIssue: &domain.WorkPlanAggregateInput{AnalysisID: analysis, Revision: 1}, Items: []domain.WorkPlanItemInput{node("api"), node("web")}}
 	wrong := input
 	wrong.Items = []domain.WorkPlanItemInput{node("api"), node("unregistered")}
 	if _, err = s.CreateWorkPlan(ctx, "planner", slug, wrong); !errors.Is(err, ErrForbidden) {
@@ -80,7 +80,7 @@ func TestAggregateWorkPlanFreezesParentAndRequiresOneJointProof(t *testing.T) {
 	if _, err = s.ApproveWorkPlan(ctx, "owner", slug, draft.ID, domain.WorkPlanApproval{Revision: draft.Revision, PlanSHA: draft.PlanSHA}); !errors.Is(err, ErrConflict) {
 		t.Fatalf("approved a stale parent snapshot: %v", err)
 	}
-	input.Aggregate.Revision = 2
+	input.ParentIssue.Revision = 2
 	draft, err = s.EditWorkPlan(ctx, "planner", slug, draft.ID, domain.WorkPlanEdit{Revision: draft.Revision, Draft: input})
 	if err != nil {
 		t.Fatal(err)
@@ -106,8 +106,8 @@ func TestAggregateWorkPlanFreezesParentAndRequiresOneJointProof(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const worker = "aggregate-worker"
-	var requests []domain.AgentTaskExecutionRequest
+	const worker = "parent-plan-worker"
+	var attempts []*domain.AgentTaskAttempt
 	for i, item := range detail.Items {
 		if item.AgentTaskID == nil {
 			t.Fatal("publish did not admit child task")
@@ -137,29 +137,32 @@ func TestAggregateWorkPlanFreezesParentAndRequiresOneJointProof(t *testing.T) {
 			t.Fatal(err)
 		}
 		req := domain.AgentTaskExecutionRequest{TaskID: root.ID, TaskRevision: root.Revision + 1, PlanID: approved.ID, PlanRevision: approved.Revision, PlanSHA256: approved.PlanSHA256}
-		requests = append(requests, req)
 		if i == 0 {
-			if _, err = s.ClaimAgentTaskAttempt(ctx, worker, req, time.Minute); !errors.Is(err, ErrNoQueuedAgentTask) {
-				t.Fatalf("one repo started independently: %v", err)
+			// The broker recovery path must not keep the old whole-group gate
+			// when the second repository has not approved any code plan yet.
+			exec(`UPDATE agent_tasks SET execution_dispatch_after=now()-interval '1 second' WHERE id=$1`, root.ID)
+			if err := s.ScheduleAgentCampaignExecutions(ctx); err != nil {
+				t.Fatal(err)
+			}
+			var requeued bool
+			if err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM outbox_messages WHERE aggregate_id=$1 AND dedupe_key LIKE 'campaign-dispatch:%')`, root.ID).
+				Scan(&requeued); err != nil || !requeued {
+				t.Fatalf("ready child was not requeued independently: %t %v", requeued, err)
 			}
 		}
+		attempt, err := s.ClaimAgentTaskAttempt(ctx, worker, req, time.Minute)
+		if err != nil {
+			t.Fatalf("child %s did not start independently: %v", item.Node.Key, err)
+		}
+		attempts = append(attempts, attempt)
 	}
 	var targets []domain.AgentTaskAttemptTarget
 	var events []domain.AgentTaskAdapterEvent
-	proof := domain.AgentAggregateProof{ProfileSHA: strings.Repeat("e", 64), OutputSHA: strings.Repeat("f", 64), OutputBytes: 22}
-	for i, req := range requests {
-		attempt, err := s.ClaimAgentTaskAttempt(ctx, worker, req, time.Minute)
-		if err != nil {
-			t.Fatal(err)
-		}
+	for i, attempt := range attempts {
 		target, err := s.LoadAgentTaskAttemptTarget(ctx, attempt.ID, worker)
-		if err != nil || target.Aggregate == nil || len(target.Aggregate.Members) != 2 || target.Aggregate.Role != detail.Items[i].Node.Key {
-			t.Fatalf("incorrect aggregate handoff: %+v %v", target.Aggregate, err)
-		}
-		if i == 0 {
-			proof.GroupSHA = target.Aggregate.GroupSHA()
-		} else if proof.GroupSHA != target.Aggregate.GroupSHA() {
-			t.Fatal("members did not receive one group")
+		if err != nil || target.WorkPlanParent == nil || target.WorkPlanParent.URL != draft.AggregateSource.URL ||
+			target.WorkPlanOrca == nil || target.WorkPlanOrca.RunID != "run_parent_fixture" {
+			t.Fatalf("parent Issue or Orca Run not retained: %+v %v", target, err)
 		}
 		job := "fixture-" + attempt.ID.String()
 		if err = s.AttachAgentTaskAdapterJob(ctx, attempt.ID, worker, job); err != nil {
@@ -169,32 +172,16 @@ func TestAggregateWorkPlanFreezesParentAndRequiresOneJointProof(t *testing.T) {
 			t.Fatal(err)
 		}
 		head, patch := strings.Repeat(fmt.Sprint(i+3), 40), strings.Repeat(fmt.Sprint(i+5), 64)
-		proof.Heads = append(proof.Heads, domain.AgentAggregateHead{Key: target.Aggregate.Role, AttemptID: attempt.ID, HeadSHA: head, PatchSHA: patch})
 		event := domain.AgentTaskAdapterEvent{AttemptID: attempt.ID, AdapterJobID: job, DeliveryID: job + ":checkpoint", Kind: "publication_checkpoint",
 			BranchName: target.Task.ExecutionBranch, HeadSHA: head, PatchSHA256: patch, ChangedFileCount: 1, DiffBytes: 100,
 			VerificationProfileSHA256: strings.Repeat("a", 64), VerificationOutputSHA256: strings.Repeat("b", 64), VerificationOutputBytes: 20,
 			VerificationCriteria: []domain.AgentCriterionResult{{Criterion: criterion, Status: "passed", Evidence: "Fixture criterion"}}}
-		if _, _, err = s.RecordAgentTaskAdapterEvent(ctx, event, time.Minute); !errors.Is(err, ErrInvalidAgentTask) {
-			t.Fatalf("checkpoint didn't require the joint proof: %v", err)
+		if _, _, err = s.RecordAgentTaskAdapterEvent(ctx, event, time.Minute); err != nil {
+			t.Fatalf("independent checkpoint refused: %v", err)
 		}
 		targets, events = append(targets, target), append(events, event)
 	}
-	tampered := proof
-	tampered.Heads = append([]domain.AgentAggregateHead(nil), proof.Heads...)
-	tampered.Heads[0].HeadSHA = strings.Repeat("0", 40)
-	bad := events[0]
-	bad.AggregateProof = &tampered
-	if _, _, err = s.RecordAgentTaskAdapterEvent(ctx, bad, time.Minute); !errors.Is(err, ErrInvalidAgentTask) {
-		t.Fatalf("another head used the group proof: %v", err)
-	}
-	for _, event := range events {
-		event.AggregateProof = &proof
-		if _, _, err = s.RecordAgentTaskAdapterEvent(ctx, event, time.Minute); err != nil {
-			t.Fatal(err)
-		}
-	}
 	for i, event := range events {
-		event.AggregateProof = nil
 		event.Kind, event.DeliveryID, event.Summary, event.PullRequestNumber = "completed", event.AdapterJobID+":done", "Delivered each repository", 7+i
 		event.PullRequestURL = fmt.Sprintf("https://github.com/%s/pull/%d", targets[i].Task.Repository, event.PullRequestNumber)
 		if _, _, err = s.RecordAgentTaskAdapterEvent(ctx, event, time.Minute); err != nil {
@@ -202,14 +189,14 @@ func TestAggregateWorkPlanFreezesParentAndRequiresOneJointProof(t *testing.T) {
 		}
 	}
 	current, err := s.GetWorkPlan(ctx, "owner", slug, draft.ID)
-	if err != nil || current.JointVerification == nil || current.JointVerification.SHA256() != proof.SHA256() {
-		t.Fatalf("joint verification not retained: %+v %v", current.JointVerification, err)
+	if err != nil || current.JointVerification != nil {
+		t.Fatalf("independent plan unexpectedly requires joint verification: %+v %v", current.JointVerification, err)
 	}
 	writes := 0
 	write := func(_ context.Context, status domain.WorkPlanAggregateStatus) error {
 		writes++
 		if status.Comment.ReviewNumber != 42 || len(status.Children) != 2 || !strings.Contains(status.Comment.Body, "team/api/pull/7") ||
-			!strings.Contains(status.Comment.Body, "team/web/pull/8") || !strings.Contains(status.Comment.Body, proof.SHA256()) ||
+			!strings.Contains(status.Comment.Body, "team/web/pull/8") ||
 			strings.Contains(status.Comment.Body, "Closes #") {
 			t.Fatalf("parent omitted/misrepresented deliveries: %+v", status)
 		}
@@ -222,5 +209,23 @@ func TestAggregateWorkPlanFreezesParentAndRequiresOneJointProof(t *testing.T) {
 	}
 	if writes != 1 {
 		t.Fatalf("stable parent rollup replay wrote %d comments", writes)
+	}
+
+	// A historical shared plan is never reinterpreted as new independent work.
+	exec(`UPDATE work_plans SET draft=(draft-'parent_issue'-'orca_run_id') || jsonb_build_object('aggregate',draft->'parent_issue') WHERE id=$1`, draft.ID)
+	retired, err := s.GetWorkPlan(ctx, "owner", slug, draft.ID)
+	if err != nil || !retired.RetiredSharedExecution || retired.CanRetry || len(retired.Items) != 2 {
+		t.Fatalf("historical plan should retain receipts without permitting another dispatch: %+v %v", retired, err)
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if allowed, err := workPlanExecutionAllowedTx(ctx, tx, targets[0].Task); err != nil || allowed {
+		t.Fatalf("historical shared execution still eligible: %t %v", allowed, err)
+	}
+	if allowed, err := workPlanStartAllowedTx(ctx, tx, targets[0].Task.ID, attempts[0].ID); err != nil || allowed {
+		t.Fatalf("historical shared execution still startable: %t %v", allowed, err)
 	}
 }

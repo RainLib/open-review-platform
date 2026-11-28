@@ -12,6 +12,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/RainLib/open-review-platform/internal/workspacedeps"
 )
 
 // DockerSandboxConfig is deployment-owned. The fixed image contains only the
@@ -203,6 +205,25 @@ func sandboxIdentifier(value string) bool {
 	return true
 }
 
+func validateSandboxWorkspace(root, workspace string) error {
+	relative, err := filepath.Rel(root, workspace)
+	if err != nil || relative == "." || strings.HasPrefix(relative, "..") {
+		return fmt.Errorf("sandbox workspace is outside the private root")
+	}
+	if parent, leaf, nested := strings.Cut(relative, string(filepath.Separator)); nested &&
+		(!validAgentWorkspaceName(parent) || leaf != workspacedeps.CheckoutName) {
+		return fmt.Errorf("sandbox workspace is not an owned attempt checkout")
+	}
+	actual, err := filepath.EvalSymlinks(workspace)
+	if err != nil || actual != workspace {
+		return fmt.Errorf("sandbox workspace is not an exact directory")
+	}
+	if info, err := os.Stat(workspace); err != nil || !info.IsDir() {
+		return fmt.Errorf("sandbox workspace is not a directory")
+	}
+	return nil
+}
+
 func (pipeline Pipeline) runAgentInDocker(ctx context.Context, workspace, home, prompt string, identity executorIdentity, broker *modelBroker) (resultErr error) {
 	config := pipeline.DockerSandbox
 	if config == nil || broker == nil {
@@ -211,12 +232,8 @@ func (pipeline Pipeline) runAgentInDocker(ctx context.Context, workspace, home, 
 	if err := config.valid(pipeline.WorkspaceRoot); err != nil {
 		return err
 	}
-	relative, err := filepath.Rel(pipeline.WorkspaceRoot, workspace)
-	if err != nil || relative == "." || strings.HasPrefix(relative, "..") || filepath.Base(relative) != relative {
-		return fmt.Errorf("container sandbox workspace is outside the private root")
-	}
-	if actual, err := filepath.EvalSymlinks(workspace); err != nil || actual != workspace {
-		return fmt.Errorf("container sandbox workspace is not an exact directory")
+	if err := validateSandboxWorkspace(pipeline.WorkspaceRoot, workspace); err != nil {
+		return err
 	}
 	deadline, ok := ctx.Deadline()
 	if !ok || !deadline.After(time.Now()) {

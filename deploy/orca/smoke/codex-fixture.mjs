@@ -38,6 +38,19 @@ function finish(spec) {
     if (!rules.includes('Read the exact commit SHA before reporting a review.')) {
       throw new Error('tracked project skill not present')
     }
+    const contract = spec.match(/expected-contract=(api|web)\b/)?.[1]
+    if (contract) {
+      const path = `${cwd}/../proto/contract.proto`
+      if (!readFileSync(path, 'utf8').includes(`package fixture_${contract};`)) {
+        throw new Error('sibling proto did not match the per-project pinned input')
+      }
+      try {
+        appendFileSync(path, '// unexpected mutability\n')
+        throw new Error('sibling proto must be read-only')
+      } catch (error) {
+        if (!['EROFS', 'EACCES', 'EPERM'].includes(error.code)) throw error
+      }
+    }
     if (phase === 'plan') {
       const run = spec.match(/planner-run=(run_[a-f0-9]+)\b/)?.[1]
       if (!run) throw new Error('missing native planner Run')

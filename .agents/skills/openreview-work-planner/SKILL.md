@@ -20,7 +20,7 @@ Use the [schema and example](../../../docs/iter-01/36-work-plans.md). A draft su
 - Plan as the first Agent in the coordinator's existing native Run. Use the exact `run_…` ID supplied by the coordinator or verified in Orca. Do not create or guess a Run ID from the Issue text.
 - Return a single Work Plan draft JSON with top-level `orca_run_id`. Follow the normal authorization, catalog and dependency checks above. Include the known parent Issue URL and verified repository-relative constraint and test paths in the requirement or item descriptions. Do not provide a coordinator handle, server, checkout path, arbitrary command, or credentials in the draft.
 - Do not start coding workers or create native Issues from this draft. After Work Plan approval, existing Open Review publication writes the Issues. Approved per-item code attempts go to that Run through the trusted Orca handoff. The coordinator can read progress and handoff receipts in Orca.
-- Use this mode for per-repository worktrees. For one CLI that edits multiple checkouts in a common directory, keep the separate shared-workspace mode.
+- Use this mode for per-repository worktrees. If the intake is a retained parent Issue, include top-level `parent_issue` with the confirmed `analysis_id` and `revision`; it links independent items and may coexist with `orca_run_id`.
 
 ## Orca-native mode
 
@@ -29,6 +29,7 @@ Use the [schema and example](../../../docs/iter-01/36-work-plans.md). A draft su
 - Draft a separate review task with the actual Draft PR/MR and current head SHA. Release it after the coordinator checks coding evidence. An Orca completion event is not provider CI or approval, and a new Draft head needs a new review.
 - Return the draft to the coordinator. Only dispatch, publish or change provider state when the user has authorized that action. When authorized, follow the installed Orca orchestration guide.
 
-## Shared workspace from a parent Issue
+## Parent Issues and supporting repositories
 
-Use this mode only when the requested repositories must be edited and tested together. Read the retained parent Issue's analysis ID and current revision, and the authorized parent-to-child registry in [Aggregate Work Plans](../../../docs/iter-01/37-aggregate-work-plans.md). Include the top-level `aggregate` object containing `analysis_id` and `revision`. Pick 2–4 distinct registered child repositories, set concurrency to at least their count, and keep `depends_on` empty for the shared execution. Use the directory names expected by the deployment-owned joint verifier as the item keys. Do not draft a parent repository code change unless it is a separate, later plan. State why this change must be tested together, and retain each repository's own acceptance criteria.
+- For a retained parent Issue, verify the registered child catalog and put its `analysis_id` and `revision` in `parent_issue`. Each item still has one writable delivery repository and an independent validation and PR/MR. Use `depends_on` for a change that must be accepted before another item starts. Do not use the retired `aggregate` field.
+- If the project needs a sibling source such as `../proto`, record the required relative path and contract in the item's constraints. It is a pinned, read-only workspace input, not a delivery item. Ask for independent work in that repo only when the request explicitly changes the dependency itself. Do not choose a clone URL, credential, or unverified revision from Issue text. See [workspace dependencies](../../../docs/iter-01/40-sibling-workspace-dependencies.md).

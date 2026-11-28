@@ -573,8 +573,7 @@ func (s *PostgresStore) ScheduleAgentCampaignExecutions(ctx context.Context) err
 			SELECT 1 FROM work_plan_items i JOIN work_plans p ON p.id=i.plan_id
 			JOIN agent_tasks root ON root.id=i.agent_task_id
 			WHERE root.tenant_id=t.tenant_id AND root.execution_branch=t.execution_branch
-			AND (p.state<>'approved' OR NOT work_plan_item_ready(i.id) OR
-			  (t.parent_task_id IS NULL AND EXISTS(SELECT 1 FROM work_plan_aggregates WHERE plan_id=p.id) AND NOT work_plan_aggregate_can_claim(p.id)))
+			AND (p.state<>'approved' OR p.draft ? 'aggregate' OR NOT work_plan_item_ready(i.id))
 		) RETURNING t.id,t.revision), queued AS (SELECT t.id,t.revision,p.id AS plan_id,p.revision AS plan_revision,p.plan_sha256 FROM due t JOIN agent_task_plans p ON p.task_id=t.id AND p.state='approved' AND p.revision=(SELECT max(revision) FROM agent_task_plans WHERE task_id=t.id)) INSERT INTO outbox_messages(aggregate_type,aggregate_id,topic,dedupe_key,payload) SELECT 'agent_task',id,'agent.task.execute.requested','campaign-dispatch:'||id||':'||revision||':'||floor(extract(epoch FROM now())/15),jsonb_build_object('task_id',id::text,'task_revision',revision,'plan_id',plan_id::text,'plan_revision',plan_revision,'plan_sha256',plan_sha256) FROM queued ON CONFLICT(dedupe_key) DO NOTHING`)
 
 	if err != nil {

@@ -1,0 +1,10 @@
+# Mount deployment-owned Git snapshots into the Adapter only.
+services:
+  agent-task-adapter:
+    volumes:
+      - type: bind
+        source: ${AGENT_ADAPTER_DEPENDENCY_SNAPSHOTS_HOST_PATH:?Set the host directory with pinned Git snapshots}
+        target: /run/openreview/dependencies
+        read_only: true
+        bind:
+          create_host_path: false

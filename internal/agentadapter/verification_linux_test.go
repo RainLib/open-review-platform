@@ -13,14 +13,43 @@ import (
 	"testing"
 
 	"github.com/RainLib/open-review-platform/internal/domain"
+	"github.com/RainLib/open-review-platform/internal/workspacedeps"
 )
 
 func TestApprovedVerificationRunsWithoutNetworkOrAdapterSecrets(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("workspace ownership test requires a disposable root container")
 	}
-	root := t.TempDir()
-	workspace := filepath.Join(root, "agent-task-verified")
+	root, err := os.MkdirTemp("", "openreview-verifier-fixture-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	if err := os.Chmod(root, 0o711); err != nil {
+		t.Fatal(err)
+	}
+	attempt := filepath.Join(root, "agent-task-142")
+	if err := os.Mkdir(attempt, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dependencySource := t.TempDir()
+	commit := strings.Repeat("d", 40)
+	if err := os.WriteFile(filepath.Join(dependencySource, "contract.proto"), []byte("fixture contract\n"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dependencySource, workspacedeps.Marker), []byte(commit+"\n"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dependencySource, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	profile := testVerificationProfile()
+	profile.CriterionReportRequired = true
+	profile.WorkspaceDependencies = []workspacedeps.Snapshot{{Pin: workspacedeps.Pin{Directory: "proto", CommitSHA: commit}, Path: dependencySource}}
+	workspace, pins, err := prepareAttemptWorkspace(attempt, &profile)
+	if err != nil || len(pins) != 1 || workspace != filepath.Join(attempt, "checkout") {
+		t.Fatalf("verifier workspace dependencies were not staged: %s %+v %v", workspace, pins, err)
+	}
 	if err := os.Mkdir(workspace, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -39,6 +68,16 @@ case "$1:$2" in
     test -z "${AGENT_ADAPTER_CODEX_MODEL_API_KEY+x}"
     test -z "${AGENT_TASK_ADAPTER_SECRET+x}"
     printf '%s\n' "$@" > '` + argsFile + `'
+    until [ "$1" = --workdir ]; do shift; done
+    test "$(cat "$2/../proto/contract.proto")" = 'fixture contract'
+    if command -v setpriv >/dev/null; then
+      setpriv --reuid 10002 --regid 10002 --clear-groups sh -ec '
+        cd "$1"
+        test -r ../proto/contract.proto
+        test ! -w ../proto && test ! -w ../proto/contract.proto
+        test ! -e ../proto/.git
+      ' _ "$2"
+    fi
     cat > '` + inputFile + `'
     printf '%s\n' 'verified command passed'
     printf '%s\n' 'OPENREVIEW_CRITERION_RESULT {"criterion":"Retry twice","status":"passed","evidence":"TestRetryLimits passed"}'
@@ -61,8 +100,6 @@ esac
 	t.Setenv("AGENT_ADAPTER_GITHUB_TOKEN", "must-stay-in-adapter")
 	t.Setenv("AGENT_ADAPTER_CODEX_MODEL_API_KEY", "must-stay-in-adapter")
 	t.Setenv("AGENT_TASK_ADAPTER_SECRET", "must-stay-in-adapter")
-	profile := testVerificationProfile()
-	profile.CriterionReportRequired = true
 	evidence, err := pipeline.runVerification(context.Background(), workspace, profile)
 	if err != nil {
 		t.Fatal(err)

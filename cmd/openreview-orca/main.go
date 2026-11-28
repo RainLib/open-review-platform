@@ -12,8 +12,10 @@ import (
 	"os/signal"
 	"runtime"
 	"syscall"
+	"time"
 
 	"github.com/RainLib/open-review-platform/internal/orcaexec"
+	"github.com/RainLib/open-review-platform/internal/workspacedeps"
 	"github.com/google/uuid"
 )
 
@@ -28,9 +30,24 @@ func main() {
 
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: openreview-orca follow --handoff-root DIR --routes FILE --plan ID --run ID --from HANDLE; or start|status|recover|import --attempt-dir DIR [options]")
+		return fmt.Errorf("usage: openreview-orca follow|start|status|recover|import|snapshot-dependency [options]")
 	}
 	action := args[0]
+	if action == "snapshot-dependency" {
+		flags := flag.NewFlagSet(action, flag.ContinueOnError)
+		source := flags.String("source", "", "Authorized HTTPS/SSH source or absolute local Git mirror")
+		sha := flags.String("commit", "", "Exact Git commit to export")
+		out := flags.String("out", "", "Absolute destination in an operator-owned dependency directory")
+		if err := flags.Parse(args[1:]); err != nil || flags.NArg() != 0 {
+			return fmt.Errorf("invalid snapshot-dependency arguments")
+		}
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+		defer cancel()
+		if err := workspacedeps.Fetch(ctx, "git", *source, *sha, *out); err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(map[string]string{"commit_sha": *sha, "snapshot_path": *out})
+	}
 	if action != "start" && action != "status" && action != "recover" && action != "import" && action != "follow" {
 		return fmt.Errorf("unknown openreview-orca action")
 	}

@@ -34,6 +34,7 @@ COPY --chmod=0755 register-projects.sh /usr/local/bin/orca-register-projects
 COPY --chmod=0755 preflight.sh /usr/local/bin/orca-preflight
 COPY --chmod=0755 provider-login.sh /usr/local/bin/orca-provider-login
 COPY --chmod=0755 boot.sh /usr/local/bin/orca-boot
+COPY --chmod=0755 check-workspace-dependencies.sh /usr/local/bin/orca-check-workspace-dependencies
 ENV ORCA_CLI_COMMAND=/opt/orca/bin/orca-ide \
     PATH=/home/orca/.local/bin:/opt/orca/bin:/usr/local/bin:/usr/bin:/bin \
     HOME=/home/orca \

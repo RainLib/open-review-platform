@@ -6,3 +6,4 @@
 !preflight.sh
 !provider-login.sh
 !boot.sh
+!check-workspace-dependencies.sh

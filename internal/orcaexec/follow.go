@@ -127,6 +127,9 @@ func (c *Client) followTicket(ctx context.Context, dir string, t Ticket, routes 
 		receipt, err = c.start(ctx, dir, t, target, from)
 	}
 	if err != nil {
+		if errors.Is(err, errDependencyPreflight) {
+			event.State = "dependency_preflight_failed"
+		}
 		return event
 	}
 	event.Receipt = &receipt
@@ -139,8 +142,12 @@ func (c *Client) followTicket(ctx context.Context, dir string, t Ticket, routes 
 	}
 	event.State = "dispatched"
 	var result struct{}
-	if err := c.call(ctx, "", []string{"reference", "add", t.WorkPlan.IssueURL, "--worktree", "id:" + receipt.Workspace,
-		"--environment", c.selectedEnvironment(), "--json"}, &result); err != nil {
+	refs := []string{"reference", "add", t.WorkPlan.IssueURL}
+	if t.ParentIssue != nil && t.ParentIssue.URL != t.WorkPlan.IssueURL {
+		refs = append(refs, t.ParentIssue.URL)
+	}
+	if err := c.call(ctx, "", append(refs, "--worktree", "id:"+receipt.Workspace,
+		"--environment", c.selectedEnvironment(), "--json"), &result); err != nil {
 		event.State = "reference_pending"
 	}
 	return event

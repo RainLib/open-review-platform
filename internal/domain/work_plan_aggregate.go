@@ -84,60 +84,6 @@ func (s WorkPlanAggregateSource) Valid() bool {
 	return s.URL != "" && s.URL == s.NativeIssueURL(s.Number)
 }
 
-type AgentAggregateMember struct {
-	AggregateRepository
-	Key          string    `json:"key"`
-	TaskID       uuid.UUID `json:"task_id"`
-	BaseSHA      string    `json:"base_sha"`
-	PlanID       uuid.UUID `json:"plan_id"`
-	PlanRevision int       `json:"plan_revision"`
-	PlanSHA      string    `json:"plan_sha256"`
-	IssueURL     string    `json:"issue_url"`
-}
-
-// AgentAggregateBinding travels only over the existing signed attempt
-// handoff. Role identifies the member, while GroupSHA is identical for all.
-type AgentAggregateBinding struct {
-	PlanID  uuid.UUID               `json:"plan_id"`
-	PlanSHA string                  `json:"work_plan_sha256"`
-	Parent  WorkPlanAggregateSource `json:"parent"`
-	Role    string                  `json:"role"`
-	Members []AgentAggregateMember  `json:"members"`
-}
-
-func (b AgentAggregateBinding) GroupSHA() string {
-	b.Role = ""
-	return aggregateHash(b)
-}
-
-func (b AgentAggregateBinding) Member() (AgentAggregateMember, bool) {
-	for _, m := range b.Members {
-		if m.Key == b.Role {
-			return m, true
-		}
-	}
-	return AgentAggregateMember{}, false
-}
-
-func (b AgentAggregateBinding) ValidFor(repo AggregateRepository, issue int, baseSHA string, revision int, planSHA string) bool {
-	if b.PlanID == uuid.Nil || !aggregateDigest(b.PlanSHA) || !b.Parent.Valid() ||
-		len(b.Members) < 2 || len(b.Members) > MaxAggregateRepositories {
-		return false
-	}
-	seenRepo, seenTask := map[AggregateRepository]bool{}, map[uuid.UUID]bool{}
-	last := ""
-	for _, m := range b.Members {
-		if !workPlanKey.MatchString(m.Key) || m.Key <= last || !m.AggregateRepository.Valid() ||
-			m.AggregateRepository == b.Parent.AggregateRepository || seenRepo[m.AggregateRepository] || seenTask[m.TaskID] || m.TaskID == uuid.Nil ||
-			!workPlanCommit.MatchString(m.BaseSHA) || m.PlanID == uuid.Nil || m.PlanRevision < 1 || !aggregateDigest(m.PlanSHA) || !validAggregateIssueURL(m.AggregateRepository, m.IssueURL) {
-			return false
-		}
-		seenRepo[m.AggregateRepository], seenTask[m.TaskID], last = true, true, m.Key
-	}
-	m, ok := b.Member()
-	return ok && m.AggregateRepository == repo && m.BaseSHA == baseSHA && m.PlanRevision == revision && m.PlanSHA == planSHA && m.IssueURL != "" && m.IssueURL == repo.NativeIssueURL(issue)
-}
-
 func validAggregateIssueURL(r AggregateRepository, value string) bool {
 	i := strings.LastIndexByte(value, '/')
 	if i < 0 {

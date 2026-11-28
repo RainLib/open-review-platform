@@ -193,6 +193,9 @@ func (c *Client) start(ctx context.Context, dir string, t Ticket, target route, 
 	if err := requireActiveTicket(dir, t, time.Now()); err != nil {
 		return Receipt{}, err
 	}
+	if len(t.WorkspaceDependencies) > 0 && target.On != "" {
+		return Receipt{}, fmt.Errorf("%w: select the owning Orca runtime directly", errDependencyPreflight)
+	}
 	reservation := claim{TicketSHA: t.hash(), Route: target}
 	if err := publish(dir, claimFile, reservation); err != nil {
 		if errors.Is(err, os.ErrExist) {
@@ -201,10 +204,22 @@ func (c *Client) start(ctx context.Context, dir string, t Ticket, target route, 
 		return Receipt{}, err
 	}
 
-	argv := []string{"orchestration", "worker-start", "--environment", c.selectedEnvironment(), "--run", target.Run,
-		"--repo", "id:" + target.OrcaRepo, "--worktree", "new-top-level", "--setup", "skip",
-		"--base-branch", t.BaseSHA, "--name", worktreeName(t), "--agent", t.Agent, "--keep-open",
-		"--spec-file", "-", "--json"}
+	ctx, cancel := context.WithDeadline(ctx, t.Deadline)
+	defer cancel()
+	var prepared string
+	argv := []string{"orchestration", "worker-start", "--environment", c.selectedEnvironment(), "--run", target.Run}
+	if len(t.WorkspaceDependencies) > 0 {
+		var err error
+		prepared, err = c.prepareWorkspace(ctx, dir, t, target)
+		if err != nil {
+			return Receipt{}, err
+		}
+		argv = append(argv, "--worktree", "id:"+prepared)
+	} else {
+		argv = append(argv, "--repo", "id:"+target.OrcaRepo, "--worktree", "new-top-level", "--setup", "skip",
+			"--base-branch", t.BaseSHA, "--name", worktreeName(t))
+	}
+	argv = append(argv, "--agent", t.Agent, "--keep-open", "--spec-file", "-", "--json")
 	if target.On != "" {
 		argv = append(argv, "--on", target.On)
 	}
@@ -214,8 +229,6 @@ func (c *Client) start(ctx context.Context, dir string, t Ticket, target route, 
 	if t.WorkPlan != nil {
 		argv = append(argv, "--task-title", "Open Review: "+t.WorkPlan.ItemKey)
 	}
-	ctx, cancel := context.WithDeadline(ctx, t.Deadline)
-	defer cancel()
 	var r Receipt
 	if err := requireActiveTicket(dir, t, time.Now()); err != nil {
 		return Receipt{}, err
@@ -224,7 +237,7 @@ func (c *Client) start(ctx context.Context, dir string, t Ticket, target route, 
 		return Receipt{}, fmt.Errorf("Orca launch not confirmed; reconcile Run %s before another attempt: %w", target.Run, err)
 	}
 	r.TicketSHA = t.hash()
-	if !r.valid(t, reservation) || (r.State != "ready" && r.State != "starting") {
+	if !r.valid(t, reservation) || prepared != "" && r.Workspace != prepared || (r.State != "ready" && r.State != "starting") {
 		return Receipt{}, fmt.Errorf("Orca returned an unconfirmed launch; reconcile Run %s", target.Run)
 	}
 	return r, publish(dir, receiptFile, r)
@@ -236,6 +249,12 @@ func workerSpec(t Ticket, on string) string {
 		place = "the explicitly configured paired Orca project"
 	}
 	var binding strings.Builder
+	if t.ParentIssue != nil {
+		fmt.Fprintf(&binding, "\nParent Issue: %s.\n", t.ParentIssue.URL)
+	}
+	for _, dep := range t.WorkspaceDependencies {
+		fmt.Fprintf(&binding, "\nRead-only workspace dependency ../%s at %s. Do not modify or publish this dependency.\n", dep.Directory, dep.CommitSHA)
+	}
 	if b := t.WorkPlan; b != nil {
 		fmt.Fprintf(&binding, "\nApproved Work Plan %s, item %s (%s), digest %s. Native Issue: %s.\n", b.PlanID, b.ItemKey, b.ItemID, b.PlanSHA, b.IssueURL)
 		for _, p := range t.Prerequisites {
@@ -355,8 +374,13 @@ func (c *Client) Recover(ctx context.Context, dir, id string) (Receipt, error) {
 		return Receipt{}, err
 	}
 	r := Receipt{TicketSHA: t.hash(), Dispatch: id, Task: o.Dispatch.TaskID, Run: o.Dispatch.RunID, Workspace: o.Worker.WorktreeID, State: o.Worker.State}
-	if !r.valid(t, reservation) || o.Worker.StartOptions.BaseBranch != t.BaseSHA ||
-		o.Worker.StartOptions.Name != worktreeName(t) || o.Worker.StartOptions.Agent != t.Agent ||
+	verifiedWorkspace := o.Worker.StartOptions.BaseBranch == t.BaseSHA && o.Worker.StartOptions.Name == worktreeName(t)
+	if len(t.WorkspaceDependencies) > 0 {
+		var prep preparedWorkspace
+		verifiedWorkspace = readJSON(filepath.Join(dir, preparedWorkspaceFile), maxTicketBytes, &prep) == nil &&
+			prep.valid(t, reservation.Route) && prep.Workspace == r.Workspace
+	}
+	if !r.valid(t, reservation) || !verifiedWorkspace || o.Worker.StartOptions.Agent != t.Agent ||
 		(reservation.Route.On == "" && o.Dispatch.HostScope.Kind != "local") ||
 		(reservation.Route.On != "" && (o.Dispatch.HostScope.Kind == "" || o.Dispatch.HostScope.Kind == "local")) {
 		return Receipt{}, fmt.Errorf("original Orca placement and source could not be confirmed")

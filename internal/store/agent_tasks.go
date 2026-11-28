@@ -1868,7 +1868,7 @@ func (s *PostgresStore) LoadAgentTaskAttemptTarget(ctx context.Context, attemptI
 	if err != nil {
 		return target, err
 	}
-	target.Aggregate, err = loadAgentAggregateBinding(ctx, s.pool, task.ID)
+	target.WorkPlanParent, err = s.loadWorkPlanParent(ctx, task)
 	if err != nil {
 		return target, err
 	}
@@ -2071,8 +2071,8 @@ func (s *PostgresStore) RecordAgentTaskAdapterEvent(ctx context.Context, event d
 		return attempt, false, nil
 	}
 	if event.Kind == "publication_checkpoint" || event.Kind == "completed" {
-		if err := recordAgentAggregateProofTx(ctx, tx, attempt, event); err != nil {
-			return domain.AgentTaskAttempt{}, false, err
+		if event.AggregateProof != nil {
+			return domain.AgentTaskAttempt{}, false, ErrInvalidAgentTask
 		}
 		var frozenWorkflow domain.AgentWorkflowPolicy
 		var sectionsRaw []byte

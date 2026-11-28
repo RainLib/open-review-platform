@@ -474,6 +474,10 @@ func (service *Service) submit(writer http.ResponseWriter, request *http.Request
 		writeServiceError(writer, http.StatusBadRequest, "invalid immutable task submission")
 		return
 	}
+	if len(submission.Task.LegacyAggregate) > 0 {
+		writeServiceError(writer, http.StatusBadRequest, "shared multi-repository execution was retired")
+		return
+	}
 	canonical, err := json.Marshal(submission)
 	if err != nil {
 		writeServiceError(writer, http.StatusBadRequest, "invalid immutable task submission")
@@ -794,9 +798,9 @@ func matchesPublicationCheckpoint(result ExecutionResult, checkpoint *Publicatio
 }
 
 func executionFailureStage(err error) string {
-	var aggregate *aggregateExecutionFailure
-	if errors.As(err, &aggregate) {
-		return "aggregate_workspace"
+	var workspace *workspacePreparationFailure
+	if errors.As(err, &workspace) {
+		return "workspace_dependency"
 	}
 	var handoff *orcaHandoffFailure
 	if errors.As(err, &handoff) {
@@ -995,7 +999,7 @@ func (err callbackStatusError) Error() string {
 }
 
 func (service *Service) validSubmission(submission Submission) bool {
-	if !validAggregateSubmission(submission) || !validOrcaSubmission(submission) || !domain.ValidWorkPlanPrerequisites(submission.Task.WorkPlanPrerequisites) {
+	if !validOrcaSubmission(submission) || !domain.ValidWorkPlanPrerequisites(submission.Task.WorkPlanPrerequisites) {
 		return false
 	}
 	if !submission.Limits.Workflow.Valid() || (submission.Task.Campaign != nil && (!submission.Limits.Workflow.Enabled || !submission.Limits.Workflow.RequireCriterionEvidence)) {

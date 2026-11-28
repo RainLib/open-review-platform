@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/RainLib/open-review-platform/internal/domain"
+	"github.com/RainLib/open-review-platform/internal/workspacedeps"
 	"github.com/google/uuid"
 )
 
@@ -20,7 +21,7 @@ func TestNativeGovernedWorkPlanFollow(t *testing.T) {
 	if os.Getenv("OPENREVIEW_DISPOSABLE_ORCA_FIXTURE") != "true" {
 		t.Skip("requires disposable Orca fixture")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
 	defer cancel()
 	client, err := NewClient("/opt/orca/bin/orca-ide")
 	if err != nil {
@@ -109,10 +110,11 @@ func TestNativeGovernedWorkPlanFollow(t *testing.T) {
 		routes = append(routes, route{Repository: repos[i], Run: run.RunID, OrcaRepo: repoIDFor(baseDir)})
 		ticket := testTicket(repos[i])
 		ticket.BaseSHA = strings.TrimSpace(string(git(baseDir, "rev-parse", "HEAD")))
-		ticket.Plan = "PILOT_CODE. Update the README using the tracked fixture skill."
+		ticket.Plan = "PILOT_CODE. Update the README using the tracked fixture skill. expected-contract=" + key
 		ticket.PlanSHA = digest([]byte(ticket.Plan))
 		ticket.Deadline = time.Now().Add(85 * time.Second).UTC()
 		ticket = bindFixture(ticket, plan, run.RunID, key)
+		ticket.WorkspaceDependencies = []workspacedeps.Pin{{Directory: "proto", CommitSHA: os.Getenv("OPENREVIEW_FIXTURE_PROTO_" + strings.ToUpper(key) + "_SHA")}}
 		ticket.WorkPlan.PlanSHA = draft.SHA256()
 		tickets[ticket.AttemptID] = ticket
 		go func() { patch, _ := q.AwaitPatch(ctx, ticket); patches <- patch }()
@@ -161,7 +163,7 @@ func TestNativeGovernedWorkPlanFollow(t *testing.T) {
 		// validated published Draft. This does not contact either provider.
 		head := strings.TrimSpace(string(git(worktree, "rev-parse", "HEAD")))
 		deps, _ := json.Marshal([]string{e.Receipt.Task})
-		review := start("PILOT_REVIEW candidate="+head+". Verify the exact fixture Draft without edits.", "governed-"+e.Item+"-review",
+		review := start("PILOT_REVIEW candidate="+head+". Verify the exact fixture Draft without edits. expected-contract="+e.Item, "governed-"+e.Item+"-review",
 			repoIDFor(filepath.Join(home, "projects", e.Item)), head, "--parent", e.Receipt.Task, "--deps", string(deps))
 		waitWorker(review)
 		_, reviewWorktree, _ := strings.Cut(review.Workspace, "::")
@@ -181,4 +183,19 @@ func TestNativeGovernedWorkPlanFollow(t *testing.T) {
 			t.Fatal(ctx.Err())
 		}
 	}
+	wrong := bindFixture(testTicket(repos[0]), plan, run.RunID, "wrong-dependency")
+	wrong.BaseSHA = base
+	wrong.WorkspaceDependencies = []workspacedeps.Pin{{Directory: "proto", CommitSHA: strings.Repeat("0", 40)}}
+	go func() { _, _ = q.AwaitPatch(ctx, wrong) }()
+	waitFixtureTicket(t, filepath.Join(q.root, wrong.AttemptID))
+	var blocked []FollowEvent
+	if err := client.Follow(ctx, opts, func(e FollowEvent) error { blocked = append(blocked, e); return nil }); err != nil ||
+		len(blocked) != 1 || blocked[0].State != "dependency_preflight_failed" || blocked[0].Receipt != nil {
+		t.Fatalf("a mismatched sibling allowed an Agent to start: %+v %v", blocked, err)
+	}
+	var tasks struct{ Tasks []struct{ ID string } }
+	if err := client.call(ctx, "", []string{"orchestration", "task-list", "--run", run.RunID, "--environment", "local", "--json"}, &tasks); err != nil || len(tasks.Tasks) != 5 {
+		t.Fatalf("mismatched sibling should add no native Agent task: %d %v", len(tasks.Tasks), err)
+	}
+	t.Log("Both sibling proto snapshots were read-only and a mismatched commit launched no Agent")
 }

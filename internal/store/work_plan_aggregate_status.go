@@ -16,17 +16,18 @@ import (
 
 func queueWorkPlanAggregateStatus(ctx context.Context, tx pgx.Tx, planID uuid.UUID, signal string) error {
 	_, err := tx.Exec(ctx, `INSERT INTO outbox_messages(aggregate_type,aggregate_id,topic,dedupe_key,payload)
-		SELECT 'work_plan',plan_id,$2,'aggregate-status:'||plan_id::text||':'||$3::text,jsonb_build_object('plan_id',plan_id::text)
-		FROM work_plan_aggregates WHERE plan_id=$1 ON CONFLICT(dedupe_key) DO NOTHING`, planID, domain.WorkPlanAggregateStatusTopic, signal)
+		SELECT 'work_plan',a.plan_id,$2,'aggregate-status:'||a.plan_id::text||':'||$3::text,jsonb_build_object('plan_id',a.plan_id::text)
+		FROM work_plan_aggregates a JOIN work_plans p ON p.id=a.plan_id WHERE a.plan_id=$1 AND p.draft ? 'parent_issue'
+		ON CONFLICT(dedupe_key) DO NOTHING`, planID, domain.WorkPlanAggregateStatusTopic, signal)
 	return err
 }
 
 func queueAggregateStatusForTask(ctx context.Context, tx pgx.Tx, task domain.AgentTask, signal string) error {
 	_, err := tx.Exec(ctx, `INSERT INTO outbox_messages(aggregate_type,aggregate_id,topic,dedupe_key,payload)
 		SELECT 'work_plan',a.plan_id,$3,'aggregate-status:'||a.plan_id::text||':'||$4::text,jsonb_build_object('plan_id',a.plan_id::text)
-		FROM work_plan_aggregates a JOIN work_plan_items i ON i.plan_id=a.plan_id
+		FROM work_plan_aggregates a JOIN work_plans p ON p.id=a.plan_id JOIN work_plan_items i ON i.plan_id=a.plan_id
 		JOIN agent_tasks root ON root.id=i.agent_task_id
-		WHERE root.tenant_id=$1 AND root.execution_branch=$2 ON CONFLICT(dedupe_key) DO NOTHING`,
+		WHERE root.tenant_id=$1 AND root.execution_branch=$2 AND p.draft ? 'parent_issue' ON CONFLICT(dedupe_key) DO NOTHING`,
 		task.TenantID, task.ExecutionBranch, domain.WorkPlanAggregateStatusTopic, signal)
 	return err
 }
@@ -50,7 +51,8 @@ func (s *PostgresStore) PublishWorkPlanAggregateStatus(ctx context.Context, id u
 	var version int
 	var approvedAt time.Time
 	err = tx.QueryRow(ctx, `SELECT a.source,p.tenant_id,a.installation_id,a.provider_repository_id,p.approved_by,p.approved_at,a.status_sha,a.status_version
-		FROM work_plan_aggregates a JOIN work_plans p ON p.id=a.plan_id WHERE a.plan_id=$1 AND p.state='approved' FOR NO KEY UPDATE OF a`, id).
+		FROM work_plan_aggregates a JOIN work_plans p ON p.id=a.plan_id WHERE a.plan_id=$1 AND p.state='approved'
+		AND p.draft ? 'parent_issue' FOR NO KEY UPDATE OF a`, id).
 		Scan(&parent, &tenant, &installation, &providerID, &actor, &approvedAt, &lastDigest, &version)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil

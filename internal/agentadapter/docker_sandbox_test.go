@@ -99,6 +99,29 @@ func TestDockerSandboxRequiresWorkspaceHeadroomBeforeStartingChild(t *testing.T)
 	}
 }
 
+func TestSandboxWorkspaceAllowsOnlyTheOwnedNestedCheckout(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, relative := range []string{"ordinary", "agent-task-142/checkout", "agent-task-142/proto", "other/checkout", "agent-task-142/extra/checkout"} {
+		workspace := filepath.Join(root, relative)
+		if err := os.MkdirAll(workspace, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if valid := validateSandboxWorkspace(root, workspace) == nil; valid != (relative == "ordinary" || relative == "agent-task-142/checkout") {
+			t.Fatalf("unexpected sandbox workspace result for %s: %t", relative, valid)
+		}
+	}
+	link := filepath.Join(root, "agent-task-143")
+	if err := os.Symlink(filepath.Join(root, "agent-task-142"), link); err != nil {
+		t.Fatal(err)
+	}
+	if validateSandboxWorkspace(root, filepath.Join(link, "checkout")) == nil {
+		t.Fatal("symlinked attempt path was accepted")
+	}
+}
+
 func TestDockerSandboxRejectsUntrustedResourceNames(t *testing.T) {
 	imageID := "sha256:" + strings.Repeat("a", 64)
 	base := DockerSandboxConfig{ImageID: imageID, InternalNetwork: "agent-internal", WorkspaceVolume: "agent-workspaces", AdapterHost: "agent-adapter"}

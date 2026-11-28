@@ -36,7 +36,7 @@ func loadWorkPlanDeliveryTx(ctx context.Context, tx pgx.Tx, id uuid.UUID) (workP
 		COALESCE(NULLIF(i.dispatch_by,''),p.approved_by),p.requested_by,t.slug,i.issue_state,COALESCE(i.issue_number,0),i.generation,i.agent_task_id,i.admitted_at,COALESCE(a.source->>'issue_url','')
 		FROM work_plan_items i JOIN work_plans p ON p.id=i.plan_id JOIN tenants t ON t.id=p.tenant_id
 		LEFT JOIN work_plan_aggregates a ON a.plan_id=p.id
-		WHERE i.id=$1 AND p.state='approved' FOR UPDATE OF i`, id).
+		WHERE i.id=$1 AND p.state='approved' AND NOT (p.draft ? 'aggregate') FOR UPDATE OF i`, id).
 		Scan(&d.ID, &d.PlanID, &d.TenantID, &d.Node, &d.Provider, &d.APIBase, &d.ProviderRepositoryID, &d.Actor, &d.RequestedBy, &d.Slug, &d.IssueState, &d.Number, &d.Generation, &d.AgentTaskID, &d.AdmittedAt, &d.ParentIssueURL)
 	return d, err
 }
@@ -243,7 +243,7 @@ func workPlanExecutionAllowedTx(ctx context.Context, tx pgx.Tx, task domain.Agen
 	var planID, itemID uuid.UUID
 	var limit int
 	var approved bool
-	err := tx.QueryRow(ctx, `SELECT p.id,i.id,(p.draft->>'concurrency')::int,p.state='approved' `+workPlanExecutionJoin+` FOR UPDATE OF p`,
+	err := tx.QueryRow(ctx, `SELECT p.id,i.id,(p.draft->>'concurrency')::int,p.state='approved' AND NOT (p.draft ? 'aggregate') `+workPlanExecutionJoin+` FOR UPDATE OF p`,
 		task.TenantID, task.ExecutionBranch).Scan(&planID, &itemID, &limit, &approved)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return true, nil
@@ -256,13 +256,11 @@ func workPlanExecutionAllowedTx(ctx context.Context, tx pgx.Tx, task domain.Agen
 	}
 	var ready bool
 	var running int
-	err = tx.QueryRow(ctx, `SELECT work_plan_item_ready($1) AND (
-		NOT $4::bool OR NOT EXISTS(SELECT 1 FROM work_plan_aggregates WHERE plan_id=$2) OR work_plan_aggregate_can_claim($2)
-	),(
+	err = tx.QueryRow(ctx, `SELECT work_plan_item_ready($1),(
 		SELECT count(*) FROM work_plan_items i JOIN agent_tasks root ON root.id=i.agent_task_id
 		JOIN agent_tasks t ON t.tenant_id=root.tenant_id AND t.execution_branch=root.execution_branch
 		JOIN agent_task_attempts a ON a.task_id=t.id AND a.state='running'
-		WHERE i.plan_id=$2 AND t.id<>$3)`, itemID, planID, task.ID, task.ParentTaskID == nil).Scan(&ready, &running)
+		WHERE i.plan_id=$2 AND t.id<>$3)`, itemID, planID, task.ID).Scan(&ready, &running)
 	return ready && running < limit, err
 }
 
@@ -274,7 +272,7 @@ var errWorkPlanDependenciesPending = errors.New("work plan prerequisites have no
 func (s *PostgresStore) scheduleWorkPlanAdmissions(ctx context.Context) error {
 	_, err := s.pool.Exec(ctx, `WITH due AS (
 		SELECT i.id FROM work_plan_items i JOIN work_plans p ON p.id=i.plan_id
-		WHERE p.state='approved' AND i.issue_state='published' AND i.admitted_at IS NULL AND i.error_code=''
+		WHERE p.state='approved' AND NOT (p.draft ? 'aggregate') AND i.issue_state='published' AND i.admitted_at IS NULL AND i.error_code=''
 		  AND i.admission_dispatch_after<=now() AND work_plan_item_ready(i.id)
 		ORDER BY i.admission_dispatch_after,i.id LIMIT 50 FOR UPDATE OF i SKIP LOCKED
 	), scheduled AS (
@@ -339,8 +337,7 @@ func workPlanStartAllowedTx(ctx context.Context, tx pgx.Tx, taskID, attemptID uu
 	err := tx.QueryRow(ctx, `SELECT NOT EXISTS (
 		SELECT 1 FROM agent_tasks t JOIN agent_tasks root ON root.tenant_id=t.tenant_id AND root.execution_branch=t.execution_branch
 		JOIN work_plan_items i ON i.agent_task_id=root.id JOIN work_plans p ON p.id=i.plan_id
-		WHERE t.id=$1 AND (p.state<>'approved' OR
-		  (t.parent_task_id IS NULL AND EXISTS(SELECT 1 FROM work_plan_aggregates WHERE plan_id=p.id) AND NOT work_plan_aggregate_can_claim(p.id))
+		WHERE t.id=$1 AND (p.state<>'approved' OR p.draft ? 'aggregate'
 		  OR EXISTS (
 			SELECT 1 FROM work_plan_edges e
 			LEFT JOIN LATERAL work_plan_current_acceptance(e.prerequisite_id) a ON TRUE

@@ -15,7 +15,7 @@ Orca 协调 Agent + Planner Skill → 带 orca_run_id 的 Work Plan 草稿
 
 在一个已登记的项目上下文中用 Orca 原生 `orchestration run-create` 建 Run。让这个协调会话先执行 `openreview-work-planner` 的 **Orca-governed Work Plan** 模式，传入总 Issue 或需求、授权仓库清单和该 Run 的 ID。Agent 读取各仓的 `AGENTS.md`、Skills 和验收入口，只返回草稿。已知总 Issue 时，可用 `orca reference add` 挂到协调 worktree，草稿也记录来源链接。
 
-草稿与[普通 Work Plan](36-work-plans.md)同格式，只多一个顶层 `"orca_run_id": "run_…"`。在控制台导入时，审批人会看到该字段。保存草稿不会发单或启动 Worker。计划的 `revision` 和 `plan_sha256` 同时冻结拆解内容和 Run。一个需要并行交付的仓库对应一个任务和 worktree。需要一个 CLI 在同一目录同时修改多个 checkout 时，继续走[聚合 Work Plan](37-aggregate-work-plans.md)，两种模式不能混填。
+草稿与[普通 Work Plan](36-work-plans.md)同格式，顶层增加 `"orca_run_id": "run_…"`。在控制台导入时，审批人会看到该字段。保存草稿不会发单或启动 Worker。计划的 `revision` 和 `plan_sha256` 同时冻结拆解内容和 Run。每项只有一个可写交付仓库。`parent_issue` 可用于[关联总单](37-aggregate-work-plans.md)，不改变分仓执行。编译时需要 `../proto` 等外部仓库，使用[固定提交的只读同级依赖](40-sibling-workspace-dependencies.md)。
 
 ## 2. 配置可信桥接并批准
 
@@ -34,7 +34,7 @@ go build -o /tmp/openreview-orca ./cmd/openreview-orca
 
 `WORK_PLAN_ID` 为 Work Plan API 返回的 UUID。`ORCA_COORDINATOR` 是该 Run 的本机或远程原生协调器 handle，`ORCA_ENVIRONMENT_NAME` 是已在可信客户端保存的配对名称，直接在可信本机运行时填 `local`。每份计划只需启动一次 `follow`。它会处理属于该计划和 Run 的活跃票据，按票据创建原生 Task、启动 Worker、挂上已确认的子 Issue。可加 `--once` 只处理当前已可派发的票据。未到审批或依赖门槛时不会有票据。
 
-桥接器不接收 Agent 自行生成的票据。Adapter 停止等待或取消时撤销活跃标记，意外退出时标记最多 8 秒失效。没有活跃标记就不会派发。已发出的 Worker 是否退出仍以 Orca 为准。重放不会重复启动。看到 `recovery_required` 时按原 Run 核对并执行 `recover`，不要新开一份任务。`reference_pending` 代表 Worker 已启动但链接未确认，可用原回执重放或在原 worktree 补挂链接。
+桥接器不接收 Agent 自行生成的票据。Adapter 停止等待或取消时撤销活跃标记，意外退出时标记最多 8 秒失效。没有活跃标记就不会派发。配置了同级依赖时，先在原生工作树验证只读挂载和提交，再启动 Worker。`dependency_preflight_failed` 代表预检失败，没有启动 Agent。已发出的 Worker 是否退出仍以 Orca 为准。重放不会重复启动。看到 `recovery_required` 时按原 Run 核对并执行 `recover`，不要新开一份任务。`reference_pending` 代表 Worker 已启动但链接未确认，可用原回执重放或在原 worktree 补挂链接。
 
 ## 3. 交回候选和复审
 

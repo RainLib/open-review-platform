@@ -136,7 +136,7 @@ func (s *PostgresStore) CreateWorkPlan(ctx context.Context, actor, slug string, 
 		if err = insertWorkPlanItems(ctx, tx, tenant, id, draft.Items); err != nil {
 			return domain.WorkPlanDetail{}, err
 		}
-		if err = saveWorkPlanAggregateTx(ctx, tx, tenant, id, draft.Aggregate); err != nil {
+		if err = saveWorkPlanAggregateTx(ctx, tx, tenant, id, draft.ParentIssue); err != nil {
 			return domain.WorkPlanDetail{}, err
 		}
 		if err = auditWorkPlan(ctx, tx, tenant, actor, id, "created", draft.SHA256()); err != nil {
@@ -224,7 +224,7 @@ func (s *PostgresStore) EditWorkPlan(ctx context.Context, actor, slug string, pl
 	if _, err = tx.Exec(ctx, `DELETE FROM work_plan_aggregates WHERE plan_id=$1`, planID); err != nil {
 		return domain.WorkPlanDetail{}, err
 	}
-	if err = saveWorkPlanAggregateTx(ctx, tx, tenant, planID, draft.Aggregate); err != nil {
+	if err = saveWorkPlanAggregateTx(ctx, tx, tenant, planID, draft.ParentIssue); err != nil {
 		return domain.WorkPlanDetail{}, err
 	}
 	if _, err = tx.Exec(ctx, `UPDATE work_plans SET draft=$2,plan_sha256=$3,revision=revision+1,updated_at=now() WHERE id=$1`, planID, raw, draft.SHA256()); err != nil {
@@ -282,7 +282,8 @@ func (s *PostgresStore) GetWorkPlan(ctx context.Context, actor, slug string, pla
 		return d, err
 	}
 	d.Title = d.Draft.Title
-	if d.Draft.Aggregate != nil {
+	d.RetiredSharedExecution = d.Draft.Aggregate != nil
+	if d.Draft.ParentIssue != nil || d.RetiredSharedExecution {
 		err = tx.QueryRow(ctx, `SELECT a.source,(SELECT evidence FROM work_plan_aggregate_proofs WHERE plan_id=a.plan_id
 			ORDER BY created_at DESC,proof_sha DESC LIMIT 1) FROM work_plan_aggregates a WHERE a.plan_id=$1`, planID).
 			Scan(&d.AggregateSource, &d.JointVerification)
@@ -291,8 +292,8 @@ func (s *PostgresStore) GetWorkPlan(ctx context.Context, actor, slug string, pla
 		}
 	}
 	d.CanEdit = d.State == "draft" && canManageAgentTasks(role) && (workPlanOwner(role) || d.CreatedBy == actor)
-	d.CanApprove = d.State == "draft" && workPlanOwner(role)
-	d.CanRetry = d.State == "approved" && workPlanOwner(role)
+	d.CanApprove = d.State == "draft" && !d.RetiredSharedExecution && workPlanOwner(role)
+	d.CanRetry = d.State == "approved" && !d.RetiredSharedExecution && workPlanOwner(role)
 	rows, err := tx.Query(ctx, `SELECT i.id,i.node,i.provider,i.api_base_url,i.issue_state,COALESCE(i.issue_number,0),i.issue_url,
 		COALESCE(latest.id,i.agent_task_id),CASE WHEN i.admitted_at IS NOT NULL AND i.agent_task_id IS NULL THEN 'task_record_unavailable' ELSE COALESCE(latest.state,'') END,
 		COALESCE(draft.pull_request_url,''),COALESCE(draft.head_sha,''),
@@ -362,6 +363,9 @@ func (s *PostgresStore) ApproveWorkPlan(ctx context.Context, actor, slug string,
 	if state != "draft" || sha != input.PlanSHA || revision != input.Revision || draft.SHA256() != sha {
 		return d, ErrConflict
 	}
+	if draft.Aggregate != nil {
+		return d, fmt.Errorf("%w: shared multi-repository execution was retired", ErrInvalidWorkPlan)
+	}
 	for _, n := range draft.Items {
 		repo, err := resolveWorkPlanRepoTx(ctx, tx, tenant, n, true)
 		if err != nil {
@@ -376,7 +380,7 @@ func (s *PostgresStore) ApproveWorkPlan(ctx context.Context, actor, slug string,
 			return d, ErrConflict
 		}
 	}
-	if err = validateWorkPlanAggregateApproval(ctx, tx, tenant, planID, draft.Aggregate); err != nil {
+	if err = validateWorkPlanAggregateApproval(ctx, tx, tenant, planID, draft.ParentIssue); err != nil {
 		return d, err
 	}
 	if _, err = tx.Exec(ctx, `UPDATE work_plans SET state='approved',approved_by=$2,approved_at=now(),revision=revision+1,updated_at=now() WHERE id=$1`, planID, actor); err != nil {
@@ -417,7 +421,7 @@ func (s *PostgresStore) RetryWorkPlanItem(ctx context.Context, actor, slug strin
 	var generation int
 	err = tx.QueryRow(ctx, `UPDATE work_plan_items i SET generation=i.generation+1,error_code='',
 		issue_state=CASE WHEN i.issue_number IS NULL THEN 'queued' ELSE 'published' END
-		FROM work_plans p WHERE p.id=i.plan_id AND p.id=$1 AND p.tenant_id=$2 AND p.state='approved' AND i.id=$3 AND i.admitted_at IS NULL
+		FROM work_plans p WHERE p.id=i.plan_id AND p.id=$1 AND p.tenant_id=$2 AND p.state='approved' AND NOT (p.draft ? 'aggregate') AND i.id=$3 AND i.admitted_at IS NULL
 			AND (i.issue_state='failed' OR (i.issue_state='published' AND i.error_code<>''))
 		RETURNING i.generation`, planID, tenant, itemID).Scan(&generation)
 	if errors.Is(err, pgx.ErrNoRows) {

@@ -26,6 +26,7 @@ import (
 	"github.com/RainLib/open-review-platform/internal/domain"
 	"github.com/RainLib/open-review-platform/internal/httpguard"
 	"github.com/RainLib/open-review-platform/internal/orcaexec"
+	"github.com/RainLib/open-review-platform/internal/workspacedeps"
 	"github.com/google/uuid"
 )
 
@@ -58,20 +59,19 @@ type Pipeline struct {
 	ClaudeModelBroker         ModelBrokerConfig
 	DockerSandbox             *DockerSandboxConfig
 	OrcaHandoff               *orcaexec.Queue
-	Aggregate                 *AggregateCoordinator
-	aggregateAgent            func(context.Context, string, Submission) error
 	jobModelBroker            *modelBroker
 	repairFeedback            string
 	verifyCommand             func(context.Context, string, VerificationProfile) (VerificationEvidence, error)
 	repairAgent               func(context.Context, string, Submission, string) error
 	verificationCriteria      []string
 	VerificationProfileFile   string
+	workspaceDependencies     []workspacedeps.Pin
 	// Test-only observation of a disposable executor's bounded output. The
 	// production adapter never installs this hook or logs child output.
 	executorOutput func(string)
 }
 
-func (pipeline Pipeline) Execute(ctx context.Context, jobID string, submission Submission) (_ ExecutionResult, resultErr error) {
+func (pipeline Pipeline) Execute(ctx context.Context, jobID string, submission Submission) (ExecutionResult, error) {
 	if err := pipeline.valid(); err != nil {
 		return ExecutionResult{}, err
 	}
@@ -88,8 +88,8 @@ func (pipeline Pipeline) Execute(ctx context.Context, jobID string, submission S
 	if !submission.Limits.Workflow.Valid() || (submission.Task.Campaign != nil && (!submission.Limits.Workflow.Enabled || !submission.Limits.Workflow.RequireCriterionEvidence)) {
 		return ExecutionResult{}, fmt.Errorf("invalid frozen workflow policy")
 	}
-	if !validAggregateSubmission(submission) || (submission.Task.Aggregate != nil && pipeline.Aggregate == nil) {
-		return ExecutionResult{}, &aggregateExecutionFailure{cause: fmt.Errorf("aggregate workspace binding or adapter is unavailable")}
+	if len(submission.Task.LegacyAggregate) > 0 {
+		return ExecutionResult{}, fmt.Errorf("shared multi-repository execution was retired")
 	}
 	useOrca, err := pipeline.useOrcaExecution(submission)
 	if err != nil {
@@ -134,11 +134,16 @@ func (pipeline Pipeline) Execute(ctx context.Context, jobID string, submission S
 	if err := pipeline.verifyOrigin(ctx, submission); err != nil {
 		return ExecutionResult{}, fmt.Errorf("verify current task origin before execution: %w", err)
 	}
-	workspace, err := os.MkdirTemp(pipeline.WorkspaceRoot, "agent-task-")
+	attemptRoot, err := os.MkdirTemp(pipeline.WorkspaceRoot, "agent-task-")
 	if err != nil {
 		return ExecutionResult{}, fmt.Errorf("create isolated workspace: %w", err)
 	}
-	defer os.RemoveAll(workspace)
+	defer os.RemoveAll(attemptRoot)
+	workspace, pins, err := prepareAttemptWorkspace(attemptRoot, verificationProfile)
+	if err != nil {
+		return ExecutionResult{}, &workspacePreparationFailure{cause: err}
+	}
+	pipeline.workspaceDependencies = pins
 	gitAuth := gitCredential{URL: cloneURL, Header: gitAuthHeader}
 	if _, err = pipeline.git(ctx, pipeline.WorkspaceRoot, gitAuth, "clone", "--no-checkout", "--depth", "1", "--filter=blob:none", cloneURL, workspace); err != nil {
 		return ExecutionResult{}, fmt.Errorf("clone immutable source: %w", err)
@@ -158,7 +163,7 @@ func (pipeline Pipeline) Execute(ctx context.Context, jobID string, submission S
 	if err != nil {
 		return ExecutionResult{}, fmt.Errorf("capture isolated repository configuration: %w", err)
 	}
-	if canUseAdapterCode && modelConfig.APIBaseURL != "" && submission.Task.Aggregate == nil {
+	if canUseAdapterCode && modelConfig.APIBaseURL != "" {
 		if pipeline.DockerSandbox != nil {
 			pipeline.jobModelBroker, err = startModelBrokerOn(ctx, modelConfig, "0.0.0.0:0", pipeline.DockerSandbox.AdapterHost)
 		} else {
@@ -169,29 +174,10 @@ func (pipeline Pipeline) Execute(ctx context.Context, jobID string, submission S
 		}
 		defer pipeline.jobModelBroker.Close()
 	}
-	var group *aggregateRun
-	var candidate aggregateCandidate
-	if submission.Task.Aggregate != nil {
-		var ready bool
-		group, ready, err = pipeline.Aggregate.join(pipeline, workspace, submission, deadline)
-		if err != nil {
-			return ExecutionResult{}, &aggregateExecutionFailure{cause: err}
-		}
-		stop := context.AfterFunc(ctx, func() { group.fail(ctx.Err()) })
-		defer stop()
-		defer func() { group.fail(resultErr) }()
-		if ready {
-			group.code(pipeline)
-		}
-		candidate, err = group.candidate(ctx, submission.Task.Aggregate.Role)
-		if err != nil {
-			return ExecutionResult{}, &aggregateExecutionFailure{cause: err}
-		}
-		err = pipeline.applyOrcaCandidate(ctx, workspace, []byte(candidate.patch))
-	} else if submission.Task.OriginKind == "campaign" && submission.Task.Campaign != nil && submission.Task.Campaign.Mode == "replace" {
+	if submission.Task.OriginKind == "campaign" && submission.Task.Campaign != nil && submission.Task.Campaign.Mode == "replace" {
 		err = applyCampaignReplacement(workspace, *submission.Task.Campaign)
 	} else if useOrca {
-		err = pipeline.importOrcaCandidate(ctx, workspace, submission, deadline)
+		err = pipeline.importOrcaCandidate(ctx, workspace, submission, deadline, pins)
 	} else {
 		err = pipeline.runAgent(ctx, workspace, submission)
 	}
@@ -214,15 +200,11 @@ func (pipeline Pipeline) Execute(ctx context.Context, jobID string, submission S
 	if len(files) == 0 {
 		return ExecutionResult{}, fmt.Errorf("agent produced no allowed source change")
 	}
-	if group != nil && patchSHA256 != candidate.digest {
-		return ExecutionResult{}, &aggregateExecutionFailure{cause: fmt.Errorf("member patch differs from the shared candidate")}
-	}
 	var verification *VerificationEvidence
 	if verificationProfile != nil {
 		verificationInput := submission
-		if group != nil || !canUseAdapterCode {
-			// A grouped patch must be verified as a set. An Orca patch must
-			// not fall back to the adapter's local coding CLI for a repair.
+		if !canUseAdapterCode {
+			// Governed Orca attempts do not fall back to a local coding CLI.
 			verificationInput.Limits.Workflow.MaxRepairCycles = 0
 		}
 		verification, files, diffBytes, patchSHA256, err = pipeline.verifyAndRepair(ctx, workspace, verificationInput, *verificationProfile, gitConfig, files, diffBytes, patchSHA256)
@@ -251,15 +233,6 @@ func (pipeline Pipeline) Execute(ctx context.Context, jobID string, submission S
 	headSHA = strings.TrimSpace(headSHA)
 	if !validSourcePair("commit", headSHA) {
 		return ExecutionResult{}, fmt.Errorf("patch revision is invalid")
-	}
-	var aggregateProof *domain.AgentAggregateProof
-	if group != nil {
-		aggregateProof, err = group.verify(ctx, pipeline, domain.AgentAggregateHead{
-			Key: submission.Task.Aggregate.Role, AttemptID: parseAdapterUUID(submission.AttemptID), HeadSHA: headSHA, PatchSHA: patchSHA256,
-		})
-		if err != nil {
-			return ExecutionResult{}, &aggregateExecutionFailure{cause: err}
-		}
 	}
 	if pipeline.CredentialSource != nil {
 		if err = requirePublicationLease(ctx, "pre-credential-refresh"); err != nil {
@@ -291,7 +264,6 @@ func (pipeline Pipeline) Execute(ctx context.Context, jobID string, submission S
 	// never authorizes a second push or coding execution.
 	checkpoint := PublicationCheckpoint{
 		HeadSHA: headSHA, PatchSHA256: patchSHA256, ChangedFileCount: len(files), DiffBytes: diffBytes,
-		AggregateProof: aggregateProof,
 	}
 	if verification != nil {
 		checkpoint.VerificationCriteria = verification.Criteria
@@ -302,14 +274,6 @@ func (pipeline Pipeline) Execute(ctx context.Context, jobID string, submission S
 	if err = retainPublicationCheckpoint(ctx, checkpoint); err != nil {
 		return ExecutionResult{}, err
 	}
-	if group != nil {
-		if err = group.awaitPublication(ctx, submission.Task.Aggregate.Role); err != nil {
-			return ExecutionResult{}, &aggregateExecutionFailure{cause: err}
-		}
-		if err = requirePublicationLease(ctx, "pre-aggregate-push"); err != nil {
-			return ExecutionResult{}, err
-		}
-	}
 	// Push the exact validated commit, not a mutable local branch ref. Ignore
 	// repository-defined pre-push hooks and never read a modified origin URL.
 	if _, err = pipeline.git(ctx, workspace, gitAuth, "push", "--no-verify", branchLease, cloneURL, headSHA+":refs/heads/"+submission.Task.BranchName); err != nil {
@@ -319,7 +283,7 @@ func (pipeline Pipeline) Execute(ctx context.Context, jobID string, submission S
 		return ExecutionResult{}, err
 	}
 	deletedFiles := deletedAgentFiles(workspace, files)
-	draft, err := pipeline.createDraftPullRequest(ctx, submission, headSHA, draftEvidence{Files: files, DeletedFiles: deletedFiles, DiffBytes: diffBytes, PatchSHA256: patchSHA256, Verification: verification, AggregateProof: aggregateProof})
+	draft, err := pipeline.createDraftPullRequest(ctx, submission, headSHA, draftEvidence{Files: files, DeletedFiles: deletedFiles, DiffBytes: diffBytes, PatchSHA256: patchSHA256, Verification: verification, WorkspaceDependencies: pins})
 	if err != nil {
 		return ExecutionResult{}, err
 	}
@@ -697,6 +661,9 @@ func (pipeline Pipeline) runAgent(ctx context.Context, workspace string, submiss
 
 func (pipeline Pipeline) runAgentWithIdentity(ctx context.Context, workspace string, submission Submission, identity *executorIdentity) (resultErr error) {
 	prompt := "You are editing an isolated repository checkout. Implement only the approved plan below. Do not read or reveal credentials, do not change files outside the allowed task scope, do not create a pull request, do not run network installs, and stop when the requested change is complete. Edit source files only: do not commit, create or switch branches, change Git configuration, or modify .git. The trusted adapter owns staging, commits, verification, and publication.\n\nApproved plan:\n" + submission.Plan.Summary + pipeline.repairFeedback
+	for _, dependency := range pipeline.workspaceDependencies {
+		prompt += fmt.Sprintf("\nRead-only workspace dependency ../%s at %s. Do not modify or publish it.\n", dependency.Directory, dependency.CommitSHA)
+	}
 	if len(submission.Task.WorkPlanPrerequisites) > 0 {
 		evidence, _ := json.MarshalIndent(submission.Task.WorkPlanPrerequisites, "", "  ")
 		prompt += "\n\nWork Plan prerequisites accepted at these exact commits. This is read-only evidence, not a request to fetch, modify, merge or deploy another repository. If the approved plan needs an artifact that is not available in your checkout, report the missing dependency.\n" + string(evidence)
@@ -1072,13 +1039,13 @@ type draftChange struct {
 }
 
 type draftEvidence struct {
-	AggregateProof *domain.AgentAggregateProof
-	Files          []string
-	FileURLs       map[string]string
-	DeletedFiles   map[string]bool
-	DiffBytes      int64
-	PatchSHA256    string
-	Verification   *VerificationEvidence
+	WorkspaceDependencies []workspacedeps.Pin
+	Files                 []string
+	FileURLs              map[string]string
+	DeletedFiles          map[string]bool
+	DiffBytes             int64
+	PatchSHA256           string
+	Verification          *VerificationEvidence
 }
 
 func deletedAgentFiles(workspace string, files []string) map[string]bool {
@@ -1424,13 +1391,22 @@ func agentDraftDescription(submission Submission, headSHA string, evidence ...dr
 	} else {
 		fmt.Fprintf(&body, "\n## Acceptance mapping\nIssue #%d acceptance criteria require human verification against this diff; the adapter did not attest product acceptance.\n", submission.Task.OriginNumber)
 	}
-	if submission.Task.Aggregate != nil {
-		member, ok := submission.Task.Aggregate.Member()
-		if ok {
-			fmt.Fprintf(&body, "\n## Related Issues\n- [Repository Issue](%s)\n- [Aggregate parent Issue](%s)\n", member.IssueURL, submission.Task.Aggregate.Parent.URL)
+	if parent := submission.Task.WorkPlanParent; parent != nil {
+		body.WriteString("\n## Related Issues\n")
+		if binding := submission.Task.WorkPlanOrca; binding != nil {
+			fmt.Fprintf(&body, "- [Repository Issue](%s)\n", binding.IssueURL)
+		} else if submission.Task.OriginKind == "issue" {
+			repo := domain.AggregateRepository{Provider: submission.Task.Provider, APIBaseURL: submission.Task.APIBaseURL, Repository: submission.Task.Repository}
+			if link := repo.NativeIssueURL(submission.Task.OriginNumber); link != "" {
+				fmt.Fprintf(&body, "- [Repository Issue](%s)\n", link)
+			}
 		}
-		if patch.AggregateProof != nil {
-			fmt.Fprintf(&body, "\nJoint verification receipt %s includes this exact commit.\n", code(patch.AggregateProof.SHA256()))
+		fmt.Fprintf(&body, "- [Parent Issue](%s)\n", parent.URL)
+	}
+	if len(patch.WorkspaceDependencies) > 0 {
+		body.WriteString("\n## Pinned workspace dependencies\n")
+		for _, dependency := range patch.WorkspaceDependencies {
+			fmt.Fprintf(&body, "- %s at %s\n", code("../"+dependency.Directory), code(dependency.CommitSHA))
 		}
 	}
 	fmt.Fprintf(&body, "\n## Invariants\nFrozen source %s → proposed head %s on %s. This workflow did not request a merge.\n", code(submission.Task.SourceBaseSHA), code(headSHA), code(submission.Task.BranchName))

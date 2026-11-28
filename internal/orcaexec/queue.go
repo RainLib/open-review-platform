@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/RainLib/open-review-platform/internal/domain"
+	"github.com/RainLib/open-review-platform/internal/workspacedeps"
 	"github.com/google/uuid"
 )
 
@@ -73,18 +74,20 @@ var sha = regexp.MustCompile("^[a-f0-9]{40}([a-f0-9]{24})?$")
 // sandbox adapter only after its ordinary signed Start gate.
 type Ticket struct {
 	Repository
-	WorkPlan      *domain.WorkPlanOrcaBinding   `json:"work_plan,omitempty"`
-	Prerequisites []domain.WorkPlanPrerequisite `json:"prerequisites,omitempty"`
-	AttemptID     string                        `json:"attempt_id"`
-	Origin        string                        `json:"origin"`
-	Number        int                           `json:"number"`
-	Revision      string                        `json:"revision"`
-	BaseRef       string                        `json:"base_ref"`
-	BaseSHA       string                        `json:"base_sha"`
-	PlanSHA       string                        `json:"plan_sha256"`
-	Plan          string                        `json:"approved_plan"`
-	Agent         string                        `json:"agent"`
-	Deadline      time.Time                     `json:"deadline"`
+	ParentIssue           *domain.WorkPlanAggregateSource `json:"parent_issue,omitempty"`
+	WorkspaceDependencies []workspacedeps.Pin             `json:"workspace_dependencies,omitempty"`
+	WorkPlan              *domain.WorkPlanOrcaBinding     `json:"work_plan,omitempty"`
+	Prerequisites         []domain.WorkPlanPrerequisite   `json:"prerequisites,omitempty"`
+	AttemptID             string                          `json:"attempt_id"`
+	Origin                string                          `json:"origin"`
+	Number                int                             `json:"number"`
+	Revision              string                          `json:"revision"`
+	BaseRef               string                          `json:"base_ref"`
+	BaseSHA               string                          `json:"base_sha"`
+	PlanSHA               string                          `json:"plan_sha256"`
+	Plan                  string                          `json:"approved_plan"`
+	Agent                 string                          `json:"agent"`
+	Deadline              time.Time                       `json:"deadline"`
 }
 
 func (t Ticket) valid() bool {
@@ -95,6 +98,7 @@ func (t Ticket) valid() bool {
 		!strings.ContainsAny(t.Revision+t.BaseRef, "\x00\r\n") && sha.MatchString(t.BaseSHA) &&
 		strings.TrimSpace(t.Plan) != "" && len(t.Plan) <= 96<<10 && digest([]byte(t.Plan)) == t.PlanSHA &&
 		(t.Agent == "claude" || t.Agent == "codex") && !t.Deadline.IsZero() && domain.ValidWorkPlanPrerequisites(t.Prerequisites) &&
+		(t.ParentIssue == nil || t.ParentIssue.Valid()) && workspacedeps.ValidPins(t.WorkspaceDependencies) &&
 		(t.WorkPlan == nil || (t.Origin != "issue" || t.Number == t.WorkPlan.IssueNumber) && t.WorkPlan.ValidFor(domain.AggregateRepository{
 			Provider: t.Provider, APIBaseURL: t.APIBase, Repository: t.Name,
 		}))

@@ -6,7 +6,9 @@ project="openreview-orca-smoke-$$"
 second="$project-bob"
 fixtures=$(mktemp -d)
 overlay=$fixtures/isolated.yml
-printf '%s\n' 'services:' '  runtime:' '    network_mode: none' > "$overlay"
+printf '%s\n' 'services:' '  runtime:' '    network_mode: none' '    volumes:' \
+  "      - '$fixtures/proto-api:/home/orca/orca/workspaces/api/proto:ro'" \
+  "      - '$fixtures/proto-web:/home/orca/orca/workspaces/web/proto:ro'" > "$overlay"
 export ORCA_GITHUB_TOKEN_FILE="$fixtures/github-fixture.txt" ORCA_GITLAB_TOKEN_FILE="$fixtures/gitlab-fixture.txt"
 printf '%s\n' 'synthetic-github-mount-for-smoke' > "$ORCA_GITHUB_TOKEN_FILE"
 printf '%s\n' 'synthetic-gitlab-mount-for-smoke' > "$ORCA_GITLAB_TOKEN_FILE"
@@ -18,19 +20,37 @@ compose() {
 cleanup() {
   docker rm -f "$second" >/dev/null 2>&1 || true
   compose down --volumes >/dev/null 2>&1 || true
+  for dep in "$fixtures/proto-api" "$fixtures/proto-web"; do
+    if [ -d "$dep" ]; then chmod -R u+w "$dep"; fi
+  done
   rm -rf "$fixtures"
 }
 trap cleanup EXIT
+git -C "$fixtures" init -qb main proto-source
+for repo in api web; do
+  printf '%s\n' 'syntax = "proto3";' "package fixture_$repo;" > "$fixtures/proto-source/contract.proto"
+  git -C "$fixtures/proto-source" add contract.proto
+  git -C "$fixtures/proto-source" -c user.name=Fixture -c user.email=fixture@example.test commit -qm "Fixture $repo contract"
+  pin=$(git -C "$fixtures/proto-source" rev-parse HEAD)
+  printf '%s\n' "$pin" > "$fixtures/$repo-pin"
+  (cd "$root/../.." && go run ./cmd/openreview-orca snapshot-dependency \
+    --source "$fixtures/proto-source" --commit "$pin" --out "$fixtures/proto-$repo")
+done
 compose build
 compose up -d --wait --wait-timeout 30
 first=$(compose ps -q runtime)
 image=$(docker inspect -f '{{.Image}}' "$first")
+docker exec --user 0:0 "$first" install -d -o orca -g orca \
+  /home/orca/orca /home/orca/orca/workspaces /home/orca/orca/workspaces/api /home/orca/orca/workspaces/web
 docker cp "$root/smoke" "$first:/tmp/orca-smoke"
 docker exec "$first" sh /tmp/orca-smoke/runtime.sh
 arch=$(docker image inspect "$image" --format '{{.Architecture}}')
 (cd "$root/../.." && CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go test -c -o "$fixtures/orca-work-plan.test" ./internal/orcaexec)
 docker cp "$fixtures/orca-work-plan.test" "$first:/tmp/orca-work-plan.test"
-docker exec -e OPENREVIEW_DISPOSABLE_ORCA_FIXTURE=true "$first" /tmp/orca-work-plan.test -test.run '^TestNativeGovernedWorkPlanFollow$' -test.v
+docker exec -e OPENREVIEW_DISPOSABLE_ORCA_FIXTURE=true \
+  -e OPENREVIEW_FIXTURE_PROTO_API_SHA="$(cat "$fixtures/api-pin")" \
+  -e OPENREVIEW_FIXTURE_PROTO_WEB_SHA="$(cat "$fixtures/web-pin")" \
+  "$first" /tmp/orca-work-plan.test -test.run '^TestNativeGovernedWorkPlanFollow$' -test.v
 docker run -d --init --network none --name "$second" "$image" >/dev/null
 docker exec "$second" timeout 20 sh -ec '
   until orca-ide status --environment local --json | jq -e ".result.runtime.state == \"ready\"" >/dev/null; do sleep 1; done

@@ -10,7 +10,7 @@ import { useUiLanguage, useWorkflowStatus } from "./ui-language-context";
 
 type Installation = Pick<ProviderInstallation, "id" | "provider" | "repository_scope">;
 type Summary = { id: string; title: string; state: "draft" | "approved"; revision: number };
-export type AggregateDraftOrigin = {
+export type ParentDraftOrigin = {
   analysis_id: string; revision: number; repository: string; issue_number: number; title: string;
   members: { installation_id: string; repository: string }[];
 };
@@ -27,6 +27,7 @@ type Item = {
 type Detail = Summary & {
   draft: { requirement: string; concurrency: number; orca_run_id?: string }; plan_sha256: string;
   aggregate_source?: { repository: string; issue_number: number; issue_url: string };
+  retired_shared_execution?: boolean;
   joint_verification?: { heads: { key: string; head_sha: string }[] };
   items: Item[]; can_edit: boolean; can_approve: boolean; can_retry: boolean;
 };
@@ -59,9 +60,9 @@ function draftTemplate() {
   }, null, 2);
 }
 
-function aggregateTemplate(origin: AggregateDraftOrigin) {
+function parentTemplate(origin: ParentDraftOrigin) {
   return JSON.stringify({
-    aggregate: { analysis_id: origin.analysis_id, revision: origin.revision },
+    parent_issue: { analysis_id: origin.analysis_id, revision: origin.revision },
     idempotency_key: crypto.randomUUID(), title: origin.title, requirement: "", concurrency: 2,
     items: Array.from({ length: 2 }, (_, i) => ({
       key: "", installation_id: origin.members.length === 2 ? origin.members[i].installation_id : "",
@@ -71,7 +72,7 @@ function aggregateTemplate(origin: AggregateDraftOrigin) {
   }, null, 2);
 }
 
-export function WorkPlanManager({ org, canDraft, installations, origin }: { org: string; canDraft: boolean; installations: Installation[]; origin?: AggregateDraftOrigin }) {
+export function WorkPlanManager({ org, canDraft, installations, origin }: { org: string; canDraft: boolean; installations: Installation[]; origin?: ParentDraftOrigin }) {
   const zh = useUiLanguage() === "zh-CN";
   const workflowStatus = useWorkflowStatus();
   const endpoint = `/api/tenants/${encodeURIComponent(org)}/work-plans`;
@@ -183,15 +184,15 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
 
       {canDraft && origin && (
         <section className={panel}>
-          <h2 className="font-semibold">{zh ? "从总 Issue 创建联动计划" : "Shared workspace from parent Issue"}</h2>
+          <h2 className="font-semibold">{zh ? "从总 Issue 创建联动计划" : "Work Plan from parent Issue"}</h2>
           <p className={`mt-1 break-words ${secondary}`}>{origin.repository} #{origin.issue_number} · r{origin.revision} · {origin.title}</p>
           {origin.members.length >= 2 ? (
             <>
-              <p className={`mt-2 ${secondary}`}>{zh ? "从已登记的子仓选择 2–4 个需要一起改动的仓库，交给拆单 Bot 或填写草稿。" : "Select 2–4 registered repositories that must change together, then use the planning skill or fill the draft."}</p>
+              <p className={`mt-2 ${secondary}`}>{zh ? "从已登记的子仓选择交付仓库，按仓填写范围、验收标准和任务依赖。" : "Choose registered target repositories and define the scope, acceptance criteria, and task dependencies for each."}</p>
               <ul className="my-2 max-h-40 overflow-auto break-all text-xs">
                 {origin.members.map(member => <li key={`${member.installation_id}/${member.repository}`}><code>{member.repository} · {member.installation_id}</code></li>)}
               </ul>
-              <button className={button} disabled={busy || loading || dirty} onClick={() => { setDetail(undefined); setError(""); setRaw(aggregateTemplate(origin)); }}>{zh ? "填入总 Issue 草稿" : "Fill a parent Issue draft"}</button>
+              <button className={button} disabled={busy || loading || dirty} onClick={() => { setDetail(undefined); setError(""); setRaw(parentTemplate(origin)); }}>{zh ? "填入总 Issue 草稿" : "Fill a parent Issue draft"}</button>
             </>
           ) : <p className={`mt-2 ${secondary}`}>{zh ? "未找到可用的关联仓库。请让工作空间管理员登记至少两个已验证的子仓。" : "No eligible group was found. Ask a workspace administrator to register at least two verified child repositories."}</p>}
         </section>
@@ -266,6 +267,11 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
                     {zh ? "执行方式为 Orca 原生 Run" : "Execution uses native Orca Run"} <code>{detail.draft.orca_run_id}</code>
                   </p>
                 )}
+                {detail.retired_shared_execution && (
+                  <p className={`mt-3 ${secondary}`}>
+                    {zh ? "共享执行已停用。历史回执保留，不会继续派发。" : "Shared execution is retired. Historical receipts remain and no new dispatches will start."}
+                  </p>
+                )}
                 {detail.aggregate_source && (
                   <div className={`mt-3 space-y-2 ${secondary}`}>
                     <a className={link} href={detail.aggregate_source.issue_url} target="_blank" rel="noreferrer">
@@ -274,13 +280,13 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
                     </a>
                     {detail.joint_verification ? (
                       <div>
-                        <p>{zh ? "联调通过的提交组合" : "Exact commits tested together"}</p>
+                        <p>{zh ? "历史联调记录" : "Historical joint verification"}</p>
                         <ul>{detail.joint_verification.heads.map(head => <li key={head.key} className="break-all"><code>{head.key} · {head.head_sha}</code></li>)}</ul>
                         {!detail.joint_verification.heads.every(head => detail.items.some(item => item.node.key === head.key && item.draft_head_sha === head.head_sha)) && (
                           <p>{zh ? "凭据仅覆盖上述提交，不代表所有 Draft 已发布或通过验收。" : "This receipt covers only those commits. It does not imply every Draft was published or accepted."}</p>
                         )}
                       </div>
-                    ) : <p>{zh ? "所有子仓代码方案获批后启动一个共享 CLI，整组联调通过后才发布。" : "One CLI starts after all child code plans are approved. Publication waits for the joint verifier."}</p>}
+                    ) : !detail.retired_shared_execution && <p>{zh ? "各仓独立执行并分别交付，依赖按 Work Plan 放行。" : "Repositories execute and publish independently when their Work Plan prerequisites pass."}</p>}
                   </div>
                 )}
               </div>

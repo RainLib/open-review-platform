@@ -264,7 +264,7 @@ type AgentTaskAttempt struct {
 // isolated adapter. It deliberately omits any provider credential, clone URL,
 // host workspace path, shell argument or unrestricted user prompt.
 type AgentTaskAttemptTarget struct {
-	Aggregate             *AgentAggregateBinding    `json:"-"`
+	WorkPlanParent        *WorkPlanAggregateSource  `json:"-"`
 	WorkPlanOrca          *WorkPlanOrcaBinding      `json:"-"`
 	WorkPlanPrerequisites []WorkPlanPrerequisite    `json:"-"`
 	Campaign              *AgentCampaignBinding     `json:"-"`

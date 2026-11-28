@@ -24,7 +24,10 @@ var workPlanDigest = regexp.MustCompile(`^[0-9a-f]{64}$`)
 // WorkPlanDraft is planner output. Provider origins and credentials are resolved
 // server-side from the exact workspace installation and retained inventory.
 type WorkPlanDraft struct {
+	// Aggregate is decoded for historical plans only. A parent Issue does not
+	// change the single-repository execution model.
 	Aggregate      *WorkPlanAggregateInput `json:"aggregate,omitempty"`
+	ParentIssue    *WorkPlanAggregateInput `json:"parent_issue,omitempty"`
 	OrcaRunID      string                  `json:"orca_run_id,omitempty"`
 	IdempotencyKey uuid.UUID               `json:"idempotency_key"`
 	Title          string                  `json:"title"`
@@ -75,15 +78,16 @@ type WorkPlanSummary struct {
 
 type WorkPlanDetail struct {
 	WorkPlanSummary
-	Draft             WorkPlanDraft            `json:"draft"`
-	AggregateSource   *WorkPlanAggregateSource `json:"aggregate_source,omitempty"`
-	JointVerification *AgentAggregateProof     `json:"joint_verification,omitempty"`
-	PlanSHA           string                   `json:"plan_sha256"`
-	ApprovedBy        string                   `json:"approved_by,omitempty"`
-	CanEdit           bool                     `json:"can_edit"`
-	CanApprove        bool                     `json:"can_approve"`
-	CanRetry          bool                     `json:"can_retry"`
-	Items             []WorkPlanItem           `json:"items"`
+	Draft                  WorkPlanDraft            `json:"draft"`
+	AggregateSource        *WorkPlanAggregateSource `json:"aggregate_source,omitempty"`
+	JointVerification      *AgentAggregateProof     `json:"joint_verification,omitempty"`
+	RetiredSharedExecution bool                     `json:"retired_shared_execution,omitempty"`
+	PlanSHA                string                   `json:"plan_sha256"`
+	ApprovedBy             string                   `json:"approved_by,omitempty"`
+	CanEdit                bool                     `json:"can_edit"`
+	CanApprove             bool                     `json:"can_approve"`
+	CanRetry               bool                     `json:"can_retry"`
+	Items                  []WorkPlanItem           `json:"items"`
 }
 
 type WorkPlanItem struct {
@@ -122,20 +126,18 @@ func NormalizeWorkPlan(input WorkPlanDraft) (WorkPlanDraft, error) {
 		input.Concurrency < 1 || input.Concurrency > 8 || len(input.Items) == 0 || len(input.Items) > 12 {
 		return WorkPlanDraft{}, fmt.Errorf("a draft needs a title, requirement, idempotency key, concurrency of 1–8 and 1–12 items")
 	}
-	if input.OrcaRunID != "" && (!ValidOrcaRunID(input.OrcaRunID) || input.Aggregate != nil) {
-		return WorkPlanDraft{}, fmt.Errorf("an Orca plan needs an exact Run ID and per-repository execution, not a shared aggregate workspace")
-	}
 	if input.Aggregate != nil {
-		if input.Aggregate.AnalysisID == uuid.Nil || input.Aggregate.Revision < 1 || len(input.Items) < 2 || len(input.Items) > MaxAggregateRepositories || input.Concurrency < len(input.Items) {
-			return WorkPlanDraft{}, fmt.Errorf("an aggregate needs a retained parent Issue revision and 2–4 child repositories with one lease per item")
+		return WorkPlanDraft{}, fmt.Errorf("shared multi-repository execution was retired; use parent_issue for independent tasks linked to a parent Issue")
+	}
+	if input.OrcaRunID != "" && !ValidOrcaRunID(input.OrcaRunID) {
+		return WorkPlanDraft{}, fmt.Errorf("an Orca plan needs an exact Run ID")
+	}
+	if input.ParentIssue != nil {
+		parent := *input.ParentIssue
+		if parent.AnalysisID == uuid.Nil || parent.Revision < 1 {
+			return WorkPlanDraft{}, fmt.Errorf("a parent Issue needs a retained analysis and revision")
 		}
-		parent := *input.Aggregate
-		input.Aggregate = &parent
-		for _, n := range input.Items {
-			if len(n.DependsOn) > 0 {
-				return WorkPlanDraft{}, fmt.Errorf("aggregate members execute and verify together; use an ordinary work plan for sequential dependencies")
-			}
-		}
+		input.ParentIssue = &parent
 	}
 	input.Items = append([]WorkPlanItemInput(nil), input.Items...)
 	nodes := make(map[string][]string, len(input.Items))
@@ -239,7 +241,7 @@ func WorkPlanIssueBody(planID, itemID uuid.UUID, node WorkPlanItemInput, parentU
 		fmt.Fprintf(&b, "\n## Dependencies\nBlocked until Open Review verifies acceptance of: %s.\n", strings.Join(node.DependsOn, ", "))
 	}
 	if len(parentURL) == 1 && parentURL[0] != "" {
-		fmt.Fprintf(&b, "\n## Aggregate\n[Parent Issue](%s)\n", parentURL[0])
+		fmt.Fprintf(&b, "\n## Parent Issue\n[Parent Issue](%s)\n", parentURL[0])
 	}
 	fmt.Fprintf(&b, "\nOpen Review work plan %s, item %s.\n\n%s", planID, node.Key, WorkPlanIssueMarker(itemID))
 	return b.String()
