@@ -44,4 +44,4 @@ go build -o /tmp/openreview-orca ./cmd/openreview-orca
 
 ## 验证
 
-`deploy/orca/smoke.sh` 通过真实 Linux Orca 验证同一 Run 内的 Planner 草稿、两平台票据派发、原生 Issue 引用、重放不重复、候选返回和独立精确 SHA 复审。这一步使用模拟 Agent、仓库和 Provider，无真实发布。隔离 PostgreSQL 的 `TestWorkPlanCoordinatesNativeIssuesAndExactHeadAcceptance` 另外验证批准前不发单、两平台路由、默认和 Orca 两条分支、以及上游当前版本失效时不得派发下游。现有 Docker 主机的 Codex 沙箱限制不因本功能而放宽。
+`deploy/orca/smoke.sh` 通过真实 Linux Orca 验证同一 Run 内的 Planner 草稿、两平台票据派发、原生 Issue 引用、重放不重复、候选返回和独立精确 SHA 复审。这一步使用模拟 Agent、仓库和 Provider，无真实发布。隔离 PostgreSQL 的 `TestWorkPlanCoordinatesNativeIssuesAndExactHeadAcceptance` 另外验证批准前不发单、两平台路由、默认和 Orca 两条分支、以及上游当前版本失效时不得派发下游。真实 Codex 沙箱另用[隔离 Linux 执行端和预检](38-orca-linux-pilot.md#在隔离-docker-试点中启用-codex-沙箱)验证，不把夹具 Worker 当成真实模型运行。

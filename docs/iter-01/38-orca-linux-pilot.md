@@ -62,7 +62,27 @@ docker compose -p openreview-orca-toolchain -f deploy/orca/compose.yml exec -T r
   orca-preflight status --require-codex-sandbox
 ```
 
-Agent 检查读取 Orca 选中的本地账户，或检查系统 CLI 的本地登录状态，不验证模型会话和额度。GitHub/GitLab 只检查显式传入的主机，用只读身份 API 验证当前登录，不证明有目标仓库的读写权限。Git clone/push 的 HTTPS 或 SSH 凭据仍由项目在执行端配置。`--require-codex-sandbox` 只用 `/bin/true` 验证 Codex 能否启动 Linux 沙箱，不调用模型。当前试点的 Docker 默认配置阻止 Bubblewrap 创建所需的用户命名空间，探针返回 `unavailable`。试点未放宽 Docker 权限。需要 Codex 文件沙箱的真实 Worker，先在允许所需用户命名空间的隔离 Linux 执行端通过该检查。
+Agent 检查读取 Orca 选中的本地账户，或检查系统 CLI 的本地登录状态，不验证模型会话和额度。GitHub/GitLab 只检查显式传入的主机，用只读身份 API 验证当前登录，不证明有目标仓库的读写权限。Git clone/push 的 HTTPS 或 SSH 凭据仍由项目在执行端配置。`--require-codex-sandbox` 只用 `/bin/true` 验证 Codex 能否启动 Linux 沙箱，不调用模型。
+
+### 在隔离 Docker 试点中启用 Codex 沙箱
+
+本机 Docker 29.9.2 的默认 seccomp 拒绝 Bubblewrap 所需的命名空间调用。可以改用通过预检的原生 Linux 执行端，或为**独立试点实例**启用下面的覆盖配置。不用关闭 Codex 沙箱、授予 Docker 特权或改宿主机全局策略。
+
+```sh
+export ORCA_CODEX_SECCOMP_PROFILE="$(mktemp)"
+sh deploy/orca/prepare-codex-seccomp.sh > "$ORCA_CODEX_SECCOMP_PROFILE"
+docker compose -p openreview-orca-sandbox \
+  -f deploy/orca/compose.yml -f deploy/orca/compose.codex-sandbox.yml \
+  up -d --build --wait
+docker compose -p openreview-orca-sandbox \
+  -f deploy/orca/compose.yml -f deploy/orca/compose.codex-sandbox.yml \
+  exec -T runtime orca-preflight status --require-codex-sandbox
+sh deploy/orca/verify-codex-sandbox.sh openreview-orca-sandbox-runtime
+```
+
+生成器以固定 SHA-256 校验 [Docker Engine 29.9.2 的 Moby seccomp 基线](https://github.com/moby/profiles/blob/seccomp/v0.2.4/seccomp/default.json)，只增加当前 Bubblewrap 的命名空间形状和私有根目录挂载调用。覆盖配置在外层容器丢弃全部 capabilities，并启用 `no-new-privileges`。Orca 在真实探针通过前不启动，不要求先有模型登录。验证脚本在无网络、无令牌的容器中确认实际 Codex 可以写工作树、不能写工作树外的目录，同时可读取固定提交的只读 `../proto`，错误版本被拒绝。换 Docker 基线、CLI 或架构后应在目标执行端重跑验证，不用该覆盖替代生产执行端的隔离配置。配对时可继续叠加 `compose.paired.yml`，使用独立端口和私有状态卷。
+
+### 派发 Worker
 
 Run 和协调终端已在同一执行端时，可以使用预检入口派发。只列出该任务需要的 Provider，要求 Codex 沙箱时在 `--` 前加 `--require-codex-sandbox`。
 
