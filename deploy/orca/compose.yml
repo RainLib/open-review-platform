@@ -1,0 +1,14 @@
+services:
+  runtime:
+    build: .
+    init: true
+    command: ["serve", "--bind", "127.0.0.1", "--port", "6768", "--no-pairing", "--json"]
+    volumes:
+      - state:/home/orca
+    healthcheck:
+      test: ["CMD-SHELL", "orca-ide status --environment local --json | jq -e '.ok and (.result.runtime.state == \"ready\") and .result.runtime.reachable' >/dev/null"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+volumes:
+  state:

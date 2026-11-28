@@ -1,0 +1,29 @@
+{
+  "manifestVersion": 2,
+  "id": "openreview-task-inbox",
+  "name": "Open Review · 我的任务",
+  "version": "0.1.0",
+  "description": "Read your assigned GitHub and GitLab issues and see Orca project and worktree status.",
+  "engines": {
+    "orca": ">=1.4.278"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "openreview-task-inbox",
+        "title": "Open Review · 我的任务",
+        "icon": "blocks",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    }
+  ]
+}

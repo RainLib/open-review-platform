@@ -1,11 +1,11 @@
 ---
 name: openreview-work-planner
-description: Convert a product request into an Open Review Work Plan containing one native Issue per engineering deliverable. Use only when asked to split, route, or coordinate work across repositories in a single authorized workspace.
+description: Draft repository-scoped engineering tasks for an Open Review Work Plan or a native Orca Run. Use when asked to split or coordinate work across repositories in a single authorized workspace.
 ---
 
 # Open Review work planner
 
-Produce an editable Work Plan **draft**. Work Plans coordinate independent engineering Issues across repositories. The platform manages approval, publication, CI and acceptance.
+Produce a **draft**, with one item per independently reviewable deliverable. If Orca is the chosen coordinator, use [Orca-native mode](#orca-native-mode). Otherwise return the existing Work Plan JSON.
 
 1. Read the intake and the workspace's verified repository catalog. Use the exact `installation_id` and `repository` from that catalog. An operator can find them in **Work plans → Import planner draft → Look up connected repositories and routing IDs**. If no catalog is available, ask for it. Never guess a provider route or use a different workspace.
 2. In authorized checkouts, find relevant `AGENTS.md`, architecture notes, ownership, contracts, prior decisions and existing tests. Use durable context as leads, then verify paths and requirements against the current checkout. Preserve explicit constraints; mark unverified assumptions instead of treating them as requirements.
@@ -14,6 +14,13 @@ Produce an editable Work Plan **draft**. Work Plans coordinate independent engin
 5. Check for cycles, missing or duplicate item keys, and criteria the downstream tests can actually verify. Generate a single UUID for the draft's `idempotency_key` and retain it on resend and edits. Return strict JSON for the **Work plans** editor or the authenticated draft API. Unless the operator has directly authorized a draft save, return the artifact for review. Never post provider Issues, approve a plan, launch a coding agent or claim that CI passed.
 
 Use the [schema and example](../../../docs/iter-01/36-work-plans.md). A draft supports 1–12 items and a concurrency limit of 1–8. Preserve the user's language in the plan body unless asked otherwise.
+
+## Orca-native mode
+
+- Use the configured Orca project and host setup for each repository. Read its tracked `AGENTS.md`, project skills, test entry points and any parent Issue in scope. Do not guess a project, host or skill.
+- Draft the Run objective and one spec per coding task. Include the parent and child Issue links when known, repository, expected source ref, in/out scope, project skill paths and concrete checks. Use Orca's existing Run, Task and Worker records rather than emitting a second Work Plan.
+- Draft a separate review task with the actual Draft PR/MR and current head SHA. Release it after the coordinator checks coding evidence. An Orca completion event is not provider CI or approval, and a new Draft head needs a new review.
+- Return the draft to the coordinator. Only dispatch, publish or change provider state when the user has authorized that action. When authorized, follow the installed Orca orchestration guide.
 
 ## Shared workspace from a parent Issue
 

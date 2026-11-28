@@ -63,6 +63,7 @@
 | [32-console-workflow-i18n-validation.md](32-console-workflow-i18n-validation.md) | 核心界面中英文、源码检查、部署与待登录复验 | 前端、验收负责人 |
 | [34-agent-campaigns.md](34-agent-campaigns.md) | 管理员多仓库检查、替换与文档任务，准确审批、验证修复再审验收、报表及证据边界 | 平台、前后端、验收负责人 |
 | [35-orca-execution-and-context.md](35-orca-execution-and-context.md) | 可选 Orca 执行试点、候选补丁回收及仓库上下文 / 接手方案 | 平台、运维、验收负责人 |
+| [38-orca-linux-pilot.md](38-orca-linux-pilot.md) | Docker 上的官方 Orca、项目配置、个人任务插件与原生 Review 验证 | 平台、开发、验收负责人 |
 
 ## 4. 视觉设计稿
 

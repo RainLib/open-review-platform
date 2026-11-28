@@ -1,0 +1,75 @@
+#!/usr/bin/env node
+// Deterministic terminal peer. Only the disposable fixture repositories can be edited.
+import { execFileSync, spawnSync } from 'node:child_process'
+import { appendFileSync, readFileSync } from 'node:fs'
+
+if (process.argv.includes('--version')) {
+  console.log('codex-cli 0.158.0')
+  process.exit(0)
+}
+if (!process.stdin.isTTY) process.exit(2)
+process.title = 'codex'
+
+const orca = '/opt/orca/bin/orca-ide'
+const cwd = process.cwd()
+const git = (...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim()
+const evidence = '/home/orca/pilot-evidence'
+
+function finish(spec) {
+  const task = spec.match(/\btask_[a-f0-9]+\b/)?.[0]
+  const dispatch = spec.match(/\bctx_[a-f0-9]+\b/)?.[0]
+  const phase = spec.includes('PILOT_REVIEW') ? 'review' : 'code'
+  let message = ''
+  let outcome = 'succeeded'
+  let sha = ''
+  try {
+    if (!task || !dispatch || !cwd.startsWith('/home/orca/orca/workspaces/')) {
+      throw new Error('missing dispatch or isolated worktree')
+    }
+    const rules = readFileSync(cwd + '/.agents/skills/pilot-check/SKILL.md', 'utf8')
+    if (!rules.includes('Read the exact commit SHA before reporting a review.')) {
+      throw new Error('tracked project skill not present')
+    }
+    if (phase === 'code') {
+      appendFileSync(cwd + '/README.md', '\nDeterministic review candidate\n')
+      git('add', 'README.md')
+      git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Prepare a review candidate')
+    }
+    sha = git('rev-parse', 'HEAD')
+    if (phase === 'review' &&
+        (!spec.includes('candidate=' + sha) || !readFileSync(cwd + '/README.md', 'utf8').includes('Deterministic review candidate'))) {
+      throw new Error('review did not receive the exact candidate commit')
+    }
+    message = phase + ' fixture read the tracked skill at ' + sha
+  } catch (error) {
+    outcome = 'failed'
+    message = error.message
+  }
+  const report = task && dispatch ? spawnSync(orca, [
+    'orchestration', 'send', '--type', 'worker_done', '--task-id', task, '--dispatch-id', dispatch,
+    '--outcome', outcome, '--subject', 'Linux fixture ' + phase, '--body', message, '--json'
+  ], { cwd, encoding: 'utf8', timeout: 8000 }) : { status: 2, stdout: '' }
+  let receipt = {}
+  try { receipt = JSON.parse(report.stdout) } catch { /* record a rejected receipt */ }
+  appendFileSync(evidence + '/' + phase + '.jsonl', JSON.stringify({
+    task, dispatch, phase, cwd, sha, outcome, message, accepted: report.status === 0 && receipt.ok === true,
+    error: receipt.error?.code || null
+  }) + '\n')
+  process.stdout.write('\r\n' + message + '\r\n› ')
+}
+
+// Present a live, bracketed-paste terminal composer. The fixture never calls a model.
+process.stdin.setRawMode(true)
+process.stdin.setEncoding('utf8')
+process.stdout.write('OpenAI Codex (Docker fixture)\r\n\x1b[?2004h› \x1b]7501;state=idle:app=codex\x07')
+let input = ''
+let settled = false
+process.stdin.on('data', (data) => {
+  if (data === '\x03') process.exit(0)
+  input += data
+  if (!settled && /PILOT_(CODE|REVIEW)/.test(input) && /ctx_[a-f0-9]+/.test(input) &&
+      (input.includes('\x1b[201~') || /[\r\n]$/.test(input))) {
+    settled = true
+    setTimeout(() => finish(input), 600)
+  }
+})

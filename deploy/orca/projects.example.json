@@ -1,0 +1,12 @@
+[
+  {
+    "id": "github:team/api",
+    "path": "/home/orca/projects/api",
+    "name": "API"
+  },
+  {
+    "id": "git:gitlab.example.com/team/web",
+    "path": "/home/orca/projects/web",
+    "name": "Web"
+  }
+]
