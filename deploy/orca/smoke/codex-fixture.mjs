@@ -7,6 +7,13 @@ if (process.argv.includes('--version')) {
   console.log('codex-cli 0.158.0')
   process.exit(0)
 }
+if (process.argv.slice(2).join(' ') === 'login status') {
+  // Test-only login probe. This worker never uses a real model account.
+  process.exit(0)
+}
+if (process.argv.slice(2).join(' ') === 'sandbox -- /bin/true') {
+  process.exit(process.env.ORCA_FIXTURE_SANDBOX === 'available' ? 0 : 1)
+}
 if (!process.stdin.isTTY) process.exit(2)
 process.title = 'codex'
 

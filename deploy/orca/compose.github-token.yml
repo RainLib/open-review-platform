@@ -1,0 +1,7 @@
+services:
+  runtime:
+    secrets:
+      - orca_github_token
+secrets:
+  orca_github_token:
+    file: ${ORCA_GITHUB_TOKEN_FILE:?Set the path to a private GitHub token file}

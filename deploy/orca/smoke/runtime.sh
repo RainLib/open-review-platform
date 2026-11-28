@@ -5,10 +5,58 @@ export GIT_AUTHOR_NAME=Fixture GIT_AUTHOR_EMAIL=fixture@example.test
 export GIT_COMMITTER_NAME=Fixture GIT_COMMITTER_EMAIL=fixture@example.test
 evidence="$HOME/pilot-evidence"
 mkdir -p "$evidence" "$HOME/.local/bin"
+orca-preflight status | jq -e '.ready and (.tools | all(.[]; . == true))'
+if orca-preflight status --agent codex > "$evidence/unconfigured.json"; then
+  printf '%s\n' 'An unconfigured agent was marked ready.' >&2
+  exit 1
+fi
+jq -e '.ready == false and .agent.status == "needs-sign-in"' "$evidence/unconfigured.json"
+before_runs=$(orca-ide orchestration run-list --environment local --json | jq -ce '.result.runs')
+if orca-preflight worker-start --agent codex -- --spec 'This fixture must never be dispatched' \
+    --worktree current --json > "$evidence/blocked-launch.json" 2>"$evidence/blocked-launch.log"; then
+  printf '%s\n' 'An unconfigured agent was dispatched.' >&2
+  exit 1
+fi
+[ ! -s "$evidence/blocked-launch.json" ] || { printf '%s\n' 'Blocked launch produced a native result.' >&2; exit 1; }
+after_runs=$(orca-ide orchestration run-list --environment local --json | jq -ce '.result.runs')
+[ "$before_runs" = "$after_runs" ] || { printf '%s\n' 'Blocked launch changed native Run state.' >&2; exit 1; }
+printf '%s\n' 'No native dispatch was attempted without a local Agent login.'
+if orca-preflight worker-start --agent codex -- --on other-host > /dev/null 2>&1; then
+  exit 1
+else
+  [ "$?" -eq 2 ]
+fi
+
+install -m 0755 /tmp/orca-smoke/managed-account.sh "$HOME/.local/bin/fixture-accounts"
+export ORCA_FIXTURE_MANAGED=selected
+ORCA_CLI_COMMAND="$HOME/.local/bin/fixture-accounts" orca-preflight status --agent codex |
+  jq -e '.ready and .agent.status == "managed-selected"'
+for mode in expired fallback; do
+  if ORCA_FIXTURE_MANAGED="$mode" ORCA_CLI_COMMAND="$HOME/.local/bin/fixture-accounts" \
+    orca-preflight status --agent codex > "$evidence/managed-$mode.json"; then exit 1; fi
+  jq -e '.ready == false and .agent.status == "needs-sign-in"' "$evidence/managed-$mode.json"
+done
+unset ORCA_FIXTURE_MANAGED
+
+printf '%s\n' alice > "$HOME/pilot-principal"
+for tool in gh glab; do install -m 0755 /tmp/orca-smoke/providers.sh "$HOME/.local/bin/$tool"; done
+if orca-preflight status --github-host github.com --gitlab-host gitlab.com > "$evidence/providers-before.json"; then exit 1; fi
+jq -e '.ready == false and .providers.github=="not-verified" and .providers.gitlab=="not-verified"' "$evidence/providers-before.json"
+GH_TOKEN=test-ambient orca-provider-login github github.com > "$evidence/github-login.json" 2>"$evidence/github-login.log"
+GLAB_TOKEN=test-ambient orca-provider-login gitlab gitlab.com > "$evidence/gitlab-login.json" 2>"$evidence/gitlab-login.log"
+[ ! -s "$evidence/github-login.log" ] && [ ! -s "$evidence/gitlab-login.log" ]
+jq -e '.ready and .providers.github=="authenticated"' "$evidence/github-login.json"
+jq -e '.ready and .providers.gitlab=="authenticated"' "$evidence/gitlab-login.json"
+
 node_path=$(find /opt/orca/runtimes -path '*/bin/node' -type f | head -1)
 ln -s "$node_path" "$HOME/.local/bin/node"
 printf '%s\n' '#!/bin/bash' 'exec -a codex "$HOME/.local/bin/node" /tmp/orca-smoke/codex-fixture.mjs "$@"' > "$HOME/.local/bin/codex"
 chmod 0755 "$HOME/.local/bin/codex"
+if orca-preflight status --agent codex --require-codex-sandbox > "$evidence/sandbox-unavailable.json"; then exit 1; fi
+jq -e '.ready == false and .agent.status == "system-login-present" and .codexSandbox == "unavailable"' \
+  "$evidence/sandbox-unavailable.json"
+ORCA_FIXTURE_SANDBOX=available orca-preflight status --agent codex --require-codex-sandbox |
+  jq -e '.ready and .codexSandbox == "available"'
 
 for repository in api web; do
   checkout="$HOME/projects/$repository"
@@ -50,9 +98,10 @@ start_task() {
   task=$(orca_local orchestration task-create --run "$run" --from "$term" --task-title "$stage" \
     --spec-file "$spec" --deps "$dependencies" | jq -er '.result.taskId')
   printf '%s\n' "$task" > "$evidence/$stage.task"
-  orca_local orchestration worker-start --run "$run" --from "$term" --task "$task" \
+  orca-preflight worker-start --agent codex --github-host github.com --gitlab-host gitlab.com -- \
+    --run "$run" --from "$term" --task "$task" \
     --worktree new-top-level --repo "id:$repo_id" --base-branch "$base" \
-    --setup skip --name "$stage" --agent codex --keep-open --timeout-ms 15000 > "$evidence/$stage.start.json"
+    --setup skip --name "$stage" --keep-open --timeout-ms 15000 --json > "$evidence/$stage.start.json"
   jq -e '.ok and (.result.state=="ready" or .result.state=="starting")' "$evidence/$stage.start.json" >/dev/null
 }
 

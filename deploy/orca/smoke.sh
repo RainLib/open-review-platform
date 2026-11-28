@@ -1,16 +1,24 @@
 #!/bin/sh
-# Builds and validates two disposable Linux instances. No provider writes or account imports.
+# Builds and validates two disposable Linux instances using only synthetic logins.
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 project="openreview-orca-smoke-$$"
 second="$project-bob"
-overlay=$(mktemp)
+fixtures=$(mktemp -d)
+overlay=$fixtures/isolated.yml
 printf '%s\n' 'services:' '  runtime:' '    network_mode: none' > "$overlay"
-compose() { docker compose -p "$project" -f "$root/compose.yml" -f "$overlay" "$@"; }
+export ORCA_GITHUB_TOKEN_FILE="$fixtures/github-fixture.txt" ORCA_GITLAB_TOKEN_FILE="$fixtures/gitlab-fixture.txt"
+printf '%s\n' 'synthetic-github-mount-for-smoke' > "$ORCA_GITHUB_TOKEN_FILE"
+printf '%s\n' 'synthetic-gitlab-mount-for-smoke' > "$ORCA_GITLAB_TOKEN_FILE"
+chmod 0444 "$ORCA_GITHUB_TOKEN_FILE" "$ORCA_GITLAB_TOKEN_FILE"
+compose() {
+  docker compose -p "$project" -f "$root/compose.yml" -f "$overlay" \
+    -f "$root/compose.github-token.yml" -f "$root/compose.gitlab-token.yml" "$@"
+}
 cleanup() {
   docker rm -f "$second" >/dev/null 2>&1 || true
   compose down --volumes >/dev/null 2>&1 || true
-  rm -f "$overlay"
+  rm -rf "$fixtures"
 }
 trap cleanup EXIT
 compose build
