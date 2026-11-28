@@ -7,6 +7,20 @@ if [ "$#" -ne 1 ]; then
 fi
 manifest=$1
 orca_cmd=${ORCA_CLI_COMMAND:-orca-ide}
+call_orca() (
+  if response=$("$orca_cmd" "$@") && [ -n "$response" ] &&
+     printf '%s\n' "$response" | jq -e '.ok == true' >/dev/null 2>&1; then
+    printf '%s\n' "$response"
+    exit 0
+  fi
+  if message=$(printf '%s\n' "$response" | jq -er '.error.message | select(type == "string" and length > 0)' 2>/dev/null) &&
+     [ -n "$message" ]; then
+    printf '%s\n' "$message" >&2
+  else
+    printf '%s\n' 'Orca project configuration did not return a successful receipt.' >&2
+  fi
+  exit 1
+)
 jq -e '
   type == "array" and length > 0 and length <= 100
   and all(.[];
@@ -18,7 +32,7 @@ jq -e '
   and (map(.path) | length == (unique | length))
 ' "$manifest" >/dev/null
 
-snapshot=$("$orca_cmd" project setups --environment local --host local --json)
+snapshot=$(call_orca project setups --environment local --host local --json)
 printf '%s\n' "$snapshot" | jq -e '.ok == true and (.result.setups | type == "array")' >/dev/null
 row=0
 length=$(jq 'length' "$manifest")
@@ -46,10 +60,9 @@ while [ "$row" -lt "$length" ]; do
   if ! printf '%s\n' "$snapshot" | jq -e --arg id "$project" --arg path "$checkout" '
     any(.result.setups[]; .projectId == $id and .path == $path)
   ' >/dev/null; then
-    "$orca_cmd" project setup-existing-folder --environment local --host local \
-      --project "$project" --path "$checkout" --kind git --display-name "$name" --json \
-      | jq -e '.ok == true' >/dev/null
+    call_orca project setup-existing-folder --environment local --host local \
+      --project "$project" --path "$checkout" --kind git --display-name "$name" --json >/dev/null
   fi
   row=$((row+1))
 done
-"$orca_cmd" project setups --environment local --host local --json
+call_orca project setups --environment local --host local --json

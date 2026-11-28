@@ -103,7 +103,7 @@ docker compose -p openreview-orca-toolchain -f deploy/orca/compose.yml exec runt
 docker compose -p openreview-orca-toolchain -f deploy/orca/compose.yml exec runtime orca-ide project setups --environment local --json
 ```
 
-注册操作是增量且可重复的，同一个项目和路径不会重新创建，也不会自动删除或替换已有绑定。要调整已有配置，使用原生 Project Host Setup 或 `orca project setup-update`。仓库特定的 setup hooks、依赖与项目 Skills 仍在仓库中维护。跨服务器时按 Orca 的原生项目主机设置选择执行节点，不另建调度队列。
+项目 ID 必须与 Orca 从仓库远端解析出的 ID 一致。GitHub 使用小写的 `github:owner/repo`，与产品连接中展示的组织或用户名大小写无关。注册操作是增量且可重复的，同一个项目和路径不会重新创建，也不会自动删除或替换已有绑定。要调整已有配置，使用原生 Project Host Setup 或 `orca project setup-update`。仓库特定的 setup hooks、依赖与项目 Skills 仍在仓库中维护。跨服务器时按 Orca 的原生项目主机设置选择执行节点，不另建调度队列。
 
 ## 打开「我的任务」
 
