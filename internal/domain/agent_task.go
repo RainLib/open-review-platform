@@ -265,6 +265,7 @@ type AgentTaskAttempt struct {
 // host workspace path, shell argument or unrestricted user prompt.
 type AgentTaskAttemptTarget struct {
 	Aggregate             *AgentAggregateBinding    `json:"-"`
+	WorkPlanOrca          *WorkPlanOrcaBinding      `json:"-"`
 	WorkPlanPrerequisites []WorkPlanPrerequisite    `json:"-"`
 	Campaign              *AgentCampaignBinding     `json:"-"`
 	Attempt               AgentTaskAttempt          `json:"attempt"`

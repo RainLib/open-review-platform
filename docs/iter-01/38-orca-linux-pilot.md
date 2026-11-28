@@ -4,6 +4,8 @@
 
 本试点独立于现有 Open Review Compose 和 Work Plan。它没有修改或 Fork Orca。
 
+要从审批后的计划自动进入这个执行端，使用 [Orca 托管 Work Plan](39-orca-governed-work-plans.md)。Open Review 的审批和实际发布仍然独立于 Orca。
+
 ## 在 Docker 启动
 
 ```sh

@@ -1864,6 +1864,10 @@ func (s *PostgresStore) LoadAgentTaskAttemptTarget(ctx context.Context, attemptI
 		return domain.AgentTaskAttemptTarget{}, fmt.Errorf("load approved agent plan target: %w", err)
 	}
 	target := domain.AgentTaskAttemptTarget{Attempt: attempt, Task: task, Plan: plan}
+	target.WorkPlanOrca, err = s.loadWorkPlanOrcaBinding(ctx, task)
+	if err != nil {
+		return target, err
+	}
 	target.Aggregate, err = loadAgentAggregateBinding(ctx, s.pool, task.ID)
 	if err != nil {
 		return target, err

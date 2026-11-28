@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Deterministic terminal peer. Only the disposable fixture repositories can be edited.
 import { execFileSync, spawnSync } from 'node:child_process'
-import { appendFileSync, readFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
 
 if (process.argv.includes('--version')) {
   console.log('codex-cli 0.158.0')
@@ -25,7 +26,7 @@ const evidence = '/home/orca/pilot-evidence'
 function finish(spec) {
   const task = spec.match(/\btask_[a-f0-9]+\b/)?.[0]
   const dispatch = spec.match(/\bctx_[a-f0-9]+\b/)?.[0]
-  const phase = spec.includes('PILOT_REVIEW') ? 'review' : 'code'
+  const phase = spec.includes('PILOT_PLAN') ? 'plan' : spec.includes('PILOT_REVIEW') ? 'review' : 'code'
   let message = ''
   let outcome = 'succeeded'
   let sha = ''
@@ -36,6 +37,21 @@ function finish(spec) {
     const rules = readFileSync(cwd + '/.agents/skills/pilot-check/SKILL.md', 'utf8')
     if (!rules.includes('Read the exact commit SHA before reporting a review.')) {
       throw new Error('tracked project skill not present')
+    }
+    if (phase === 'plan') {
+      const run = spec.match(/planner-run=(run_[a-f0-9]+)\b/)?.[1]
+      if (!run) throw new Error('missing native planner Run')
+      const draft = {
+        idempotency_key: randomUUID(), title: 'Document cross-repository fixtures', orca_run_id: run,
+        requirement: 'Document the GitHub API and GitLab web examples.', concurrency: 2,
+        items: ['api', 'web'].map((key, index) => ({
+          key, installation_id: `00000000-0000-4000-a000-00000000000${index + 1}`,
+          repository: `openreview-fixture/${key}`, title: `Document ${key}`,
+          description: 'Add a deterministic example.', scope: 'README.md only.',
+          acceptance_criteria: ['Verify the deterministic example.'], depends_on: []
+        }))
+      }
+      writeFileSync(`${evidence}/native-draft-${run}.json`, JSON.stringify(draft), { mode: 0o600 })
     }
     if (phase === 'code') {
       appendFileSync(cwd + '/README.md', '\nDeterministic review candidate\n')
@@ -74,7 +90,7 @@ let settled = false
 process.stdin.on('data', (data) => {
   if (data === '\x03') process.exit(0)
   input += data
-  if (!settled && /PILOT_(CODE|REVIEW)/.test(input) && /ctx_[a-f0-9]+/.test(input) &&
+  if (!settled && /PILOT_(CODE|REVIEW|PLAN)/.test(input) && /ctx_[a-f0-9]+/.test(input) &&
       (input.includes('\x1b[201~') || /[\r\n]$/.test(input))) {
     settled = true
     setTimeout(() => finish(input), 600)

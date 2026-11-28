@@ -1,0 +1,184 @@
+package orcaexec
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/RainLib/open-review-platform/internal/domain"
+	"github.com/google/uuid"
+)
+
+// This test is invoked only by deploy/orca/smoke.sh in an offline Linux
+// runtime with two prepared fake repos and a deterministic Codex peer.
+func TestNativeGovernedWorkPlanFollow(t *testing.T) {
+	if os.Getenv("OPENREVIEW_DISPOSABLE_ORCA_FIXTURE") != "true" {
+		t.Skip("requires disposable Orca fixture")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Second)
+	defer cancel()
+	client, err := NewClient("/opt/orca/bin/orca-ide")
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := os.Getenv("HOME")
+	var terminal struct{ Terminal struct{ Handle string } }
+	if err = client.call(ctx, "", []string{"terminal", "create", "--worktree", "path:" + filepath.Join(home, "projects/api"), "--title", "Governor fixture", "--environment", "local", "--json"}, &terminal); err != nil {
+		t.Fatal(err)
+	}
+	var run struct{ RunID string }
+	if err = client.call(ctx, "", []string{"orchestration", "run-create", "--objective", "Approved cross-provider fixture", "--from", terminal.Terminal.Handle, "--environment", "local", "--json"}, &run); err != nil {
+		t.Fatal(err)
+	}
+	var treeList struct {
+		Worktrees []struct{ Path, RepoID string }
+	}
+	if err = client.call(ctx, "", []string{"worktree", "list", "--environment", "local", "--json"}, &treeList); err != nil {
+		t.Fatal(err)
+	}
+	git := func(dir string, args ...string) []byte {
+		t.Helper()
+		out, err := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("git fixture: %s: %v", out, err)
+		}
+		return out
+	}
+	repoIDFor := func(path string) string {
+		for _, tree := range treeList.Worktrees {
+			if tree.Path == path {
+				return tree.RepoID
+			}
+		}
+		t.Fatalf("fixture repository %s is not registered", path)
+		return ""
+	}
+	start := func(spec, name, repoID, base string, extra ...string) Receipt {
+		t.Helper()
+		argv := []string{"orchestration", "worker-start", "--environment", "local", "--run", run.RunID,
+			"--from", terminal.Terminal.Handle, "--repo", "id:" + repoID, "--worktree", "new-top-level", "--base-branch", base,
+			"--setup", "skip", "--agent", "codex", "--spec-file", "-", "--name", name, "--keep-open", "--json"}
+		var r Receipt
+		if err := client.call(ctx, spec, append(argv, extra...), &r); err != nil || r.Run != run.RunID || r.Dispatch == "" {
+			t.Fatalf("native fixture launch: %+v %v", r, err)
+		}
+		return r
+	}
+	waitWorker := func(r Receipt) {
+		t.Helper()
+		for end := time.Now().Add(20 * time.Second); ; {
+			o, err := client.observe(ctx, r.Dispatch)
+			if err == nil && o.Dispatch.Status == "completed" && o.Projection.Outcome == "succeeded" && o.Worker.State == "succeeded" {
+				return
+			}
+			if time.Now().After(end) || ctx.Err() != nil {
+				t.Fatalf("native Worker did not complete: %+v %v", o, err)
+			}
+			time.Sleep(250 * time.Millisecond)
+		}
+	}
+	apiDir := filepath.Join(home, "projects/api")
+	base := strings.TrimSpace(string(git(apiDir, "rev-parse", "HEAD")))
+	planner := start("PILOT_PLAN. Generate the draft only. planner-run="+run.RunID, "governed-planner", repoIDFor(apiDir), base)
+	waitWorker(planner)
+	var draft domain.WorkPlanDraft
+	if err = readJSON(filepath.Join(home, "pilot-evidence", "native-draft-"+run.RunID+".json"), maxTicketBytes, &draft); err != nil {
+		t.Fatal(err)
+	}
+	draft, err = domain.NormalizeWorkPlan(draft)
+	if err != nil || draft.OrcaRunID != run.RunID || len(draft.Items) != 2 {
+		t.Fatalf("planner fixture returned an invalid governed draft: %+v %v", draft, err)
+	}
+	plan := uuid.New()
+	repos := []Repository{
+		{Provider: domain.ProviderGitHub, APIBase: "https://api.github.com", Name: "openreview-fixture/api"},
+		{Provider: domain.ProviderGitLab, APIBase: "https://gitlab.com/api/v4", Name: "openreview-fixture/web"},
+	}
+	q := queueForTest(t, repos...)
+	var routes []route
+	tickets := map[string]Ticket{}
+	patches := make(chan []byte, 2)
+	for i, item := range draft.Items {
+		key := item.Key
+		baseDir := filepath.Join(home, "projects", key)
+		routes = append(routes, route{Repository: repos[i], Run: run.RunID, OrcaRepo: repoIDFor(baseDir)})
+		ticket := testTicket(repos[i])
+		ticket.BaseSHA = strings.TrimSpace(string(git(baseDir, "rev-parse", "HEAD")))
+		ticket.Plan = "PILOT_CODE. Update the README using the tracked fixture skill."
+		ticket.PlanSHA = digest([]byte(ticket.Plan))
+		ticket.Deadline = time.Now().Add(85 * time.Second).UTC()
+		ticket = bindFixture(ticket, plan, run.RunID, key)
+		ticket.WorkPlan.PlanSHA = draft.SHA256()
+		tickets[ticket.AttemptID] = ticket
+		go func() { patch, _ := q.AwaitPatch(ctx, ticket); patches <- patch }()
+		waitFixtureTicket(t, filepath.Join(q.root, ticket.AttemptID))
+	}
+	if err = publish(q.root, "routes.json", routes); err != nil {
+		t.Fatal(err)
+	}
+	opts := FollowOptions{Root: q.root, Routes: filepath.Join(q.root, "routes.json"), Plan: plan, Run: run.RunID, From: terminal.Terminal.Handle, Once: true}
+	var events []FollowEvent
+	for range 2 {
+		var batch []FollowEvent
+		err = client.Follow(ctx, opts, func(e FollowEvent) error { batch = append(batch, e); return nil })
+		if err != nil || len(batch) != 2 {
+			t.Fatalf("native follow: %+v %v", batch, err)
+		}
+		if events != nil && (batch[0].Receipt == nil || batch[1].Receipt == nil ||
+			batch[0].Receipt.Dispatch != events[0].Receipt.Dispatch || batch[1].Receipt.Dispatch != events[1].Receipt.Dispatch) {
+			t.Fatal("following the same Work Plan produced a different native dispatch")
+		}
+		events = batch
+		for _, e := range events {
+			if e.State != "dispatched" || e.Receipt == nil || e.Receipt.Run != run.RunID {
+				t.Fatalf("native launch or Issue linking did not settle: %+v", e)
+			}
+		}
+	}
+	for _, e := range events {
+		ticket := tickets[e.AttemptID]
+		dir := filepath.Join(q.root, ticket.AttemptID)
+		var refs struct{ References []struct{ URL string } }
+		if err := client.call(ctx, "", []string{"reference", "list", "--worktree", "id:" + e.Receipt.Workspace, "--environment", "local", "--json"}, &refs); err != nil ||
+			len(refs.References) != 1 || refs.References[0].URL != ticket.WorkPlan.IssueURL {
+			t.Fatalf("native Issue reference did not match %s: %+v %v", ticket.Provider, refs, err)
+		}
+		waitWorker(*e.Receipt)
+		_, worktree, _ := strings.Cut(e.Receipt.Workspace, "::")
+		patchFile := filepath.Join(q.root, ticket.AttemptID+".diff")
+		if err = os.WriteFile(patchFile, git(worktree, "diff", "--binary", "--no-ext-diff", ticket.BaseSHA, "HEAD", "--"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err = client.Import(ctx, dir, patchFile); err != nil {
+			t.Fatal(err)
+		}
+		// The fixture checkout's commit stands in for an independently
+		// validated published Draft. This does not contact either provider.
+		head := strings.TrimSpace(string(git(worktree, "rev-parse", "HEAD")))
+		deps, _ := json.Marshal([]string{e.Receipt.Task})
+		review := start("PILOT_REVIEW candidate="+head+". Verify the exact fixture Draft without edits.", "governed-"+e.Item+"-review",
+			repoIDFor(filepath.Join(home, "projects", e.Item)), head, "--parent", e.Receipt.Task, "--deps", string(deps))
+		waitWorker(review)
+		_, reviewWorktree, _ := strings.Cut(review.Workspace, "::")
+		if reviewWorktree == worktree || strings.TrimSpace(string(git(reviewWorktree, "rev-parse", "HEAD"))) != head ||
+			len(git(reviewWorktree, "status", "--porcelain")) != 0 {
+			t.Fatal("review must use its own clean checkout at the exact candidate SHA")
+		}
+		t.Logf("%s Issue linked to native task %s and reviewed at the exact candidate SHA in Run %s", ticket.Provider, e.Receipt.Task, run.RunID)
+	}
+	for range 2 {
+		select {
+		case patch := <-patches:
+			if !strings.Contains(string(patch), "Deterministic review candidate") {
+				t.Fatal("adapter did not receive the exact fixture patch")
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+}

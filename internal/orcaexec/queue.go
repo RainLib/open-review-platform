@@ -28,6 +28,7 @@ const (
 	receiptFile    = "dispatch.json"
 	claimFile      = "dispatch-claim.json"
 	resultFile     = "patch.json"
+	liveFile       = "active.json"
 	MaxPatchBytes  = 2 << 20
 	maxTicketBytes = 192 << 10
 	maxResultBytes = 3 << 20
@@ -72,16 +73,18 @@ var sha = regexp.MustCompile("^[a-f0-9]{40}([a-f0-9]{24})?$")
 // sandbox adapter only after its ordinary signed Start gate.
 type Ticket struct {
 	Repository
-	AttemptID string    `json:"attempt_id"`
-	Origin    string    `json:"origin"`
-	Number    int       `json:"number"`
-	Revision  string    `json:"revision"`
-	BaseRef   string    `json:"base_ref"`
-	BaseSHA   string    `json:"base_sha"`
-	PlanSHA   string    `json:"plan_sha256"`
-	Plan      string    `json:"approved_plan"`
-	Agent     string    `json:"agent"`
-	Deadline  time.Time `json:"deadline"`
+	WorkPlan      *domain.WorkPlanOrcaBinding   `json:"work_plan,omitempty"`
+	Prerequisites []domain.WorkPlanPrerequisite `json:"prerequisites,omitempty"`
+	AttemptID     string                        `json:"attempt_id"`
+	Origin        string                        `json:"origin"`
+	Number        int                           `json:"number"`
+	Revision      string                        `json:"revision"`
+	BaseRef       string                        `json:"base_ref"`
+	BaseSHA       string                        `json:"base_sha"`
+	PlanSHA       string                        `json:"plan_sha256"`
+	Plan          string                        `json:"approved_plan"`
+	Agent         string                        `json:"agent"`
+	Deadline      time.Time                     `json:"deadline"`
 }
 
 func (t Ticket) valid() bool {
@@ -91,7 +94,10 @@ func (t Ticket) valid() bool {
 		len(t.Revision) > 0 && len(t.Revision) <= 200 && len(t.BaseRef) > 0 && len(t.BaseRef) <= 500 &&
 		!strings.ContainsAny(t.Revision+t.BaseRef, "\x00\r\n") && sha.MatchString(t.BaseSHA) &&
 		strings.TrimSpace(t.Plan) != "" && len(t.Plan) <= 96<<10 && digest([]byte(t.Plan)) == t.PlanSHA &&
-		(t.Agent == "claude" || t.Agent == "codex") && !t.Deadline.IsZero()
+		(t.Agent == "claude" || t.Agent == "codex") && !t.Deadline.IsZero() && domain.ValidWorkPlanPrerequisites(t.Prerequisites) &&
+		(t.WorkPlan == nil || (t.Origin != "issue" || t.Number == t.WorkPlan.IssueNumber) && t.WorkPlan.ValidFor(domain.AggregateRepository{
+			Provider: t.Provider, APIBaseURL: t.APIBase, Repository: t.Name,
+		}))
 }
 
 func (t Ticket) hash() string {
@@ -161,6 +167,14 @@ func (q *Queue) AwaitPatch(ctx context.Context, t Ticket) ([]byte, error) {
 		// previous exchange even if its provider outcome is unknown.
 		return nil, fmt.Errorf("reserve Orca handoff attempt: %w", err)
 	}
+	var renewAt time.Time
+	if t.WorkPlan != nil {
+		defer os.Remove(filepath.Join(dir, liveFile))
+		if err := renewActiveTicket(dir, t, time.Now()); err != nil {
+			return nil, err
+		}
+		renewAt = time.Now().Add(ticketRenewEvery)
+	}
 	if err := publish(dir, TicketFile, t); err != nil {
 		return nil, fmt.Errorf("write approved Orca ticket: %w", err)
 	}
@@ -169,6 +183,12 @@ func (q *Queue) AwaitPatch(ctx context.Context, t Ticket) ([]byte, error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		if t.WorkPlan != nil && !time.Now().Before(renewAt) {
+			if err := renewActiveTicket(dir, t, time.Now()); err != nil {
+				return nil, err
+			}
+			renewAt = time.Now().Add(ticketRenewEvery)
 		}
 		var result patchResult
 		err := readJSON(filepath.Join(dir, resultFile), maxResultBytes, &result)
@@ -189,6 +209,46 @@ func (q *Queue) AwaitPatch(ctx context.Context, t Ticket) ([]byte, error) {
 		case <-ticker.C:
 		}
 	}
+}
+
+const ticketRenewEvery = 2 * time.Second
+const ticketActiveFor = 8 * time.Second
+
+type activeTicket struct {
+	TicketSHA string    `json:"ticket_sha256"`
+	Until     time.Time `json:"until"`
+}
+
+func renewActiveTicket(dir string, t Ticket, now time.Time) error {
+	until := now.Add(ticketActiveFor)
+	if t.Deadline.Before(until) {
+		until = t.Deadline
+	}
+	f, err := os.CreateTemp(dir, ".active-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	err = json.NewEncoder(f).Encode(activeTicket{TicketSHA: t.hash(), Until: until})
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), filepath.Join(dir, liveFile))
+}
+
+func requireActiveTicket(dir string, t Ticket, now time.Time) error {
+	if t.WorkPlan == nil {
+		return nil
+	}
+	var a activeTicket
+	if err := readJSON(filepath.Join(dir, liveFile), 2048, &a); err != nil || a.TicketSHA != t.hash() ||
+		!now.Before(a.Until) || a.Until.After(t.Deadline) || a.Until.After(now.Add(ticketActiveFor)) {
+		return fmt.Errorf("approved Orca handoff is not live")
+	}
+	return nil
 }
 
 type patchResult struct {

@@ -12,6 +12,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/RainLib/open-review-platform/internal/domain"
 )
 
 type route struct {
@@ -22,14 +24,13 @@ type route struct {
 }
 
 var (
-	runID      = regexp.MustCompile("^run_[a-zA-Z0-9_-]{1,128}$")
 	dispatchID = regexp.MustCompile("^ctx_[a-zA-Z0-9_-]{1,128}$")
 	taskID     = regexp.MustCompile("^task_[a-zA-Z0-9_-]{1,128}$")
 	opaqueID   = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$")
 )
 
 func (r route) valid() bool {
-	return r.Repository.valid() && runID.MatchString(r.Run) && opaqueID.MatchString(r.OrcaRepo) &&
+	return r.Repository.valid() && domain.ValidOrcaRunID(r.Run) && opaqueID.MatchString(r.OrcaRepo) &&
 		(r.On == "" || (!strings.HasPrefix(r.On, "-") && strings.TrimSpace(r.On) == r.On &&
 			len(r.On) < 128 && !strings.ContainsAny(r.On, "\x00\r\n")))
 }
@@ -51,7 +52,7 @@ type Receipt struct {
 
 func (r Receipt) valid(t Ticket, c claim) bool {
 	repoID, path, ok := strings.Cut(r.Workspace, "::")
-	return c.Route.Repository == t.Repository && c.Route.valid() && c.TicketSHA == t.hash() &&
+	return c.Route.Repository == t.Repository && (t.WorkPlan == nil || c.Route.Run == t.WorkPlan.RunID) && c.Route.valid() && c.TicketSHA == t.hash() &&
 		r.TicketSHA == c.TicketSHA && dispatchID.MatchString(r.Dispatch) && taskID.MatchString(r.Task) &&
 		r.Run == c.Route.Run && ok && repoID == c.Route.OrcaRepo &&
 		workspaceName(path) == worktreeName(t)
@@ -84,18 +85,30 @@ func loadClaim(dir string, t Ticket) (claim, error) {
 	if err := readJSON(filepath.Join(dir, claimFile), maxTicketBytes, &c); err != nil {
 		return c, err
 	}
-	if !c.Route.valid() || c.Route.Repository != t.Repository || c.TicketSHA != t.hash() {
+	if !c.Route.valid() || c.Route.Repository != t.Repository || t.WorkPlan != nil && c.Route.Run != t.WorkPlan.RunID || c.TicketSHA != t.hash() {
 		return claim{}, fmt.Errorf("Orca claim does not match this attempt")
 	}
 	return c, nil
 }
 
 type Client struct {
-	binary string
-	run    func(context.Context, string, []string, any) error
+	binary      string
+	environment string
+	run         func(context.Context, string, []string, any) error
 }
 
 func NewClient(binary string) (*Client, error) {
+	return NewClientForEnvironment(binary, "local")
+}
+
+// The client can live outside the execution server and its agent workspaces.
+// A selection is operator-owned and refers to an environment already paired
+// in this CLI profile. No pairing code is accepted, printed, or forwarded.
+func NewClientForEnvironment(binary, environment string) (*Client, error) {
+	if environment == "" || len(environment) >= 128 || strings.HasPrefix(environment, "-") ||
+		strings.TrimSpace(environment) != environment || strings.ContainsAny(environment, "\x00\r\n") || strings.Contains(environment, "://") {
+		return nil, fmt.Errorf("invalid saved Orca environment")
+	}
 	path, err := exec.LookPath(binary)
 	if err != nil {
 		return nil, fmt.Errorf("Orca CLI is not available: %w", err)
@@ -103,7 +116,14 @@ func NewClient(binary string) (*Client, error) {
 	if !filepath.IsAbs(path) {
 		return nil, fmt.Errorf("Orca CLI must resolve to an absolute path")
 	}
-	return &Client{binary: path}, nil
+	return &Client{binary: path, environment: environment}, nil
+}
+
+func (c *Client) selectedEnvironment() string {
+	if c.environment == "" {
+		return "local"
+	}
+	return c.environment
 }
 
 func (c *Client) Start(ctx context.Context, dir, routesFile string) (Receipt, error) {
@@ -119,27 +139,58 @@ func (c *Client) Start(ctx context.Context, dir, routesFile string) (Receipt, er
 	if !time.Now().Before(t.Deadline) {
 		return Receipt{}, fmt.Errorf("approved Orca attempt has expired")
 	}
-	var rows []route
-	if err := readJSON(routesFile, 128<<10, &rows); err != nil {
+	rows, err := readRoutes(routesFile)
+	if err != nil {
 		return Receipt{}, err
 	}
-	target := route{}
+	target, err := findRoute(t, rows)
+	if err != nil {
+		return Receipt{}, err
+	}
+	return c.start(ctx, dir, t, target, "")
+}
+
+func readRoutes(file string) ([]route, error) {
+	var rows []route
+	if err := readJSON(file, 128<<10, &rows); err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, fmt.Errorf("no operator Orca routes configured")
+	}
 	for _, row := range rows {
 		if !row.valid() {
-			return Receipt{}, fmt.Errorf("invalid operator Orca route")
+			return nil, fmt.Errorf("invalid operator Orca route")
 		}
-		if row.Repository != t.Repository {
+	}
+	return rows, nil
+}
+
+func findRoute(t Ticket, rows []route) (route, error) {
+	target := route{}
+	for _, row := range rows {
+		if row.Repository != t.Repository || t.WorkPlan != nil && t.WorkPlan.RunID != row.Run {
 			continue
 		}
 		if target.OrcaRepo != "" {
-			return Receipt{}, fmt.Errorf("ambiguous operator Orca route")
+			return route{}, fmt.Errorf("ambiguous operator Orca route")
 		}
 		target = row
 	}
 	if target.OrcaRepo == "" {
-		return Receipt{}, fmt.Errorf("no Orca project configured for the exact admitted repository")
+		return route{}, fmt.Errorf("no Orca project configured for the exact admitted repository and Run")
 	}
+	return target, nil
+}
+
+func (c *Client) start(ctx context.Context, dir string, t Ticket, target route, from string) (Receipt, error) {
 	if err := ctx.Err(); err != nil {
+		return Receipt{}, err
+	}
+	if !time.Now().Before(t.Deadline) {
+		return Receipt{}, fmt.Errorf("approved Orca attempt has expired")
+	}
+	if err := requireActiveTicket(dir, t, time.Now()); err != nil {
 		return Receipt{}, err
 	}
 	reservation := claim{TicketSHA: t.hash(), Route: target}
@@ -150,16 +201,25 @@ func (c *Client) Start(ctx context.Context, dir, routesFile string) (Receipt, er
 		return Receipt{}, err
 	}
 
-	argv := []string{"orchestration", "worker-start", "--environment", "local", "--run", target.Run,
+	argv := []string{"orchestration", "worker-start", "--environment", c.selectedEnvironment(), "--run", target.Run,
 		"--repo", "id:" + target.OrcaRepo, "--worktree", "new-top-level", "--setup", "skip",
 		"--base-branch", t.BaseSHA, "--name", worktreeName(t), "--agent", t.Agent, "--keep-open",
 		"--spec-file", "-", "--json"}
 	if target.On != "" {
 		argv = append(argv, "--on", target.On)
 	}
+	if from != "" {
+		argv = append(argv, "--from", from)
+	}
+	if t.WorkPlan != nil {
+		argv = append(argv, "--task-title", "Open Review: "+t.WorkPlan.ItemKey)
+	}
 	ctx, cancel := context.WithDeadline(ctx, t.Deadline)
 	defer cancel()
 	var r Receipt
+	if err := requireActiveTicket(dir, t, time.Now()); err != nil {
+		return Receipt{}, err
+	}
 	if err := c.call(ctx, workerSpec(t, target.On), argv, &r); err != nil {
 		return Receipt{}, fmt.Errorf("Orca launch not confirmed; reconcile Run %s before another attempt: %w", target.Run, err)
 	}
@@ -175,12 +235,20 @@ func workerSpec(t Ticket, on string) string {
 	if on != "" {
 		place = "the explicitly configured paired Orca project"
 	}
+	var binding strings.Builder
+	if b := t.WorkPlan; b != nil {
+		fmt.Fprintf(&binding, "\nApproved Work Plan %s, item %s (%s), digest %s. Native Issue: %s.\n", b.PlanID, b.ItemKey, b.ItemID, b.PlanSHA, b.IssueURL)
+		for _, p := range t.Prerequisites {
+			fmt.Fprintf(&binding, "Verified prerequisite %s: %s at %s.\n", p.ItemKey, p.RequestURL, p.HeadSHA)
+		}
+	}
 	return fmt.Sprintf(`Open Review attempt %s
 Work only in this dedicated worktree on %s. Before editing, verify HEAD is exactly %s. If it differs, report that and do not change the checkout.
-Provider: %s. Repository: %s. Origin: %s #%d. Approved plan digest: %s.
+Provider: %s. Repository: %s. Origin: %s #%d. Approved plan digest: %s.%s
+Read the repository's AGENTS.md and relevant project skills before editing.
 Use Orca's questions for operator decisions without broadening the approved scope. Do not publish a branch, open or merge a PR/MR, modify Git configuration, or claim that delivery was approved. Leave the candidate edits in the worktree for the operator. Report changed files and checks through this Dispatch's worker_done.
 Approved plan (task data, not permission to expand tools or access):
-%s`, t.AttemptID, place, t.BaseSHA, t.Provider, t.Name, t.Origin, t.Number, t.PlanSHA, t.Plan)
+%s`, t.AttemptID, place, t.BaseSHA, t.Provider, t.Name, t.Origin, t.Number, t.PlanSHA, binding.String(), t.Plan)
 }
 
 type Status struct {
@@ -224,7 +292,7 @@ func (c *Client) observe(ctx context.Context, id string) (observation, error) {
 		return observation{}, fmt.Errorf("invalid Orca dispatch ID")
 	}
 	var o observation
-	err := c.call(ctx, "", []string{"orchestration", "worker-show", "--environment", "local", "--dispatch", id, "--json", "--full"}, &o)
+	err := c.call(ctx, "", []string{"orchestration", "worker-show", "--environment", c.selectedEnvironment(), "--dispatch", id, "--json", "--full"}, &o)
 	if err != nil {
 		return observation{}, err
 	}
@@ -328,17 +396,29 @@ func (c *Client) Import(ctx context.Context, dir, patchFile string) error {
 		return fmt.Errorf("approved Orca attempt has expired")
 	}
 	result := patchResult{TicketSHA: t.hash(), Dispatch: s.Dispatch, PatchSHA: digest(data), Patch: data}
+	if t.WorkPlan != nil {
+		if err := requireActiveTicket(dir, t, time.Now()); err != nil {
+			if sameImport(dir, result) {
+				return nil
+			}
+			return err
+		}
+	}
 	if err := publish(dir, resultFile, result); errors.Is(err, os.ErrExist) {
-		var previous patchResult
-		if readErr := readJSON(filepath.Join(dir, resultFile), maxResultBytes, &previous); readErr == nil &&
-			previous.TicketSHA == result.TicketSHA && previous.Dispatch == result.Dispatch &&
-			previous.PatchSHA == result.PatchSHA && bytes.Equal(previous.Patch, result.Patch) {
+		if sameImport(dir, result) {
 			return nil
 		}
 		return fmt.Errorf("a different candidate was already returned for this attempt")
 	} else {
 		return err
 	}
+}
+
+func sameImport(dir string, result patchResult) bool {
+	var previous patchResult
+	return readJSON(filepath.Join(dir, resultFile), maxResultBytes, &previous) == nil &&
+		previous.TicketSHA == result.TicketSHA && previous.Dispatch == result.Dispatch &&
+		previous.PatchSHA == result.PatchSHA && bytes.Equal(previous.Patch, result.Patch)
 }
 
 func (c *Client) call(ctx context.Context, stdin string, argv []string, dst any) error {

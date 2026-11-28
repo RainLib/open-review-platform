@@ -25,7 +25,7 @@ type Item = {
   acceptance_state?: string; dependencies_ready: boolean; blocked_by: string[]; error_code?: string;
 };
 type Detail = Summary & {
-  draft: { requirement: string; concurrency: number }; plan_sha256: string;
+  draft: { requirement: string; concurrency: number; orca_run_id?: string }; plan_sha256: string;
   aggregate_source?: { repository: string; issue_number: number; issue_url: string };
   joint_verification?: { heads: { key: string; head_sha: string }[] };
   items: Item[]; can_edit: boolean; can_approve: boolean; can_retry: boolean;
@@ -261,6 +261,11 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
                   </button>}
                 </div>
                 <p className={`mt-3 whitespace-pre-wrap break-words ${secondary}`}>{detail.draft.requirement}</p>
+                {detail.draft.orca_run_id && (
+                  <p className={`mt-3 break-all ${secondary}`}>
+                    {zh ? "执行方式为 Orca 原生 Run" : "Execution uses native Orca Run"} <code>{detail.draft.orca_run_id}</code>
+                  </p>
+                )}
                 {detail.aggregate_source && (
                   <div className={`mt-3 space-y-2 ${secondary}`}>
                     <a className={link} href={detail.aggregate_source.issue_url} target="_blank" rel="noreferrer">

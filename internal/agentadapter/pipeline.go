@@ -91,12 +91,25 @@ func (pipeline Pipeline) Execute(ctx context.Context, jobID string, submission S
 	if !validAggregateSubmission(submission) || (submission.Task.Aggregate != nil && pipeline.Aggregate == nil) {
 		return ExecutionResult{}, &aggregateExecutionFailure{cause: fmt.Errorf("aggregate workspace binding or adapter is unavailable")}
 	}
-	useOrca := submission.Task.Aggregate == nil && submission.Task.OriginKind != "campaign" && pipeline.OrcaHandoff.Includes(orcaRepository(submission))
+	useOrca, err := pipeline.useOrcaExecution(submission)
+	if err != nil {
+		return ExecutionResult{}, err
+	}
 	if useOrca && (!submission.Limits.Workflow.Enabled || verificationProfile == nil) {
 		return ExecutionResult{}, fmt.Errorf("Orca handoff requires the approved repository verification workflow")
 	}
 	if submission.Limits.Workflow.Enabled && verificationProfile == nil {
 		return ExecutionResult{}, fmt.Errorf("complete workflow requires approved repository verification")
+	}
+	modelConfig := pipeline.CodeModelBroker
+	if pipeline.ExecutorKind == "claude" {
+		modelConfig = pipeline.ClaudeModelBroker
+	}
+	// Legacy, repository-wide manual handoffs may still opt into their old
+	// bounded repairs. An explicit governed Orca plan never uses that model.
+	canUseAdapterCode := !useOrca || submission.Task.WorkPlanOrca == nil && modelConfig.APIBaseURL != ""
+	if !useOrca && pipeline.DockerSandbox != nil && modelConfig.APIBaseURL == "" {
+		return ExecutionResult{}, fmt.Errorf("container coding requires its configured model broker")
 	}
 	deadline, err := time.Parse(time.RFC3339Nano, submission.Limits.DeadlineAt)
 	if err != nil || !deadline.After(time.Now()) {
@@ -145,11 +158,7 @@ func (pipeline Pipeline) Execute(ctx context.Context, jobID string, submission S
 	if err != nil {
 		return ExecutionResult{}, fmt.Errorf("capture isolated repository configuration: %w", err)
 	}
-	modelConfig := pipeline.CodeModelBroker
-	if pipeline.ExecutorKind == "claude" {
-		modelConfig = pipeline.ClaudeModelBroker
-	}
-	if modelConfig.APIBaseURL != "" && submission.Task.Aggregate == nil {
+	if canUseAdapterCode && modelConfig.APIBaseURL != "" && submission.Task.Aggregate == nil {
 		if pipeline.DockerSandbox != nil {
 			pipeline.jobModelBroker, err = startModelBrokerOn(ctx, modelConfig, "0.0.0.0:0", pipeline.DockerSandbox.AdapterHost)
 		} else {
@@ -211,9 +220,9 @@ func (pipeline Pipeline) Execute(ctx context.Context, jobID string, submission S
 	var verification *VerificationEvidence
 	if verificationProfile != nil {
 		verificationInput := submission
-		if group != nil {
-			// A single-repo repair would change the joint change set. The
-			// first grouped handoff either attests the entire set or stops.
+		if group != nil || !canUseAdapterCode {
+			// A grouped patch must be verified as a set. An Orca patch must
+			// not fall back to the adapter's local coding CLI for a repair.
 			verificationInput.Limits.Workflow.MaxRepairCycles = 0
 		}
 		verification, files, diffBytes, patchSHA256, err = pipeline.verifyAndRepair(ctx, workspace, verificationInput, *verificationProfile, gitConfig, files, diffBytes, patchSHA256)
@@ -441,12 +450,8 @@ func (pipeline Pipeline) valid() error {
 		}
 	}
 	if pipeline.DockerSandbox != nil {
-		selectedBroker := pipeline.CodeModelBroker
-		if pipeline.ExecutorKind == "claude" {
-			selectedBroker = pipeline.ClaudeModelBroker
-		}
-		if pipeline.ExecutorIdentityPool == nil || selectedBroker.APIBaseURL == "" {
-			return fmt.Errorf("container sandbox requires a leased executor identity and model broker")
+		if pipeline.ExecutorIdentityPool == nil {
+			return fmt.Errorf("container sandbox requires a leased executor identity")
 		}
 		if err := pipeline.DockerSandbox.valid(pipeline.WorkspaceRoot); err != nil {
 			return err

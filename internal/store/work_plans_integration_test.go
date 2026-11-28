@@ -17,6 +17,11 @@ import (
 )
 
 func TestWorkPlanCoordinatesNativeIssuesAndExactHeadAcceptance(t *testing.T) {
+	t.Run("existing adapter", func(t *testing.T) { testWorkPlanCoordinatesNativeIssues(t, "") })
+	t.Run("Orca governed Run", func(t *testing.T) { testWorkPlanCoordinatesNativeIssues(t, "run_work_plan_fixture") })
+}
+
+func testWorkPlanCoordinatesNativeIssues(t *testing.T, orcaRun string) {
 	ctx := context.Background()
 	s, err := Open(ctx, isolatedQueueDatabase(t))
 	if err != nil {
@@ -59,7 +64,7 @@ func TestWorkPlanCoordinatesNativeIssuesAndExactHeadAcceptance(t *testing.T) {
 			Description: "Add an example response and a regression fixture.", Scope: "Documentation and tests only", DependsOn: deps,
 			AcceptanceCriteria: []string{"Document the bounded response and validate its fixture"}}
 	}
-	input := domain.WorkPlanDraft{IdempotencyKey: uuid.New(), Title: "Document API response", Requirement: "Agree on a response and document how the client consumes it.", Concurrency: 1,
+	input := domain.WorkPlanDraft{IdempotencyKey: uuid.New(), Title: "Document API response", Requirement: "Agree on a response and document how the client consumes it.", Concurrency: 1, OrcaRunID: orcaRun,
 		Items: []domain.WorkPlanItemInput{node("contract", "team/contracts", left), node("consumer", "team/client", right, "contract"), node("docs", "group/documentation", third)}}
 	other := input
 	other.Items = []domain.WorkPlanItemInput{node("private", "other/private", foreign)}
@@ -208,6 +213,17 @@ func TestWorkPlanCoordinatesNativeIssuesAndExactHeadAcceptance(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		useOrca, err := s.RequiresOrcaAgentExecution(ctx, d.Task.ID)
+		if err != nil || useOrca != (orcaRun != "") {
+			t.Fatalf("incorrect readiness route for %s: %t %v", item.Provider, useOrca, err)
+		}
+		binding, err := s.loadWorkPlanOrcaBinding(ctx, d.Task)
+		if err != nil || (binding != nil) != useOrca {
+			t.Fatalf("incorrect Work Plan binding for %s: %+v %v", item.Provider, binding, err)
+		}
+		if useOrca && (binding.RunID != orcaRun || binding.PlanID != draft.ID || binding.ItemID != item.ID || binding.PlanSHA != draft.PlanSHA || binding.IssueURL != item.IssueURL) {
+			t.Fatalf("Orca approval or provider receipt was not preserved: %+v for %+v", binding, item)
+		}
 		return d.Task, domain.AgentTaskExecutionRequest{TaskID: d.Task.ID, TaskRevision: d.Task.Revision + 1, PlanID: plan.ID, PlanRevision: plan.Revision, PlanSHA256: plan.PlanSHA256}
 	}
 	root, request := prepare(state.Items[0])
@@ -292,6 +308,9 @@ func TestWorkPlanCoordinatesNativeIssuesAndExactHeadAcceptance(t *testing.T) {
 	want := []domain.WorkPlanPrerequisite{{ItemKey: "contract", Provider: domain.ProviderGitHub, Repository: "team/contracts", HeadSHA: head, RequestURL: draftURL}}
 	if err != nil || !slices.Equal(handoff.WorkPlanPrerequisites, want) {
 		t.Fatalf("exact-head dependency handoff = %+v, want %+v, err %v", handoff.WorkPlanPrerequisites, want, err)
+	}
+	if (handoff.WorkPlanOrca != nil) != (orcaRun != "") || handoff.WorkPlanOrca != nil && handoff.WorkPlanOrca.RunID != orcaRun {
+		t.Fatalf("approved Orca route missing from the attempt envelope: %+v", handoff.WorkPlanOrca)
 	}
 	startJob := fmt.Sprintf("fixture-%s", second.ID)
 	if err = s.AttachAgentTaskAdapterJob(ctx, second.ID, runner, startJob); err != nil {

@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"syscall"
 
 	"github.com/RainLib/open-review-platform/internal/orcaexec"
+	"github.com/google/uuid"
 )
 
 func main() {
@@ -26,10 +28,10 @@ func main() {
 
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: openreview-orca start|status|recover|import --attempt-dir DIR [options]")
+		return fmt.Errorf("usage: openreview-orca follow --handoff-root DIR --routes FILE --plan ID --run ID --from HANDLE; or start|status|recover|import --attempt-dir DIR [options]")
 	}
 	action := args[0]
-	if action != "start" && action != "status" && action != "recover" && action != "import" {
+	if action != "start" && action != "status" && action != "recover" && action != "import" && action != "follow" {
 		return fmt.Errorf("unknown openreview-orca action")
 	}
 	flags := flag.NewFlagSet(action, flag.ContinueOnError)
@@ -42,7 +44,10 @@ func run(ctx context.Context, args []string) error {
 		}
 	}
 	orca := flags.String("orca", binary, "Installed, version-matched Orca CLI")
+	environment := flags.String("environment", "local", "Local or operator's saved paired Orca environment")
 	var value string
+	var follow orcaexec.FollowOptions
+	var planID string
 	switch action {
 	case "start":
 		flags.StringVar(&value, "routes", "", "Operator-owned exact repository-to-Orca mapping")
@@ -50,19 +55,36 @@ func run(ctx context.Context, args []string) error {
 		flags.StringVar(&value, "dispatch", "", "Original Dispatch ID confirmed in the retained Orca Run")
 	case "import":
 		flags.StringVar(&value, "patch", "", "Git diff exported from the exact Orca worktree and frozen base")
+	case "follow":
+		flags.StringVar(&follow.Root, "handoff-root", "", "Absolute private adapter exchange, never mounted into agent workspaces")
+		flags.StringVar(&follow.Routes, "routes", "", "Operator-owned exact repository-to-Orca mapping")
+		flags.StringVar(&planID, "plan", "", "Stored Work Plan UUID")
+		flags.StringVar(&follow.Run, "run", "", "Exact Orca Run in the approved draft")
+		flags.StringVar(&follow.From, "from", os.Getenv("ORCA_TERMINAL_HANDLE"), "Native Run coordinator handle")
+		flags.BoolVar(&follow.Once, "once", false, "Process currently active tickets and exit")
 	}
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
 	}
-	if *dir == "" || flags.NArg() != 0 || (action != "status" && value == "") {
+	if flags.NArg() != 0 || action != "follow" && (*dir == "" || action != "status" && value == "") {
 		return fmt.Errorf("attempt directory and action-specific option are required")
 	}
-	client, err := orcaexec.NewClient(*orca)
+	client, err := orcaexec.NewClientForEnvironment(*orca, *environment)
 	if err != nil {
 		return err
 	}
 	out := json.NewEncoder(os.Stdout)
 	switch action {
+	case "follow":
+		follow.Plan, err = uuid.Parse(planID)
+		if err != nil {
+			return fmt.Errorf("a Work Plan UUID is required")
+		}
+		err = client.Follow(ctx, follow, func(event orcaexec.FollowEvent) error { return out.Encode(event) })
+		if errors.Is(err, context.Canceled) {
+			return nil
+		}
+		return err
 	case "start":
 		receipt, err := client.Start(ctx, *dir, value)
 		if err != nil {

@@ -1,0 +1,19 @@
+# Opt-in development handoff. This exchange belongs to the adapter and a
+# trusted Orca client, never to the Linux Orca runtime or an agent sandbox.
+services:
+  agent-task-adapter:
+    environment:
+      AGENT_ADAPTER_ORCA_HANDOFF_DIR: /orca-handoff
+      AGENT_ADAPTER_ORCA_REPOSITORIES_FILE: /etc/openreview/orca-repositories.json
+    volumes:
+      - type: bind
+        source: ${AGENT_ADAPTER_ORCA_HANDOFF_HOST_PATH:?Set the trusted private Orca exchange directory}
+        target: /orca-handoff
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${AGENT_ADAPTER_ORCA_REPOSITORIES_HOST_PATH:?Set the exact Orca repository allowlist JSON path}
+        target: /etc/openreview/orca-repositories.json
+        read_only: true
+        bind:
+          create_host_path: false

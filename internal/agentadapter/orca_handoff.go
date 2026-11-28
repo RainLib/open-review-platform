@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/RainLib/open-review-platform/internal/domain"
 	"github.com/RainLib/open-review-platform/internal/orcaexec"
 )
 
@@ -21,6 +22,30 @@ func orcaRepository(submission Submission) orcaexec.Repository {
 	return orcaexec.Repository{Provider: submission.Task.Provider, APIBase: submission.Task.APIBaseURL, Name: submission.Task.Repository}
 }
 
+func validOrcaSubmission(s Submission) bool {
+	b := s.Task.WorkPlanOrca
+	return b == nil || s.Task.Aggregate == nil && s.Task.Campaign == nil && s.Limits.Workflow.Enabled &&
+		(s.Task.OriginKind == "issue" && b.IssueNumber == s.Task.OriginNumber || s.Task.OriginKind == "pull_request") &&
+		b.ValidFor(domain.AggregateRepository{Provider: s.Task.Provider, APIBaseURL: s.Task.APIBaseURL, Repository: s.Task.Repository})
+}
+
+func (pipeline Pipeline) useOrcaExecution(s Submission) (bool, error) {
+	configured := pipeline.OrcaHandoff.Includes(orcaRepository(s))
+	if !validOrcaSubmission(s) || s.Task.WorkPlanOrca != nil && !configured {
+		return false, &orcaHandoffFailure{cause: fmt.Errorf("approved Orca plan has no matching configured route")}
+	}
+	return configured && s.Task.Aggregate == nil && s.Task.OriginKind != "campaign", nil
+}
+
+// Orca owns the model and its login. This probe checks only the exchange and
+// independent verifier, not the adapter's unrelated local coding model.
+func (pipeline Pipeline) CheckOrcaExecutionReady(ctx context.Context) error {
+	if pipeline.OrcaHandoff == nil || pipeline.DockerSandbox == nil || pipeline.VerificationProfileFile == "" {
+		return fmt.Errorf("Orca exchange and fixed verifier are required")
+	}
+	return pipeline.CheckSandboxReady(ctx)
+}
+
 func (pipeline Pipeline) importOrcaCandidate(ctx context.Context, workspace string, submission Submission, deadline time.Time) error {
 	ticket := orcaexec.Ticket{
 		Repository: orcaRepository(submission), AttemptID: submission.AttemptID,
@@ -28,6 +53,7 @@ func (pipeline Pipeline) importOrcaCandidate(ctx context.Context, workspace stri
 		BaseRef: submission.Task.SourceBaseRef, BaseSHA: strings.ToLower(submission.Task.SourceBaseSHA),
 		PlanSHA: strings.ToLower(submission.Plan.SHA256), Plan: submission.Plan.Summary,
 		Agent: submission.Task.ExecutorProfile, Deadline: deadline.UTC(),
+		WorkPlan: submission.Task.WorkPlanOrca, Prerequisites: submission.Task.WorkPlanPrerequisites,
 	}
 	patch, err := pipeline.OrcaHandoff.AwaitPatch(ctx, ticket)
 	if err != nil {

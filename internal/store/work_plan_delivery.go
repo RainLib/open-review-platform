@@ -204,6 +204,41 @@ const workPlanExecutionJoin = `FROM work_plan_items i JOIN work_plans p ON p.id=
 	JOIN agent_tasks root ON root.id=i.agent_task_id AND root.tenant_id=p.tenant_id
 	WHERE root.tenant_id=$1 AND root.execution_branch=$2`
 
+// Read before the adapter readiness probe so an Orca task never probes the
+// adapter's unrelated coding model. Start still revalidates the frozen attempt.
+func (s *PostgresStore) RequiresOrcaAgentExecution(ctx context.Context, taskID uuid.UUID) (bool, error) {
+	var useOrca bool
+	err := s.pool.QueryRow(ctx, `SELECT EXISTS(
+		SELECT 1 FROM agent_tasks task JOIN agent_tasks root ON root.tenant_id=task.tenant_id AND root.execution_branch=task.execution_branch
+		JOIN work_plan_items i ON i.agent_task_id=root.id JOIN work_plans p ON p.id=i.plan_id AND p.tenant_id=task.tenant_id
+		WHERE task.id=$1 AND COALESCE(p.draft->>'orca_run_id','')<>'')`, taskID).Scan(&useOrca)
+	return useOrca, err
+}
+
+func (s *PostgresStore) loadWorkPlanOrcaBinding(ctx context.Context, task domain.AgentTask) (*domain.WorkPlanOrcaBinding, error) {
+	var b domain.WorkPlanOrcaBinding
+	var approved bool
+	var repo domain.AggregateRepository
+	var issueURL string
+	err := s.pool.QueryRow(ctx, `SELECT p.id,p.plan_sha256,i.id,i.item_key,p.draft->>'orca_run_id',
+		COALESCE(i.issue_number,0),i.issue_url,i.provider,i.api_base_url,i.repository,p.state='approved' `+
+		workPlanExecutionJoin+` AND COALESCE(p.draft->>'orca_run_id','')<>''`, task.TenantID, task.ExecutionBranch).
+		Scan(&b.PlanID, &b.PlanSHA, &b.ItemID, &b.ItemKey, &b.RunID, &b.IssueNumber, &issueURL, &repo.Provider, &repo.APIBaseURL, &repo.Repository, &approved)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("load approved Orca work plan: %w", err)
+	}
+	b.IssueURL = repo.NativeIssueURL(b.IssueNumber)
+	_, validURL := workPlanProviderReceipt(repo.Provider, repo.APIBaseURL, repo.Repository, strconv.Itoa(b.IssueNumber), issueURL)
+	if !approved || !validURL || repo.Provider != task.Provider || repo.APIBaseURL != task.APIBaseURL || repo.Repository != task.Repository ||
+		(task.OriginKind == "issue" && task.OriginNumber != b.IssueNumber) || !b.ValidFor(repo) {
+		return nil, ErrInvalidAgentTask
+	}
+	return &b, nil
+}
+
 func workPlanExecutionAllowedTx(ctx context.Context, tx pgx.Tx, task domain.AgentTask) (bool, error) {
 	var planID, itemID uuid.UUID
 	var limit int

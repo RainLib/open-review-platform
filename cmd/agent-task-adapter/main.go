@@ -151,7 +151,7 @@ func main() {
 		log.Fatal(err)
 	}
 	if pipeline.ExecutorKind == "codex" {
-		if pipeline.CodeModelBroker.APIBaseURL == "" {
+		if pipeline.CodeModelBroker.APIBaseURL == "" && pipeline.OrcaHandoff == nil {
 			log.Fatal("Codex executor requires a job-scoped model broker; configure AGENT_ADAPTER_CODEX_MODEL_API_BASE_URL, AGENT_ADAPTER_CODEX_MODEL_API_KEY and AGENT_ADAPTER_CODEX_MODEL")
 		}
 		if pipeline.DockerSandbox != nil {
@@ -160,7 +160,7 @@ func main() {
 			pipeline.CodexBinary = executorBinary
 		}
 	} else if pipeline.ExecutorKind == "claude" {
-		if pipeline.ClaudeModelBroker.APIBaseURL == "" {
+		if pipeline.ClaudeModelBroker.APIBaseURL == "" && pipeline.OrcaHandoff == nil {
 			log.Fatal("Claude executor requires a job-scoped Anthropic Messages broker; configure AGENT_ADAPTER_CLAUDE_MODEL_API_BASE_URL, AGENT_ADAPTER_CLAUDE_MODEL_API_KEY and AGENT_ADAPTER_CLAUDE_MODEL")
 		}
 		if pipeline.DockerSandbox == nil {

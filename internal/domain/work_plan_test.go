@@ -21,6 +21,21 @@ func TestWorkPlanDAGAndFrozenIssueCriteria(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	orca := d
+	orca.OrcaRunID = "run_approved"
+	bound, err := domain.NormalizeWorkPlan(orca)
+	if err != nil || bound.SHA256() == normal.SHA256() {
+		t.Fatal("the Orca Run is not part of the approved draft digest")
+	}
+	orca.OrcaRunID = "orca://pair?unsafe"
+	if _, err := domain.NormalizeWorkPlan(orca); err == nil {
+		t.Fatal("an environment selector or pairing code was accepted as a Run ID")
+	}
+	orca.OrcaRunID = "run_approved"
+	orca.Aggregate = &domain.WorkPlanAggregateInput{AnalysisID: uuid.New(), Revision: 1}
+	if _, err := domain.NormalizeWorkPlan(orca); err == nil {
+		t.Fatal("Orca per-repository execution was combined with the shared CLI mode")
+	}
 	if !slices.Equal(normal.Items[0].DependsOn, []string{"alpha", "beta"}) || !slices.Equal(d.Items[0].DependsOn, []string{"beta", "alpha"}) {
 		t.Fatalf("unexpected normalized graph: %+v", normal)
 	}

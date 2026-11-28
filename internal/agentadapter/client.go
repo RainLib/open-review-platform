@@ -35,6 +35,7 @@ type Submission struct {
 		SourceBaseSHA         string                           `json:"source_base_sha"`
 		BranchName            string                           `json:"branch_name"`
 		Aggregate             *domain.AgentAggregateBinding    `json:"aggregate,omitempty"`
+		WorkPlanOrca          *domain.WorkPlanOrcaBinding      `json:"work_plan_orca,omitempty"`
 		WorkPlanPrerequisites []domain.WorkPlanPrerequisite    `json:"work_plan_prerequisites,omitempty"`
 		Campaign              *domain.AgentCampaignBinding     `json:"campaign,omitempty"`
 		Feedback              *domain.AgentTaskFeedbackBinding `json:"feedback,omitempty"`
@@ -91,6 +92,10 @@ func (client *Client) CheckExecutionReady(ctx context.Context) error {
 	return client.probePath(ctx, "/v1/open-review/readiness")
 }
 
+func (client *Client) CheckOrcaExecutionReady(ctx context.Context) error {
+	return client.probePath(ctx, "/v1/open-review/readiness/orca")
+}
+
 func (client *Client) probePath(ctx context.Context, path string) error {
 	if client == nil {
 		return fmt.Errorf("agent adapter client is not configured")
@@ -135,6 +140,7 @@ func (client *Client) Submit(ctx context.Context, target domain.AgentTaskAttempt
 	requestBody.Task.Campaign = target.Campaign
 	requestBody.Task.WorkPlanPrerequisites = target.WorkPlanPrerequisites
 	requestBody.Task.Aggregate = target.Aggregate
+	requestBody.Task.WorkPlanOrca = target.WorkPlanOrca
 	requestBody.Plan.AcceptanceCriteria = target.Plan.Sections.AcceptanceCriteria
 	requestBody.Plan.Revision = target.Plan.Revision
 	requestBody.Plan.SHA256 = target.Plan.PlanSHA256
@@ -145,7 +151,7 @@ func (client *Client) Submit(ctx context.Context, target domain.AgentTaskAttempt
 	if target.Attempt.DeadlineAt != nil {
 		requestBody.Limits.DeadlineAt = target.Attempt.DeadlineAt.UTC().Format(time.RFC3339Nano)
 	}
-	if !validAggregateSubmission(requestBody) || !domain.ValidWorkPlanPrerequisites(target.WorkPlanPrerequisites) || target.Task.InstallationID == uuid.Nil || (requestBody.Task.ExecutorProfile != "codex" && requestBody.Task.ExecutorProfile != "claude") || requestBody.Limits.MaxAttempts < 1 || requestBody.Limits.MaxExecutionSeconds < 60 || requestBody.Limits.DeadlineAt == "" || (target.Task.OriginKind == "pull_request" && (target.Feedback == nil || !target.Feedback.ExecutionValid())) || (target.Task.OriginKind == "issue" && target.Feedback != nil) || (target.Task.OriginKind != "issue" && target.Task.OriginKind != "pull_request" && target.Task.OriginKind != "campaign") || (target.Task.OriginKind == "campaign" && (target.Campaign == nil || !target.Campaign.Valid() || target.Task.OriginRevision != target.Campaign.OriginRevision())) {
+	if !validAggregateSubmission(requestBody) || !validOrcaSubmission(requestBody) || !domain.ValidWorkPlanPrerequisites(target.WorkPlanPrerequisites) || target.Task.InstallationID == uuid.Nil || (requestBody.Task.ExecutorProfile != "codex" && requestBody.Task.ExecutorProfile != "claude") || requestBody.Limits.MaxAttempts < 1 || requestBody.Limits.MaxExecutionSeconds < 60 || requestBody.Limits.DeadlineAt == "" || (target.Task.OriginKind == "pull_request" && (target.Feedback == nil || !target.Feedback.ExecutionValid())) || (target.Task.OriginKind == "issue" && target.Feedback != nil) || (target.Task.OriginKind != "issue" && target.Task.OriginKind != "pull_request" && target.Task.OriginKind != "campaign") || (target.Task.OriginKind == "campaign" && (target.Campaign == nil || !target.Campaign.Valid() || target.Task.OriginRevision != target.Campaign.OriginRevision())) {
 		return "", fmt.Errorf("agent task execution envelope is invalid")
 	}
 	body, err := json.Marshal(requestBody)

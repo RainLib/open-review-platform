@@ -27,6 +27,10 @@ first=$(compose ps -q runtime)
 image=$(docker inspect -f '{{.Image}}' "$first")
 docker cp "$root/smoke" "$first:/tmp/orca-smoke"
 docker exec "$first" sh /tmp/orca-smoke/runtime.sh
+arch=$(docker image inspect "$image" --format '{{.Architecture}}')
+(cd "$root/../.." && CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go test -c -o "$fixtures/orca-work-plan.test" ./internal/orcaexec)
+docker cp "$fixtures/orca-work-plan.test" "$first:/tmp/orca-work-plan.test"
+docker exec -e OPENREVIEW_DISPOSABLE_ORCA_FIXTURE=true "$first" /tmp/orca-work-plan.test -test.run '^TestNativeGovernedWorkPlanFollow$' -test.v
 docker run -d --init --network none --name "$second" "$image" >/dev/null
 docker exec "$second" timeout 20 sh -ec '
   until orca-ide status --environment local --json | jq -e ".result.runtime.state == \"ready\"" >/dev/null; do sleep 1; done

@@ -18,16 +18,39 @@ const WorkPlanIssueTopic = "work.plan.issue.create"
 const WorkPlanMarkerPrefix = "<!-- open-review-work-plan-item:"
 
 var workPlanKey = regexp.MustCompile("^[a-z][a-z0-9-]{0,39}$")
+var orcaRunID = regexp.MustCompile(`^run_[A-Za-z0-9_-]{1,128}$`)
+var workPlanDigest = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // WorkPlanDraft is planner output. Provider origins and credentials are resolved
 // server-side from the exact workspace installation and retained inventory.
 type WorkPlanDraft struct {
 	Aggregate      *WorkPlanAggregateInput `json:"aggregate,omitempty"`
+	OrcaRunID      string                  `json:"orca_run_id,omitempty"`
 	IdempotencyKey uuid.UUID               `json:"idempotency_key"`
 	Title          string                  `json:"title"`
 	Requirement    string                  `json:"requirement"`
 	Concurrency    int                     `json:"concurrency"`
 	Items          []WorkPlanItemInput     `json:"items"`
+}
+
+func ValidOrcaRunID(id string) bool { return orcaRunID.MatchString(id) }
+
+// WorkPlanOrcaBinding comes from the approved Work Plan ledger, not provider
+// text. It routes the approved attempt without carrying a host or a command.
+type WorkPlanOrcaBinding struct {
+	PlanID      uuid.UUID `json:"plan_id"`
+	PlanSHA     string    `json:"plan_sha256"`
+	ItemID      uuid.UUID `json:"item_id"`
+	ItemKey     string    `json:"item_key"`
+	RunID       string    `json:"run_id"`
+	IssueNumber int       `json:"issue_number"`
+	IssueURL    string    `json:"issue_url"`
+}
+
+func (b WorkPlanOrcaBinding) ValidFor(repository AggregateRepository) bool {
+	return b.PlanID != uuid.Nil && b.ItemID != uuid.Nil && workPlanDigest.MatchString(b.PlanSHA) &&
+		workPlanKey.MatchString(b.ItemKey) && ValidOrcaRunID(b.RunID) &&
+		b.IssueURL != "" && b.IssueURL == repository.NativeIssueURL(b.IssueNumber)
 }
 
 type WorkPlanItemInput struct {
@@ -98,6 +121,9 @@ func NormalizeWorkPlan(input WorkPlanDraft) (WorkPlanDraft, error) {
 	if input.IdempotencyKey == uuid.Nil || !workPlanText(input.Title, 3, 180, true) || !workPlanText(input.Requirement, 3, 6000, false) ||
 		input.Concurrency < 1 || input.Concurrency > 8 || len(input.Items) == 0 || len(input.Items) > 12 {
 		return WorkPlanDraft{}, fmt.Errorf("a draft needs a title, requirement, idempotency key, concurrency of 1–8 and 1–12 items")
+	}
+	if input.OrcaRunID != "" && (!ValidOrcaRunID(input.OrcaRunID) || input.Aggregate != nil) {
+		return WorkPlanDraft{}, fmt.Errorf("an Orca plan needs an exact Run ID and per-repository execution, not a shared aggregate workspace")
 	}
 	if input.Aggregate != nil {
 		if input.Aggregate.AnalysisID == uuid.Nil || input.Aggregate.Revision < 1 || len(input.Items) < 2 || len(input.Items) > MaxAggregateRepositories || input.Concurrency < len(input.Items) {

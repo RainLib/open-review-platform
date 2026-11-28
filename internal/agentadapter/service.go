@@ -368,6 +368,7 @@ func (service *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/open-review/health", service.probe)
 	mux.HandleFunc("POST /v1/open-review/readiness", service.probe)
+	mux.HandleFunc("POST /v1/open-review/readiness/orca", service.probe)
 	mux.HandleFunc("POST /v1/open-review/tasks", service.submit)
 	mux.HandleFunc("POST /v1/open-review/tasks/{jobID}/start", service.start)
 	mux.HandleFunc("POST /v1/open-review/tasks/{jobID}/cancel", service.cancel)
@@ -389,6 +390,15 @@ func (service *Service) probe(writer http.ResponseWriter, request *http.Request)
 	service.mu.Unlock()
 	if closed {
 		writeServiceError(writer, http.StatusServiceUnavailable, "adapter is shutting down")
+		return
+	}
+	if request.URL.Path == "/v1/open-review/readiness/orca" {
+		readiness, ok := service.executor.(interface{ CheckOrcaExecutionReady(context.Context) error })
+		if !ok || readiness.CheckOrcaExecutionReady(request.Context()) != nil {
+			writeServiceError(writer, http.StatusServiceUnavailable, "Orca handoff or its verifier is unavailable")
+			return
+		}
+		writer.WriteHeader(http.StatusNoContent)
 		return
 	}
 	service.readinessMu.Lock()
@@ -985,7 +995,7 @@ func (err callbackStatusError) Error() string {
 }
 
 func (service *Service) validSubmission(submission Submission) bool {
-	if !validAggregateSubmission(submission) || !domain.ValidWorkPlanPrerequisites(submission.Task.WorkPlanPrerequisites) {
+	if !validAggregateSubmission(submission) || !validOrcaSubmission(submission) || !domain.ValidWorkPlanPrerequisites(submission.Task.WorkPlanPrerequisites) {
 		return false
 	}
 	if !submission.Limits.Workflow.Valid() || (submission.Task.Campaign != nil && (!submission.Limits.Workflow.Enabled || !submission.Limits.Workflow.RequireCriterionEvidence)) {
