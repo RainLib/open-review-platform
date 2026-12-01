@@ -131,6 +131,8 @@ export const workflowCopy = {
   "Auto-plan, verify and repair, re-review, then human acceptance": "自动计划、验证与修复、再审，最后人工验收",
   "Require independent evidence for every acceptance criterion": "每项验收条件必须有独立证据",
   "The fixed verifier must report a passing result for each criterion. A general test-suite pass alone cannot satisfy this option.": "固定验证器必须逐项报告通过结果；仅有整体测试通过不能满足此要求。",
+  "Automatically merge verified low-risk changes": "自动合并已验证的低风险变更",
+  "Low-risk auto-merge requires criterion evidence and named independent CI checks.": "低风险自动合并需要逐项验收证据及指定名称的独立 CI 检查。",
   "Verification repair cycles": "验证修复轮数",
   "Total attempts across plans and feedback": "所有计划与反馈的执行次数上限",
   "Required independent CI checks, separated by commas": "必需的独立 CI 检查，以逗号分隔",

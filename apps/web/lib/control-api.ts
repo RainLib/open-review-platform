@@ -1446,6 +1446,7 @@ export type ProviderIssueAnalysisData = {
 };
 
 export type AgentWorkflowPolicy = {
+  auto_merge_low_risk?: boolean;
  require_criterion_evidence?: boolean;
   enabled: boolean;
   max_repair_cycles: number;

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/RainLib/open-review-platform/internal/domain"
@@ -50,7 +51,7 @@ func mergeTargetTx(ctx context.Context, tx pgx.Tx, taskID, attemptID, runID uuid
 		return nil, ErrConflict
 	}
 	var allowed bool
-	err = tx.QueryRow(ctx, `SELECT a.provider_state IN ('open','merged') AND a.provider_head_sha=a.head_sha AND a.provider_observed_at>now()-interval '2 minutes'
+	err = tx.QueryRow(ctx, `SELECT a.provider_state IN ('open','ready','merged') AND a.provider_head_sha=a.head_sha AND a.provider_observed_at>now()-interval '2 minutes'
  AND NOT EXISTS(SELECT 1 FROM agent_tasks n WHERE n.tenant_id=t.tenant_id AND n.execution_branch=t.execution_branch AND (n.created_at,n.id)>(t.created_at,t.id))
  AND NOT EXISTS(SELECT 1 FROM agent_task_attempts n WHERE n.task_id=t.id AND (n.created_at,n.id)>(att.created_at,att.id))
  FROM agent_task_acceptances a JOIN agent_tasks t ON t.id=a.task_id JOIN agent_task_attempts att ON att.id=a.attempt_id WHERE t.id=$1`, taskID).Scan(&allowed)
@@ -151,7 +152,7 @@ func (s *PostgresStore) ClaimAgentMerge(ctx context.Context, worker string) (*Ag
 	if err != nil {
 		return nil, err
 	}
-	_, err = tx.Exec(ctx, `UPDATE agent_merge_ledger SET state='needs_attention',worker_id=NULL,locked_until=NULL,updated_at=now() WHERE state IN ('ready','retry') AND attempts>=5 AND (locked_until IS NULL OR locked_until<now())`)
+	_, err = tx.Exec(ctx, `UPDATE agent_merge_ledger SET state='needs_attention',updated_at=now() WHERE state IN ('ready','retry') AND ((worker_id IS NOT NULL AND locked_until<now()) OR (attempts>=5 AND worker_id IS NULL))`)
 	if err != nil {
 		return nil, err
 	}
@@ -169,7 +170,7 @@ func (s *PostgresStore) ClaimAgentMerge(ctx context.Context, worker string) (*Ag
 		}
 		t, e := mergeTargetTx(ctx, tx, taskID, attemptID, runID)
 		if errors.Is(e, ErrConflict) || errors.Is(e, pgx.ErrNoRows) {
-			_, err = tx.Exec(ctx, `UPDATE agent_merge_ledger SET state='needs_attention',updated_at=now() WHERE attempt_id=$1`, attemptID)
+			_, err = tx.Exec(ctx, `UPDATE agent_merge_ledger SET available_at=now()+interval '1 minute',updated_at=now() WHERE attempt_id=$1`, attemptID)
 			if err != nil {
 				return nil, err
 			}
@@ -178,7 +179,16 @@ func (s *PostgresStore) ClaimAgentMerge(ctx context.Context, worker string) (*Ag
 		if e != nil {
 			return nil, e
 		}
-		_, err = tx.Exec(ctx, `UPDATE agent_merge_ledger SET worker_id=$2,locked_until=now()+interval '60 seconds',attempts=attempts+1,updated_at=now() WHERE attempt_id=$1`, attemptID, worker)
+		authority, _ := json.Marshal(mergeAuthority(*t))
+		tag, updateErr := tx.Exec(ctx, `UPDATE agent_merge_ledger SET worker_id=$2,locked_until=now()+interval '60 seconds',attempts=attempts+1,authorized_target=COALESCE(authorized_target,$3::jsonb),updated_at=now() WHERE attempt_id=$1 AND (authorized_target IS NULL OR authorized_target=$3::jsonb)`, attemptID, worker, authority)
+		err = updateErr
+		if err == nil && tag.RowsAffected() == 0 {
+			_, err = tx.Exec(ctx, `UPDATE agent_merge_ledger SET state='needs_attention',updated_at=now() WHERE attempt_id=$1`, attemptID)
+			if err != nil {
+				return nil, err
+			}
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -188,6 +198,22 @@ func (s *PostgresStore) ClaimAgentMerge(ctx context.Context, worker string) (*Ag
 		return t, nil
 	}
 }
+
+// Persist only public routing and immutable change identity, never credentials.
+type agentMergeAuthority struct {
+	JobID, TenantID, InstallationID                uuid.UUID
+	Provider                                       domain.Provider
+	APIBaseURL, Repository, InstallationExternalID string
+	ReviewNumber                                   int
+	HeadRef, BaseRef, BaseSHA, HeadSHA             string
+}
+
+func mergeAuthority(t AgentWorkflowTarget) agentMergeAuthority {
+	j := t.Job
+	return agentMergeAuthority{j.ID, j.TenantID, j.InstallationID, j.Provider, j.APIBaseURL, j.Repository, j.InstallationExternalID, j.ReviewNumber, j.HeadRef, j.BaseRef, j.BaseSHA, j.HeadSHA}
+}
+
+var mergeCommitSHA = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
 
 func sameAgentMergeTarget(t *AgentWorkflowTarget, target AgentWorkflowTarget) bool {
 	return target.RequireDraftOwnership && t.Job.ID == target.Job.ID && t.Job.HeadSHA == target.Job.HeadSHA && t.Job.BaseSHA == target.Job.BaseSHA && t.Job.HeadRef == target.Job.HeadRef && t.Job.BaseRef == target.Job.BaseRef && t.Job.ReviewNumber == target.Job.ReviewNumber && t.Job.TenantID == target.Job.TenantID && t.Job.TenantSlug == target.Job.TenantSlug && t.Job.InstallationExternalID == target.Job.InstallationExternalID && t.Job.CredentialRef == target.Job.CredentialRef && t.Job.InstallationID == target.Job.InstallationID && t.Job.Provider == target.Job.Provider && t.Job.APIBaseURL == target.Job.APIBaseURL && t.Job.Repository == target.Job.Repository
@@ -230,54 +256,58 @@ func (s *PostgresStore) FinishAgentMerge(ctx context.Context, worker string, tar
 	var runID uuid.UUID
 	var head string
 	var attempts int
+	var authorized agentMergeAuthority
 	var tenantID uuid.UUID
-	err = tx.QueryRow(ctx, `SELECT l.review_run_id,l.head_sha,l.attempts,t.tenant_id FROM agent_merge_ledger l JOIN agent_tasks t ON t.id=l.task_id WHERE l.task_id=$1 AND l.attempt_id=$2 AND l.worker_id=$3 AND l.locked_until>now() AND l.state IN ('ready','retry') FOR UPDATE OF l`, target.Task.ID, target.Attempt.ID, worker).Scan(&runID, &head, &attempts, &tenantID)
+	err = tx.QueryRow(ctx, `SELECT l.review_run_id,l.head_sha,l.attempts,t.tenant_id,l.authorized_target FROM agent_merge_ledger l JOIN agent_tasks t ON t.id=l.task_id WHERE l.task_id=$1 AND l.attempt_id=$2 AND l.worker_id=$3 AND (l.locked_until>now() OR $4='merged') AND (l.state IN ('ready','retry') OR (l.state='needs_attention' AND $4='merged')) FOR UPDATE OF l`, target.Task.ID, target.Attempt.ID, worker, state).Scan(&runID, &head, &attempts, &tenantID, &authorized)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrAgentTaskClaimLost
 	}
 	if err != nil {
 		return err
 	}
+	promoted := false
 	if state == "merged" {
-		if providerSHA != head || target.Job.HeadSHA != head {
+		if !mergeCommitSHA.MatchString(providerSHA) || target.Job.HeadSHA != head || !target.RequireDraftOwnership || authorized != mergeAuthority(target) {
 			return ErrConflict
 		}
 		t, e := mergeTargetTx(ctx, tx, target.Task.ID, target.Attempt.ID, runID)
-		if e != nil {
+		if e != nil && !errors.Is(e, ErrConflict) && !errors.Is(e, pgx.ErrNoRows) {
 			return e
 		}
-		if !sameAgentMergeTarget(t, target) {
-			return ErrConflict
-		}
-		_, proof, e := loadAgentCriterionEvidence(ctx, tx, t.Task.ID, t.Attempt.ID, head)
-		if e != nil {
-			return e
-		}
-		evidence := make([]string, 0, len(proof))
-		for _, criterion := range t.Acceptance.Criteria {
-			for _, p := range proof {
-				if p.Criterion == criterion {
-					evidence = append(evidence, p.Evidence)
+		// A confirmed provider merge is a fact even if authorization changed
+		// during the provider call. Preserve it but never promote acceptance.
+		if e == nil && sameAgentMergeTarget(t, target) {
+			_, proof, e := loadAgentCriterionEvidence(ctx, tx, t.Task.ID, t.Attempt.ID, head)
+			if e != nil {
+				return e
+			}
+			evidence := make([]string, 0, len(proof))
+			for _, criterion := range t.Acceptance.Criteria {
+				for _, p := range proof {
+					if p.Criterion == criterion {
+						evidence = append(evidence, p.Evidence)
+					}
 				}
 			}
-		}
-		raw, _ := json.Marshal(evidence)
-		_, err = tx.Exec(ctx, `UPDATE agent_task_acceptances SET state='accepted',decision='accepted',decision_reason='Verified low-risk merge',reason='Verified low-risk merge',decision_revision=revision+1,revision=revision+1,evidence=$2,decided_by='agent:low-risk-merge',decided_at=now(),updated_at=now() WHERE task_id=$1`, t.Task.ID, raw)
-		if err != nil {
-			return err
-		}
-		if err = queueAggregateStatusForTask(ctx, tx, t.Task, fmt.Sprintf("merged:%s:%s", t.Task.ID, head)); err != nil {
-			return err
+			raw, _ := json.Marshal(evidence)
+			_, err = tx.Exec(ctx, `UPDATE agent_task_acceptances SET state='accepted',decision='accepted',decision_reason='Verified low-risk merge',reason='Verified low-risk merge',decision_revision=revision+1,revision=revision+1,evidence=$2,decided_by='agent:low-risk-merge',decided_at=now(),updated_at=now() WHERE task_id=$1`, t.Task.ID, raw)
+			if err != nil {
+				return err
+			}
+			promoted = true
+			if err = queueAggregateStatusForTask(ctx, tx, t.Task, fmt.Sprintf("merged:%s:%s", t.Task.ID, head)); err != nil {
+				return err
+			}
 		}
 	}
 	if (state == "ready" || state == "retry") && attempts >= 5 {
 		state = "needs_attention"
 	}
-	_, err = tx.Exec(ctx, `UPDATE agent_merge_ledger SET state=$2,provider_sha=$3,worker_id=NULL,locked_until=NULL,available_at=now()+make_interval(secs=>LEAST(300,15*power(2,LEAST(attempts,4))::int)),updated_at=now() WHERE attempt_id=$1`, target.Attempt.ID, state, providerSHA)
+	_, err = tx.Exec(ctx, `UPDATE agent_merge_ledger SET state=$2,provider_sha=$3,worker_id=NULL,locked_until=NULL,attempts=CASE WHEN $2='ready' THEN GREATEST(0,attempts-1) ELSE attempts END,available_at=now()+make_interval(secs=>CASE WHEN $2='ready' THEN 60 ELSE LEAST(300,15*power(2,LEAST(attempts,4))::int) END),updated_at=now() WHERE attempt_id=$1`, target.Attempt.ID, state, providerSHA)
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO audit_events(tenant_id,actor_subject,action,target,metadata) VALUES($1,$2,'agent_task.merge_result',$3,jsonb_build_object('state',$4::text,'head_sha',$5::text,'provider_sha',$6::text))`, tenantID, "worker:"+worker, target.Task.ID.String(), state, head, providerSHA)
+	_, err = tx.Exec(ctx, `INSERT INTO audit_events(tenant_id,actor_subject,action,target,metadata) VALUES($1,$2,'agent_task.merge_result',$3,jsonb_build_object('state',$4::text,'head_sha',$5::text,'provider_sha',$6::text,'acceptance_promoted',$7::boolean))`, tenantID, "worker:"+worker, target.Task.ID.String(), state, head, providerSHA, promoted)
 	if err != nil {
 		return err
 	}

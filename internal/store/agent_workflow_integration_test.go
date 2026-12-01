@@ -19,7 +19,9 @@ func TestAgentWorkflowPlansDeliveryRereviewAndRequirementAcceptance(t *testing.T
 	for _, origin := range []string{"issue", "campaign"} {
 		t.Run("github/"+origin, func(t *testing.T) { agentWorkflowClosureFixture(t, origin, domain.ProviderGitHub) })
 	}
-	t.Run("github/merge", func(t *testing.T) { agentWorkflowClosureFixture(t, "merge", domain.ProviderGitHub) })
+	for _, mergeCase := range []string{"merge", "merge-revoked", "merge-human", "merge-expired"} {
+		t.Run("github/"+mergeCase, func(t *testing.T) { agentWorkflowClosureFixture(t, mergeCase, domain.ProviderGitHub) })
+	}
 	t.Run("gitlab/issue", func(t *testing.T) { agentWorkflowClosureFixture(t, "issue", domain.ProviderGitLab) })
 }
 func agentWorkflowClosureFixture(t *testing.T, origin string, provider domain.Provider) {
@@ -48,7 +50,7 @@ func agentWorkflowClosureFixture(t *testing.T, origin string, provider domain.Pr
 	exec(`INSERT INTO memberships(tenant_id,subject,role,active) VALUES($1,'owner','owner',true),($1,'reviewer','reviewer',true),($1,'campaign-author','admin',true)`, tenant)
 	exec(`INSERT INTO provider_installations(id,tenant_id,provider,external_id,repository_scope,api_base_url,credential_ref,verification_state) VALUES($1,$2,$3,$4,'team/repo',$5,'fixture','verified')`, installation, tenant, provider, installation.String(), apiBase)
 	workflow := domain.AgentWorkflowPolicy{Enabled: true, RequireCriterionEvidence: true, MaxRepairCycles: 2, MaxTaskAttempts: 3, RequiredChecks: []string{"CI / tests"}}
-	if origin == "merge" {
+	if strings.HasPrefix(origin, "merge") {
 		workflow.AutoMergeLowRisk = true
 		exec(`INSERT INTO provider_repository_inventory(installation_id,external_id,name) VALUES($1,'repo','team/repo')`, installation)
 	}
@@ -56,6 +58,12 @@ func agentWorkflowClosureFixture(t *testing.T, origin string, provider domain.Pr
 	policy, err := s.SaveAgentTaskPolicy(ctx, "owner", slug, policyInput)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if strings.HasPrefix(origin, "merge") {
+		stored, e := s.GetAgentTaskPolicy(ctx, "owner", slug, provider, apiBase, "team/repo")
+		if e != nil || !policy.Workflow.AutoMergeLowRisk || !stored.Workflow.AutoMergeLowRisk {
+			t.Fatalf("policy opt-in failed roundtrip: %+v %v", stored.Workflow, e)
+		}
 	}
 	issue := domain.AgentTaskIssueSnapshot{Title: "Fix bounded retry status in the worker", Body: "Observed behavior: final failures disappear. Expected behavior: retain the final failure and retry exactly twice.\n## Acceptance criteria\n- Retry exactly twice\n- Show the final failure"}
 	input := domain.AgentTaskInput{Provider: policyInput.Provider, APIBaseURL: policyInput.APIBaseURL, Repository: policyInput.Repository, OriginKind: "issue", OriginNumber: 18, Intent: "implement"}
@@ -87,7 +95,7 @@ func agentWorkflowClosureFixture(t *testing.T, origin string, provider domain.Pr
 	t.Cleanup(func() {
 		_, _ = s.pool.Exec(context.Background(), `UPDATE agent_task_acceptances SET state='superseded' WHERE task_id=$1`, task.ID)
 	})
-	if origin == "merge" && !task.Workflow.AutoMergeLowRisk {
+	if strings.HasPrefix(origin, "merge") && !task.Workflow.AutoMergeLowRisk {
 		t.Fatal("opt-in was not frozen")
 	}
 	if !task.Workflow.Enabled {
@@ -282,18 +290,27 @@ func agentWorkflowClosureFixture(t *testing.T, origin string, provider domain.Pr
 	if a.State != "awaiting_acceptance" || !a.CanDecide || acceptance("reviewer").CanDecide {
 		t.Fatalf("acceptance permissions/state: %+v", a)
 	}
-	if origin != "merge" {
+	if !strings.HasPrefix(origin, "merge") {
 		if _, e := s.ClaimAgentMerge(ctx, "merge-worker"); !errors.Is(e, ErrNoQueuedAgentTask) {
 			t.Fatalf("non-opt-in task eligible: %v", e)
 		}
 	}
-	if origin == "merge" {
+	if strings.HasPrefix(origin, "merge") {
 		exec(`INSERT INTO review_execution_plans(run_id,mode,selected_paths,deferred_files,static_impact_signals,file_scopes) VALUES($1,'standard','["internal/logic.go"]',0,'[]','[{"path":"internal/logic.go","selected":true,"score":45,"change_type":"modified","stats_known":true,"additions":2}]')`, runID)
 		if _, err = s.ClaimAgentMerge(ctx, "merge-worker"); !errors.Is(err, ErrNoQueuedAgentTask) {
 			t.Fatalf("revoked policy eligible: %v", err)
 		}
-		exec(`UPDATE agent_merge_ledger SET state='ready' WHERE attempt_id=$1`, attempt.ID)
+		exec(`UPDATE agent_merge_ledger SET state='ready',available_at=now()-interval '1 second' WHERE attempt_id=$1`, attempt.ID)
 		exec(`UPDATE agent_task_policies SET workflow=$2 WHERE id=$1`, policy.ID, workflow)
+		lease()
+		observe(event.HeadSHA, "ready")
+		exec(`UPDATE agent_task_acceptances SET provider_observed_at=now()-interval '3 minutes' WHERE task_id=$1`, task.ID)
+		if _, e := s.ClaimAgentMerge(ctx, "merge-worker"); !errors.Is(e, ErrNoQueuedAgentTask) {
+			t.Fatalf("stale observation claimed: %v", e)
+		}
+		lease()
+		observe(event.HeadSHA, "ready")
+		exec(`UPDATE agent_merge_ledger SET available_at=now()-interval '1 second' WHERE attempt_id=$1`, attempt.ID)
 		merge, e := s.ClaimAgentMerge(ctx, "merge-worker")
 		if e != nil {
 			t.Fatalf("claim: %v", e)
@@ -303,6 +320,21 @@ func agentWorkflowClosureFixture(t *testing.T, origin string, provider domain.Pr
 		}
 		if e = s.ValidateAgentMergeClaim(ctx, "merge-worker", *merge); e != nil {
 			t.Fatalf("validation: %v", e)
+		}
+		if e = s.FinishAgentMerge(ctx, "merge-worker", *merge, "ready", ""); e != nil {
+			t.Fatal(e)
+		}
+		var attempts int
+		if e = s.pool.QueryRow(ctx, `SELECT attempts FROM agent_merge_ledger WHERE attempt_id=$1`, attempt.ID).Scan(&attempts); e != nil || attempts != 0 {
+			t.Fatalf("pre-write lease not refunded: %d %v", attempts, e)
+		}
+		if _, e = s.ClaimAgentMerge(ctx, "merge-worker"); !errors.Is(e, ErrNoQueuedAgentTask) {
+			t.Fatalf("ready lacked backoff: %v", e)
+		}
+		exec(`UPDATE agent_merge_ledger SET available_at=now()-interval '1 second' WHERE attempt_id=$1`, attempt.ID)
+		merge, e = s.ClaimAgentMerge(ctx, "merge-worker")
+		if e != nil {
+			t.Fatal(e)
 		}
 		exec(`UPDATE agent_task_policies SET workflow=$2 WHERE id=$1`, policy.ID, disabled)
 		if e = s.ValidateAgentMergeClaim(ctx, "merge-worker", *merge); !errors.Is(e, ErrConflict) {
@@ -319,10 +351,48 @@ func agentWorkflowClosureFixture(t *testing.T, origin string, provider domain.Pr
 			t.Fatalf("returned work allowed: %v", e)
 		}
 		exec(`UPDATE agent_task_acceptances SET decision='' WHERE task_id=$1`, task.ID)
+		newer := uuid.New()
+		exec(`INSERT INTO agent_tasks(id,tenant_id,installation_id,provider,api_base_url,repository,origin_kind,origin_number,origin_revision,intent,requested_by,execution_branch,parent_task_id,created_at)
+        SELECT $2,tenant_id,installation_id,provider,api_base_url,repository,origin_kind,origin_number,origin_revision||'-newer',intent,requested_by,execution_branch,id,now()+interval '1 second' FROM agent_tasks WHERE id=$1`, task.ID, newer)
+		if e = s.ValidateAgentMergeClaim(ctx, "merge-worker", *merge); !errors.Is(e, ErrConflict) {
+			t.Fatalf("newer remediation allowed: %v", e)
+		}
+		exec(`DELETE FROM agent_tasks WHERE id=$1`, newer)
+		if origin == "merge-revoked" || origin == "merge-human" || origin == "merge-expired" {
+			if origin == "merge-revoked" {
+				exec(`UPDATE agent_task_policies SET workflow=$2 WHERE id=$1`, policy.ID, disabled)
+			} else if origin == "merge-human" {
+				exec(`UPDATE agent_task_acceptances SET decision='changes_requested',state='changes_requested' WHERE task_id=$1`, task.ID)
+			} else {
+				exec(`UPDATE agent_merge_ledger SET locked_until=now()-interval '1 second' WHERE attempt_id=$1`, attempt.ID)
+				if _, e = s.ClaimAgentMerge(ctx, "other-worker"); !errors.Is(e, ErrNoQueuedAgentTask) {
+					t.Fatalf("expired lease reissued: %v", e)
+				}
+				exec(`UPDATE agent_task_policies SET workflow=$2 WHERE id=$1`, policy.ID, disabled)
+			}
+			mergeSHA := strings.Repeat("f", 40)
+			if e = s.FinishAgentMerge(ctx, "merge-worker", *merge, "merged", mergeSHA); e != nil {
+				t.Fatalf("journal confirmed merge: %v", e)
+			}
+			var ledgerState, source, commit string
+			if e = s.pool.QueryRow(ctx, `SELECT state,head_sha,provider_sha FROM agent_merge_ledger WHERE attempt_id=$1`, attempt.ID).Scan(&ledgerState, &source, &commit); e != nil || ledgerState != "merged" || source != event.HeadSHA || commit != mergeSHA {
+				t.Fatalf("receipt: %s %s %s %v", ledgerState, source, commit, e)
+			}
+			if got := acceptance("owner"); got.Decision == "accepted" || got.State == "accepted" {
+				t.Fatalf("ineligible acceptance promoted: %+v", got)
+			}
+			if _, e = s.ClaimAgentMerge(ctx, "merge-worker"); !errors.Is(e, ErrNoQueuedAgentTask) {
+				t.Fatalf("confirmed merge replayed: %v", e)
+			}
+			return
+		}
 		wrong := *merge
 		wrong.Job.ReviewNumber++
 		if e = s.ValidateAgentMergeClaim(ctx, "merge-worker", wrong); !errors.Is(e, ErrConflict) {
 			t.Fatalf("same SHA different PR allowed: %v", e)
+		}
+		if e = s.FinishAgentMerge(ctx, "merge-worker", wrong, "merged", strings.Repeat("f", 40)); !errors.Is(e, ErrConflict) {
+			t.Fatalf("wrong target receipt allowed: %v", e)
 		}
 		exec(`UPDATE agent_task_acceptances SET provider_head_sha=$2 WHERE task_id=$1`, task.ID, strings.Repeat("c", 40))
 		if e = s.ValidateAgentMergeClaim(ctx, "merge-worker", *merge); !errors.Is(e, ErrConflict) {
@@ -340,12 +410,16 @@ func agentWorkflowClosureFixture(t *testing.T, origin string, provider domain.Pr
 		if e != nil {
 			t.Fatal(e)
 		}
-		if e = s.FinishAgentMerge(ctx, "merge-worker", *merge, "merged", strings.Repeat("f", 40)); !errors.Is(e, ErrConflict) {
+		if e = s.FinishAgentMerge(ctx, "merge-worker", *merge, "merged", "invalid"); !errors.Is(e, ErrConflict) {
 			t.Fatalf("wrong merge SHA accepted: %v", e)
 		}
 		exec(`UPDATE agent_task_acceptances SET provider_state='merged' WHERE task_id=$1`, task.ID)
-		if e = s.FinishAgentMerge(ctx, "merge-worker", *merge, "merged", event.HeadSHA); e != nil {
+		if e = s.FinishAgentMerge(ctx, "merge-worker", *merge, "merged", strings.Repeat("f", 40)); e != nil {
 			t.Fatal(e)
+		}
+		var source, providerCommit string
+		if e = s.pool.QueryRow(ctx, `SELECT head_sha,provider_sha FROM agent_merge_ledger WHERE attempt_id=$1`, attempt.ID).Scan(&source, &providerCommit); e != nil || source != event.HeadSHA || providerCommit != strings.Repeat("f", 40) {
+			t.Fatalf("different merge SHA not retained: %s %s %v", source, providerCommit, e)
 		}
 		if got := acceptance("owner"); got.State != "accepted" || got.DecidedBy != "agent:low-risk-merge" {
 			t.Fatalf("merged acceptance: %+v", got)

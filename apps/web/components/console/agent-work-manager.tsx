@@ -250,6 +250,7 @@ function PolicyForm({
   const [maxAttempts, setMaxAttempts] = useState(1);
   const [workflowEnabled, setWorkflowEnabled] = useState(false);
  const [requireCriterionEvidence,setRequireCriterionEvidence]=useState(true);
+  const [autoMergeLowRisk, setAutoMergeLowRisk] = useState(false);
   const [repairCycles, setRepairCycles] = useState(2);
   const [taskAttempts, setTaskAttempts] = useState(3);
   const [requiredChecks, setRequiredChecks] = useState("");
@@ -326,6 +327,7 @@ function PolicyForm({
     setMaxAttempts(existing?.max_attempts ?? 1);
     setWorkflowEnabled(existing?.workflow?.enabled ?? false);
  setRequireCriterionEvidence(existing?.workflow ? existing.workflow.require_criterion_evidence===true : true);
+    setAutoMergeLowRisk(existing?.workflow?.auto_merge_low_risk === true);
     setRepairCycles(existing?.workflow?.max_repair_cycles ?? 2);
     setTaskAttempts(existing?.workflow?.max_task_attempts ?? 3);
     setRequiredChecks(existing?.workflow?.required_checks?.join(", ") ?? "");
@@ -387,6 +389,10 @@ function PolicyForm({
         setMessage(t("Wait for the exact repository policy revision before saving."));
         return;
       }
+      if (autoMergeLowRisk && workflowEnabled && mode === "manual" && (!requireCriterionEvidence || !requiredChecks.split(",").some(value => value.trim()))) {
+        setMessage(t("Low-risk auto-merge requires criterion evidence and named independent CI checks."));
+        return;
+      }
       try {
         const response = await fetch(
           `/api/tenants/${encodeURIComponent(org)}/agent-task-policies`,
@@ -398,7 +404,7 @@ function PolicyForm({
               api_base_url: baseURL,
               repository,
               mode,
-              workflow: workflowEnabled && mode === "manual" ? {enabled:true,require_criterion_evidence:requireCriterionEvidence,max_repair_cycles:repairCycles,max_task_attempts:taskAttempts,required_checks:requiredChecks.split(",").map(value=>value.trim()).filter(Boolean)} : {enabled:false,max_repair_cycles:0,max_task_attempts:0},
+              workflow: workflowEnabled && mode === "manual" ? {enabled:true,auto_merge_low_risk:autoMergeLowRisk,require_criterion_evidence:requireCriterionEvidence,max_repair_cycles:repairCycles,max_task_attempts:taskAttempts,required_checks:requiredChecks.split(",").map(value=>value.trim()).filter(Boolean)} : {enabled:false,max_repair_cycles:0,max_task_attempts:0},
 max_attempts: maxAttempts,
               max_execution_seconds: maxExecutionSeconds,
               max_feedback_cycles: mode === "manual" ? maxFeedbackCycles : 0,
@@ -505,11 +511,14 @@ max_attempts: maxAttempts,
         <legend className="px-1 text-sm font-semibold"><span className="flex items-center gap-2">{t("Task delivery workflow")}{workflowEnabled ? <HelpHint label={t("Task delivery workflow")}>{t("New tasks require a deployment-approved verification profile. Initial and repair plans still need owner/admin approval. Blocking findings, diagnosed code CI failures and owner acceptance feedback prepare repair tasks automatically. A blank CI list requires at least one independent check and all observed independent checks to pass. Existing task budgets stay frozen.")}</HelpHint> : null}</span></legend>
         <label className="flex items-center gap-3 text-sm"><input type="checkbox" checked={workflowEnabled} disabled={disabled || pending || mode !== "manual"} onChange={event=>setWorkflowEnabled(event.target.checked)} />{t("Auto-plan, verify and repair, re-review, then human acceptance")}</label>
         {workflowEnabled ? <>
-          <div className="flex items-center gap-2"><label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={requireCriterionEvidence} disabled={disabled || pending} onChange={event=>setRequireCriterionEvidence(event.target.checked)} />{t("Require independent evidence for every acceptance criterion")}</label><HelpHint label={t("Require independent evidence for every acceptance criterion")}>{t("The fixed verifier must report a passing result for each criterion. A general test-suite pass alone cannot satisfy this option.")}</HelpHint></div>
+          <div className="flex items-center gap-2"><label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={requireCriterionEvidence} disabled={disabled || pending} onChange={event=>{ setRequireCriterionEvidence(event.target.checked); if (!event.target.checked) setAutoMergeLowRisk(false); }} />{t("Require independent evidence for every acceptance criterion")}</label><HelpHint label={t("Require independent evidence for every acceptance criterion")}>{t("The fixed verifier must report a passing result for each criterion. A general test-suite pass alone cannot satisfy this option.")}</HelpHint></div>
           <label className="grid gap-1 text-xs">{t("Verification repair cycles")}<input className="luminous-focus h-10 rounded-lg border border-[var(--ls-line)] px-3" type="number" min={0} max={3} value={repairCycles} disabled={disabled || pending} onChange={event=>setRepairCycles(Number(event.target.value))} /></label>
           <label className="grid gap-1 text-xs">{t("Total attempts across plans and feedback")}<input className="luminous-focus h-10 rounded-lg border border-[var(--ls-line)] px-3" type="number" min={1} max={5} value={taskAttempts} disabled={disabled || pending} onChange={event=>setTaskAttempts(Number(event.target.value))} /></label>
-          <label className="grid gap-1 text-xs">{t("Required independent CI checks, separated by commas")}<input className="luminous-focus h-10 rounded-lg border border-[var(--ls-line)] px-3" value={requiredChecks} maxLength={1800} disabled={disabled || pending} onChange={event=>setRequiredChecks(event.target.value)} placeholder="CI / tests, CI / build" /></label>
+          <label className="grid gap-1 text-xs">{t("Required independent CI checks, separated by commas")}<input className="luminous-focus h-10 rounded-lg border border-[var(--ls-line)] px-3" value={requiredChecks} maxLength={1800} disabled={disabled || pending} onChange={event=>{ setRequiredChecks(event.target.value); if (!event.target.value.split(",").some(value => value.trim())) setAutoMergeLowRisk(false); }} placeholder="CI / tests, CI / build" /></label>
+
         </> : null}
+          <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={autoMergeLowRisk && workflowEnabled && mode === "manual"} disabled={disabled || pending || !workflowEnabled || mode !== "manual" || !requireCriterionEvidence || !requiredChecks.split(",").some(value => value.trim())} onChange={event=>setAutoMergeLowRisk(event.target.checked)} />{t("Automatically merge verified low-risk changes")}</label>
+          <p className="text-xs text-[var(--ls-text-secondary)]">{t("Low-risk auto-merge requires criterion evidence and named independent CI checks.")}</p>
       </fieldset>
       <select
         aria-label={t("Agent executor profile")}
