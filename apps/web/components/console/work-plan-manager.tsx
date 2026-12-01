@@ -1,13 +1,14 @@
 "use client";
 
 import Link from "next/link";
-import { ExternalLink, ListTree, Plus, RefreshCw } from "lucide-react";
+import { ExternalLink, Plus, RefreshCw } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
 
 import type { ProviderInstallation } from "@/lib/control-api";
 import type { CampaignRepository } from "@/lib/agent-campaign";
 import { workPlanNextAction, workPlanStage, type BoardStage } from "@/lib/work-plan-board";
 import { useUiLanguage, useWorkflowStatus } from "./ui-language-context";
+import styles from "./work-plan-manager.module.css";
 
 type Installation = Pick<ProviderInstallation, "id" | "provider" | "repository_scope">;
 type Summary = { id: string; title: string; state: "draft" | "approved"; revision: number };
@@ -184,14 +185,11 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
 
   return (
     <div className="space-y-5">
-      <header className="flex flex-wrap items-start justify-between gap-4">
-        <div>
-          <h1 className="flex items-center gap-2 text-2xl font-semibold"><ListTree className="size-5" aria-hidden="true" />{zh ? "跨仓工作计划" : "Cross-repository work plans"}</h1>
-          <p className={`mt-2 max-w-3xl ${secondary}`}>{zh ? "导入拆单 Bot 的计划，审阅每个仓库的交付范围与依赖。批准后发单，上游验收后才启动依赖任务。" : "Import a planner draft and review delivery scope and dependencies by repository. Approval publishes Issues. Accepted prerequisites release dependent work."}</p>
-        </div>
-        <div className="flex flex-wrap gap-2">
-          <button className={button} disabled={busy || loading || dirty} onClick={() => void perform(refresh)}><RefreshCw className="size-4" aria-hidden="true" />{zh ? "刷新状态" : "Refresh status"}</button>
-          {canDraft && <button className={button} disabled={busy || loading || dirty} onClick={() => { setError(""); setDetail(undefined); setRaw(draftTemplate()); }}><Plus className="size-4" aria-hidden="true" />{zh ? "导入 Bot 草稿" : "Import planner draft"}</button>}
+      <header className="flex flex-wrap items-center justify-between gap-4">
+        <h1 className="text-2xl font-semibold tracking-tight">{zh ? "交付看板" : "Delivery board"}</h1>
+        <div className="flex flex-wrap items-center gap-2">
+          <button className={`${button} size-10 px-0`} aria-label={zh ? "刷新状态" : "Refresh status"} title={zh ? "刷新状态" : "Refresh status"} disabled={busy || loading || dirty} onClick={() => void perform(refresh)}><RefreshCw className="size-4" aria-hidden="true" /></button>
+          {canDraft && <button className={`${button} bg-[var(--ls-accent)] text-white`} disabled={busy || loading || dirty} onClick={() => { setError(""); setDetail(undefined); setRaw(draftTemplate()); }}><Plus className="size-4" aria-hidden="true" />{zh ? "导入 Bot 草稿" : "Import planner draft"}</button>}
         </div>
       </header>
 
@@ -214,19 +212,16 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
       {error && <p role="alert" className="rounded-lg border border-red-500/30 bg-red-500/5 p-3 text-sm">{error}</p>}
 
       <div className="space-y-4">
-        <aside className={panel} aria-label={zh ? "工作计划列表" : "Work plan list"}>
-          <h2 className="mb-3 font-semibold">{zh ? "工作计划" : "Work plans"}</h2>
-          {loading ? <p className={secondary}>{zh ? "加载中…" : "Loading…"}</p> : !listLoaded ? <p className={secondary}>{zh ? "无法加载计划，请刷新重试。" : "Could not load plans. Refresh to retry."}</p> : plans.length === 0 ? <p className={secondary}>{zh ? (canDraft ? "暂无计划。使用上方“导入 Bot 草稿”创建计划。" : "暂无计划。请联系管理员或审核员创建计划。") : (canDraft ? "No work plans yet. Use Import planner draft above to create one." : "No work plans yet. Ask an admin or reviewer to create one.")}</p> : (
-            <ul className="grid max-h-60 gap-2 overflow-y-auto sm:grid-cols-2 xl:grid-cols-3">{plans.map(plan => (
-              <li key={plan.id}>
-                <button className="luminous-focus block w-full break-words rounded-lg p-2 text-left text-sm hover:bg-[var(--ls-surface-muted)] aria-pressed:bg-[var(--ls-accent-soft)]" aria-pressed={detail?.id === plan.id}
-                  disabled={busy || dirty} onClick={() => void perform(async () => show(await api<Detail>(`${endpoint}/${plan.id}`)))}>
-                  <span className="block font-medium">{plan.title}</span><span className={secondary}>{planLabel[plan.state]} · r{plan.revision}</span>
-                </button>
-              </li>
-            ))}</ul>
+        <div className="flex flex-wrap items-center gap-3">
+          <label htmlFor="work-plan-select" className="text-sm font-medium">{zh ? "工作计划" : "Work plan"}</label>
+          {loading ? <p className={secondary}>{zh ? "加载中…" : "Loading…"}</p> : !listLoaded ? <p className={secondary}>{zh ? "无法加载计划，请刷新重试。" : "Could not load plans. Refresh to retry."}</p> : plans.length === 0 ? <p className={secondary}>{zh ? (canDraft ? "暂无计划。导入 Bot 草稿以创建计划。" : "暂无计划。请联系管理员或审核员创建计划。") : (canDraft ? "No work plans yet. Import a planner draft to create one." : "No work plans yet. Ask an admin or reviewer to create one.")}</p> : (
+            <select id="work-plan-select" aria-label={zh ? "选择工作计划" : "Select work plan"} className="luminous-focus max-w-full rounded-lg border border-[var(--ls-line)] bg-[var(--ls-surface)] px-3 py-2 text-sm" value={detail?.id ?? ""} disabled={busy || dirty} onChange={event => { const id = event.target.value; if (id) void perform(async () => show(await api<Detail>(`${endpoint}/${id}`))); }}>
+              {!detail && <option value="">{zh ? "选择工作计划" : "Select a work plan"}</option>}
+              {plans.map(plan => <option key={plan.id} value={plan.id}>{plan.title} · {planLabel[plan.state]} · r{plan.revision}</option>)}
+            </select>
           )}
-        </aside>
+          {detail && <a href="#work-plan-details" className={link}>{zh ? "计划详情与操作" : "Plan details and actions"}</a>}
+        </div>
 
         <div className="min-w-0 space-y-4">
           {detail && (() => {
@@ -237,33 +232,30 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
               { key: "acceptance", title: zh ? "待验收" : "Awaiting acceptance", color: "var(--ls-info)" },
               { key: "accepted", title: zh ? "已验收" : "Accepted", color: "var(--ls-success)" },
             ];
-            return <section className={panel} aria-labelledby="work-plan-board-title">
-              <div className="flex flex-wrap items-start justify-between gap-2">
-                <div><h2 id="work-plan-board-title" className="break-words text-lg font-semibold">{zh ? "工作看板" : "Work board"} · {detail.title}</h2>
-                  <p className={`mt-1 ${secondary}`}>{zh ? "按当前发单、执行和验收状态查看；验收仅以当前验收凭据为准。" : "Track current publication, execution and acceptance. Only current acceptance evidence marks work accepted."}</p></div>
-                <a href="#work-plan-details" className={link}>{zh ? "查看计划详情和操作" : "View plan details and actions"}</a>
-              </div>
-              <div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
+            return <section aria-label={zh ? "交付阶段" : "Delivery stages"}>
+              <div className={styles.board}>
                 {columns.map(column => {
                   const items = detail.items.filter(item => workPlanStage(item) === column.key);
-                  return <section key={column.key} className="min-w-0 rounded-lg border border-[var(--ls-line)] bg-[var(--ls-surface-muted)] p-3" aria-label={`${column.title} (${items.length})`}>
-                    <h3 className="flex items-center justify-between gap-2 text-sm font-semibold">
+                  return <section key={column.key} className={styles.stage} aria-label={`${column.title} (${items.length})`}>
+                    <h2 className="flex items-center justify-between gap-2 text-sm font-semibold">
                       <span className="flex items-center gap-2"><span aria-hidden="true" className="size-2 shrink-0 rounded-full" style={{ backgroundColor: column.color }} />{column.title}</span>
-                      <span aria-label={zh ? `${items.length} 项` : `${items.length} items`}>{items.length}</span>
-                    </h3>
-                    {items.length === 0 ? <p className={`mt-3 ${secondary}`}>{zh ? "此阶段暂无任务" : "No items in this stage"}</p> : <ul className="mt-3 space-y-2">{items.map(item => <li key={item.id} className="rounded-lg border border-[var(--ls-line)] bg-[var(--ls-surface)] p-3">
-                      <h4 className="break-words text-sm font-semibold">{item.node.title}</h4>
-                      <p className={`mt-1 break-all ${secondary}`}>{item.provider} / {item.node.repository}</p>
-                      <p className={`mt-1 break-words ${secondary}`}>{issueLabel[item.issue_state]}{item.agent_task_state ? ` · ${workflowStatus(item.agent_task_state)}` : ""}{item.acceptance_state ? ` · ${item.acceptance_state === "stale_acceptance" ? (zh ? "验收凭据需刷新" : "Acceptance evidence needs refresh") : workflowStatus(item.acceptance_state)}` : ""}</p>
-                      <p className={`mt-1 break-words ${secondary}`}>{zh ? "计划负责人" : "Planned assignee"} · {item.node.assignee_id ? `${item.provider === "github" ? "GitHub" : "GitLab"} ID ${item.node.assignee_id}` : (zh ? "未指派" : "Unassigned")}</p>
-                      <p className="mt-2 text-sm"><span className="font-medium">{zh ? "下一步：" : "Next: "}</span>{workPlanNextAction(item, detail.state, zh)}</p>
-                      <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1">
+                      <span className="text-[var(--ls-text-secondary)]" aria-label={zh ? `${items.length} 项` : `${items.length} items`}>{items.length}</span>
+                    </h2>
+                    <ul className="mt-4 space-y-3">{items.map(item => <li key={item.id} className={styles.card}>
+                      <h3 className="break-words text-sm font-semibold leading-5"><a className="luminous-focus rounded-sm" href={`#work-plan-item-${item.id}`}>{item.node.title}</a></h3>
+                      <p className="mt-3 break-words text-sm leading-5 text-[var(--ls-text-secondary)]">{workPlanNextAction(item, detail.state, zh)}</p>
+                      {item.blocked_by.length > 0 && !item.dependencies_ready && <p className="mt-2 break-words text-xs text-[var(--ls-warning)]">{zh ? "受阻于" : "Blocked by"} · {item.blocked_by.join(", ")}</p>}
+                      {item.error_code && <p className="mt-2 break-words text-xs text-[var(--ls-warning)]">{issueError[item.error_code] ?? item.error_code}</p>}
+                      <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--ls-text-secondary)]">
+                        {item.issue_url ? <a className={link} href={item.issue_url} target="_blank" rel="noreferrer">Issue #{item.issue_number}<ExternalLink className="size-3" aria-hidden="true" /></a> : <span>{issueLabel[item.issue_state]}</span>}
+                        <span className="break-all">{item.node.assignee_id ? `${item.provider === "github" ? "GitHub" : "GitLab"} ID ${item.node.assignee_id}` : (zh ? "未指派" : "Unassigned")}</span>
+                      </div>
+                      <div className={`${styles.actions} mt-3 flex flex-wrap gap-x-3 gap-y-1`}>
                         <a className={link} href={`#work-plan-item-${item.id}`}>{zh ? "详情" : "Details"}</a>
-                        {item.issue_url && <a className={link} href={item.issue_url} target="_blank" rel="noreferrer">Issue #{item.issue_number}<ExternalLink className="size-3" aria-hidden="true" /></a>}
                         {item.draft_url && <a className={link} href={item.draft_url} target="_blank" rel="noreferrer">Draft<ExternalLink className="size-3" aria-hidden="true" /></a>}
                         {item.agent_task_id && <Link className={link} href={`/${encodeURIComponent(org)}/agent-work?task=${encodeURIComponent(item.agent_task_id)}`}>{zh ? "Agent 任务" : "Agent work"}</Link>}
                       </div>
-                    </li>)}</ul>}
+                    </li>)}</ul>
                   </section>;
                 })}
               </div>
@@ -272,7 +264,9 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
           {!detail && raw === undefined && !loading && plans.length > 0 && <p className={panel}>{zh ? "选择工作计划以查看看板。" : "Select a work plan to view its board."}</p>}
 
           {raw !== undefined && (
-            <form className={`${panel} space-y-3`} onSubmit={save}>
+            <details className={panel} open={detail ? undefined : true}>
+            <summary className="cursor-pointer font-semibold">{detail ? (zh ? "编辑工作计划" : "Edit work plan") : (zh ? "导入计划草稿" : "Import plan draft")}</summary>
+            <form className="mt-4 space-y-3" onSubmit={save}>
               <div className="space-y-1">
                 <label htmlFor="work-plan-draft" className="block font-semibold">{detail ? zh ? "编辑工作计划" : "Edit draft" : zh ? "粘贴 Bot 输出的 JSON" : "Paste the planner's JSON"}</label>
                 <p className={secondary}>{zh ? "用 openreview-work-planner 生成草稿。需要指派员工时，在对应项的 assignee_id 填入目标平台的数字用户 ID（字符串）。保存后可预览，批准后发单。" : "Draft with openreview-work-planner. To assign an item, set assignee_id to the provider’s numeric user ID as a string. Save to preview and approve to publish."}</p>
@@ -302,6 +296,7 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
                 </details>
               )}
             </form>
+            </details>
           )}
 
           {detail && (
