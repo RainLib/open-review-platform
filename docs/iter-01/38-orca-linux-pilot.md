@@ -111,14 +111,15 @@ docker compose -p openreview-orca-toolchain -f deploy/orca/compose.yml exec runt
 
 ```sh
 orca plugin check deploy/orca/task-inbox
-orca plugin dev load deploy/orca/task-inbox
+orca plugin install deploy/orca/task-inbox --environment local
 ```
 
-Orca 会显示 trusted-worker 的权限和当前指纹。确认目录和权限后，按 CLI 打印的命令用该指纹加载，再用 `orca plugin open local.openreview-task-inbox` 打开面板。Linux 客户端将上述命令的 `orca` 换为 `orca-ide`。插件运行在客户端而非共享 server 上。
+Orca 会显示本地发布者、版本、trusted-worker 的权限和该版本的指纹。员工确认权限后，使用 CLI 打印的带指纹命令安装，再用 `orca plugin open local.openreview-task-inbox --environment local` 打开桌面右侧的面板。安装方式固定当前内容；插件开发者调试时可用 `orca plugin dev load` 监听源码变化。个人插件运行在员工桌面，Linux Server 通过已配对环境提供工作区。
 
 - GitHub 和 GitLab 主机默认分别是 `github.com` 与 `gitlab.com`，可改为已通过各自 CLI 登录的企业主机。每次刷新读取当前账号并且只保留确实指派给该账号的开放 Issue，单源显示最近的最多 30 项。不读取团队环境变量中的通用 token，不复制或留存个人凭据。
-- 打开时自动读取，可见时每分钟刷新，也可手动刷新。只保存主机和环境选择。不自动发单、回帖、审批或启动 Worker。
-- 「云端执行」以已配对的 Orca 环境 ID 或名称读取项目绑定和工作区摘要。没有配对时只读 `local`。每次只读所选环境，完整进度和人工接管仍在原生 Orca 界面。
+- 打开时自动读取，可见时每分钟刷新，也可手动刷新。选择 Issue 后才按它的完整原生 URL 查询关联 worktree。选择本机 `local` 或已配对的 Orca 环境，有多个匹配时由员工选择。没有匹配时，先在计划卡片或 Agent 任务中核对派发进度。
+- 点击打开工作区前，插件复核当前登录、Issue 指派和执行端的精确关联。变更账号、改派、环境离线或结果过期时，面板提示重新读取。原生回执反映目标执行端的处理结果。启动编码、审批和发布各有独立入口。
+- 「管理 · 环境总览」由使用者主动展开，读取所选环境的项目与工作区，供拥有该环境访问权的人查看。员工个人列表按 Provider 原生指派读取。面板只保存主机和环境选择。[企业试点入口与看板](41-employee-orca-workflow.md)
 
 ## 总 Issue 到独立复审
 
