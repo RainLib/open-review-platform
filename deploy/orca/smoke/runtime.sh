@@ -134,10 +134,42 @@ for repository in api web; do
   code="pilot-$repository-code"
   verify="pilot-$repository-review"
   base=$(git -C "$checkout" rev-parse HEAD)
-  printf '%s\n' "PILOT_CODE. Use the tracked pilot-check skill. Work only in this fixture. Issue: $issue." \
+  request=""
+  if [ "$repository" = api ]; then request="PILOT_ASK"; fi
+  printf '%s\n' "PILOT_CODE $request. Use the tracked pilot-check skill. Work only in this fixture. Issue: $issue." \
     'Placement: local Docker runtime (local), requested Linux verification.' > "$evidence/$code.txt"
-  start_task "$code" "$checkout" "$base" "$evidence/$code.txt" '[]'
+  if [ "$repository" = api ]; then
+    # A worker can ask while its launch is still being acknowledged.
+    start_task "$code" "$checkout" "$base" "$evidence/$code.txt" '[]' &
+    launch=$!
+    if ! timeout 20 sh -c 'until test -s "$1"; do sleep 0.2; done' _ "$evidence/pending-question.json"; then
+      cat "$evidence/code.jsonl" >&2 || true
+      exit 1
+    fi
+    task=$(cat "$evidence/$code.task")
+    dispatch=$(jq -er --arg task "$task" 'select(.task==$task)|.dispatch' "$evidence/pending-question.json")
+    question=$(jq -er '.id' "$evidence/pending-question.json")
+    waiting_tree=$(jq -er '.cwd' "$evidence/pending-question.json")
+    [ "$(git -C "$waiting_tree" rev-parse HEAD)" = "$base" ]
+    [ -z "$(git -C "$waiting_tree" status --porcelain)" ]
+    orca_local orchestration inbox --terminal "run:$run" --run "$run" --full > "$evidence/question-inbox.json"
+    if ! jq -e \
+      --arg id "$question" --arg run "$run" --arg dispatch "$dispatch" --arg task "$task" \
+      '.result.messages | any(.[]; .id==$id and .run_id==$run and .from_handle==("dispatch:"+$dispatch) and .to_handle==("run:"+$run) and .type=="question" and (.payload|fromjson|.taskId==$task and .dispatchId==$dispatch))' "$evidence/question-inbox.json" >/dev/null; then
+      jq -c '.result.messages[] | {id,run_id,from_handle,to_handle,type}' "$evidence/question-inbox.json" >&2
+      exit 1
+    fi
+    orca_local orchestration reply --id "$question" --run "$run" --from "$term" --body 'Use the stable format for this fixture.' | jq -e '.ok' >/dev/null
+    wait "$launch"
+    jq -e --arg dispatch "$dispatch" '.result.dispatchId==$dispatch' "$evidence/$code.start.json" >/dev/null
+  else
+    start_task "$code" "$checkout" "$base" "$evidence/$code.txt" '[]'
+  fi
   report "$evidence/$code.task" code > "$evidence/$code.result.json"
+  if [ "$repository" = api ]; then
+    jq -e --arg dispatch "$dispatch" --arg tree "$waiting_tree" '.dispatch==$dispatch and .cwd==$tree' "$evidence/$code.result.json" >/dev/null
+    printf '%s\n' 'Original Linux Dispatch received the human answer and resumed in the same worktree.'
+  fi
   candidate=$(jq -er '.sha' "$evidence/$code.result.json")
   [ "$candidate" != "$base" ]
   code_workspace=$(jq -er '.result.workspace' "$evidence/$code.start.json")

@@ -23,6 +23,21 @@ const cwd = process.cwd()
 const git = (...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim()
 const evidence = '/home/orca/pilot-evidence'
 
+function askCoordinator(task, dispatch) {
+  const request = (...args) => JSON.parse(execFileSync(orca, ['orchestration', 'ask', ...args, '--json'], {
+    cwd, encoding: 'utf8', timeout: 35000
+  }))
+  const question = request('--question', 'Should the API example use the stable response format?')
+  const id = question.result?.messageId
+  if (!question.ok || typeof id !== 'string' || !id.startsWith('msg_')) throw new Error('Unexpected Orca question receipt: ' + JSON.stringify(question))
+  writeFileSync(evidence + '/pending-question.json', JSON.stringify({ task, dispatch, id, cwd }), { mode: 0o600 })
+  const answer = request('--resume', id, '--timeout-ms', '30000')
+  writeFileSync(evidence + '/answer.json', JSON.stringify(answer), { mode: 0o600 })
+  if (!answer.ok || !JSON.stringify(answer.result).includes('Use the stable format for this fixture.')) {
+    throw new Error('the original worker did not receive the coordinator answer')
+  }
+}
+
 function finish(spec) {
   const task = spec.match(/\btask_[a-f0-9]+\b/)?.[0]
   const dispatch = spec.match(/\bctx_[a-f0-9]+\b/)?.[0]
@@ -67,6 +82,7 @@ function finish(spec) {
       writeFileSync(`${evidence}/native-draft-${run}.json`, JSON.stringify(draft), { mode: 0o600 })
     }
     if (phase === 'code') {
+      if (spec.includes('PILOT_ASK')) askCoordinator(task, dispatch)
       appendFileSync(cwd + '/README.md', '\nDeterministic review candidate\n')
       git('add', 'README.md')
       git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Prepare a review candidate')
