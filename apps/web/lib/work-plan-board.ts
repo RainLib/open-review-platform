@@ -15,7 +15,7 @@ export type BoardItem = {
 export function workPlanStage(item: BoardItem): BoardStage {
   const acceptance = item.acceptance_state ?? "";
   const task = item.agent_task_state ?? "";
-  if (item.error_code || item.issue_state === "failed" ||
+  if (item.error_code || item.issue_state === "failed" || item.decision_handling === "returned" ||
       ["stale_acceptance", "checks_failed", "changes_requested", "needs_attention", "superseded"].includes(acceptance) ||
       ["needs_attention", "failed", "cancelled", "rejected"].includes(task)) return "attention";
   if (acceptance === "accepted") return "accepted";
@@ -25,12 +25,25 @@ export function workPlanStage(item: BoardItem): BoardStage {
   return "pending";
 }
 
+export function workPlanHandlingLabel(item: BoardItem, zh: boolean): string {
+  switch (item.decision_handling || item.node.handling) {
+    case "returned": return zh ? "已退回" : "Returned";
+    case "triage": return zh ? "待分流" : "Awaiting triage";
+    case "human": return zh ? "人工处理" : "Human handling";
+    default: return zh ? "受控自动化" : "Governed automation";
+  }
+}
+
 export function workPlanNextAction(item: BoardItem, planState: string, zh: boolean): string {
   const stage = workPlanStage(item);
   if (item.acceptance_state === "stale_acceptance") return zh ? "刷新验收凭据并重新核对提交" : "Refresh acceptance evidence and check the current commit";
+  if (item.error_code === "provider_assignee_unconfirmed") return zh ? "核对原 Issue 的负责人并重试确认" : "Check the Issue assignee and retry confirmation";
+  if (item.decision_handling === "returned") return zh ? "按退回原因补充信息，再次分流" : "Clarify the returned Issue and choose its handler";
   if (item.error_code || item.issue_state === "failed") return zh ? "查看发单错误，核对后重试" : "Inspect the publication error and retry after checking";
   if (["checks_failed", "changes_requested", "needs_attention", "superseded"].includes(item.acceptance_state ?? "")) return zh ? "打开 Agent 任务，处理验收或检查问题" : "Open Agent work to resolve acceptance or check issues";
   if (["needs_attention", "failed", "cancelled", "rejected"].includes(item.agent_task_state ?? "")) return zh ? "打开 Agent 任务，检查状态并处理" : "Open Agent work to inspect and resolve the task state";
+  if (item.issue_state === "published" && item.node.handling === "triage" && !item.decision_handling) return zh ? "选择员工、机器人或退回澄清" : "Choose a person, automation, or return for clarification";
+  if (item.issue_state === "published" && (item.decision_handling || item.node.handling) === "human") return zh ? "前往原生 Issue 查看人工交付" : "Open the Issue to review human delivery evidence";
   if (item.node.depends_on.length > 0 && !item.dependencies_ready) return zh ? "等待上游任务验收" : "Wait for prerequisite acceptance";
   if (stage === "accepted") return zh ? "查看已验收的交付" : "View the accepted delivery";
   if (item.acceptance_state === "awaiting_acceptance") return zh ? "在 Agent 任务中逐项验收" : "Review acceptance criteria in Agent work";
@@ -38,9 +51,6 @@ export function workPlanNextAction(item: BoardItem, planState: string, zh: boole
   if (stage === "executing") return zh ? "在 Agent 任务中查看执行进度" : "Follow execution in Agent work";
   if (planState === "draft") return zh ? "审阅计划并等待批准发单" : "Review the plan and await approval to publish";
   if (item.issue_state === "queued" || item.issue_state === "unpublished") return zh ? "等待发单" : "Wait for Issue publication";
-  if (item.node.handling === "triage" && (!item.decision_handling || item.decision_handling === "returned")) return zh ? "决定处理方式或退回澄清" : "Decide handling or return for clarification";
-  if (item.decision_handling === "human") return zh ? "由负责人处理；人工交付证据尚无法在此验收" : "Assigned to a person; human delivery evidence cannot yet be accepted here";
-  if (item.node.handling === "human") return zh ? "由负责人处理；人工交付证据尚无法在此验收" : "Assigned to a person; human delivery evidence cannot yet be accepted here";
   if (item.agent_task_id) return zh ? "打开 Agent 任务，准备或审批执行计划" : "Open Agent work to prepare or approve an execution plan";
   return zh ? "查看详情，确认任务接收状态" : "View details and confirm task intake status";
 }

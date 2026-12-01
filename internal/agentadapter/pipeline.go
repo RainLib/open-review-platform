@@ -287,7 +287,7 @@ func (pipeline Pipeline) Execute(ctx context.Context, jobID string, submission S
 	if err != nil {
 		return ExecutionResult{}, err
 	}
-	return ExecutionResult{Summary: fmt.Sprintf("Validated %d allowed file(s), %d diff byte(s), pushed the dedicated agent branch, and opened or updated a draft change for human review.", len(files), diffBytes), BranchName: submission.Task.BranchName, HeadSHA: headSHA, PullRequestURL: draft.URL, PullRequestNumber: draft.Number, PatchSHA256: patchSHA256, ChangedFileCount: len(files), DiffBytes: diffBytes, VerificationProfileSHA256: checkpoint.VerificationProfileSHA256, VerificationOutputSHA256: checkpoint.VerificationOutputSHA256, VerificationOutputBytes: checkpoint.VerificationOutputBytes, VerificationCriteria: checkpoint.VerificationCriteria}, nil
+	return ExecutionResult{Summary: fmt.Sprintf("Validated %d allowed file(s), %d diff byte(s), pushed the dedicated agent branch, and opened or updated the draft for repository review.", len(files), diffBytes), BranchName: submission.Task.BranchName, HeadSHA: headSHA, PullRequestURL: draft.URL, PullRequestNumber: draft.Number, PatchSHA256: patchSHA256, ChangedFileCount: len(files), DiffBytes: diffBytes, VerificationProfileSHA256: checkpoint.VerificationProfileSHA256, VerificationOutputSHA256: checkpoint.VerificationOutputSHA256, VerificationOutputBytes: checkpoint.VerificationOutputBytes, VerificationCriteria: checkpoint.VerificationCriteria}, nil
 }
 
 func equalAgentPaths(left, right []string) bool {
@@ -1364,7 +1364,7 @@ func agentDraftDescription(submission Submission, headSHA string, evidence ...dr
 	if submission.Task.Campaign != nil {
 		origin = "campaign " + submission.Task.Campaign.CampaignID.String()
 	}
-	fmt.Fprintf(&body, "%s\n\n## Outcome\nDraft implementation for %s. **Human review and normal merge gates are still required.**\n\n", agentDraftMarker(submission), origin)
+	fmt.Fprintf(&body, "%s\n\n## Outcome\nDraft implementation for %s. Repository review, required CI and branch protection govern this change.\n\n", agentDraftMarker(submission), origin)
 	fmt.Fprintf(&body, "## Scope\n%d changed file(s), %d diff byte(s). No deployment or merge was performed.\n", len(patch.Files), patch.DiffBytes)
 	if len(patch.Files) > 0 {
 		body.WriteString("\n<details><summary>Changed files</summary>\n\n")
@@ -1416,7 +1416,7 @@ func agentDraftDescription(submission Submission, headSHA string, evidence ...dr
 	} else {
 		fmt.Fprintf(&body, "One deployment-approved repository verification command passed in a networkless, pinned container (profile SHA-256 %s; output SHA-256 %s; %d output byte(s)). This records that command's exit status, not product acceptance or a complete CI/SAST/performance/UI/migration attestation.\n", code(patch.Verification.ProfileSHA256), code(patch.Verification.OutputSHA256), patch.Verification.OutputBytes)
 	}
-	body.WriteString("\n## Rollout\nNot started. Follow repository CI, human review, branch protection, and release policy.\n")
+	body.WriteString("\n## Rollout\nFollow the repository release policy after the required reviews and CI pass.\n")
 	body.WriteString("\n## Rollback\nNo automatic rollback was performed. A maintainer must revert the commit or close this Draft PR/MR and remove its branch if it should not proceed.\n")
 	fmt.Fprintf(&body, "\n## Provenance\nAttempt %s · plan revision %d (%s) · executor %s.\n", code(submission.AttemptID), submission.Plan.Revision, code(submission.Plan.SHA256), code(submission.Task.ExecutorProfile))
 	if patch.PatchSHA256 != "" {

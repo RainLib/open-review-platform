@@ -19,7 +19,7 @@ func TestAgentWorkflowPlansDeliveryRereviewAndRequirementAcceptance(t *testing.T
 	for _, origin := range []string{"issue", "campaign"} {
 		t.Run("github/"+origin, func(t *testing.T) { agentWorkflowClosureFixture(t, origin, domain.ProviderGitHub) })
 	}
-	for _, mergeCase := range []string{"merge", "merge-revoked", "merge-human", "merge-expired"} {
+	for _, mergeCase := range []string{"merge", "merge-revoked", "merge-human", "merge-expired", "merge-risk-hold"} {
 		t.Run("github/"+mergeCase, func(t *testing.T) { agentWorkflowClosureFixture(t, mergeCase, domain.ProviderGitHub) })
 	}
 	t.Run("gitlab/issue", func(t *testing.T) { agentWorkflowClosureFixture(t, "issue", domain.ProviderGitLab) })
@@ -311,6 +311,28 @@ func agentWorkflowClosureFixture(t *testing.T, origin string, provider domain.Pr
 		lease()
 		observe(event.HeadSHA, "ready")
 		exec(`UPDATE agent_merge_ledger SET available_at=now()-interval '1 second' WHERE attempt_id=$1`, attempt.ID)
+		if origin == "merge-risk-hold" {
+			exec(`UPDATE review_execution_plans SET file_scopes=jsonb_set(file_scopes,'{0,score}','90') WHERE run_id=$1`, runID)
+			if _, e := s.ClaimAgentMerge(ctx, "merge-worker"); !errors.Is(e, ErrNoQueuedAgentTask) {
+				t.Fatalf("high-risk diff was leased: %v", e)
+			}
+			view, e := s.GetAgentTask(ctx, "reviewer", slug, task.ID)
+			if e != nil || view.Merge == nil || view.Merge.State != "needs_attention" {
+				t.Fatalf("manual review state missing: %+v %v", view.Merge, e)
+			}
+			// A completed new review on the same head may replace an older,
+			// never-leased decision. A provider result is never overwritten.
+			previousRun := uuid.New()
+			exec(`INSERT INTO review_runs(id,request_id,state,trigger_kind,head_sha,base_sha,created_at)
+				SELECT $2,request_id,'superseded',trigger_kind,head_sha,base_sha,created_at-interval '1 hour' FROM review_runs WHERE id=$1`, runID, previousRun)
+			exec(`UPDATE agent_merge_ledger SET review_run_id=$2 WHERE attempt_id=$1`, attempt.ID, previousRun)
+			exec(`UPDATE review_execution_plans SET file_scopes=jsonb_set(file_scopes,'{0,score}','45') WHERE run_id=$1`, runID)
+			current, e := s.ClaimAgentMerge(ctx, "merge-worker")
+			if e != nil || current.Acceptance.ReviewRunID == nil || *current.Acceptance.ReviewRunID != runID {
+				t.Fatalf("same-head re-review did not replace an unleased prior decision: %v", e)
+			}
+			return
+		}
 		merge, e := s.ClaimAgentMerge(ctx, "merge-worker")
 		if e != nil {
 			t.Fatalf("claim: %v", e)

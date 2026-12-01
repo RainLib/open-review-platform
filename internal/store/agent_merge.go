@@ -13,6 +13,8 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+var errMergeRequiresHuman = fmt.Errorf("risk review requires human acceptance: %w", ErrConflict)
+
 // mergeTargetTx reloads all authority and evidence under the same transaction.
 // No provider observation or same-SHA review from a different PR is authority.
 func mergeTargetTx(ctx context.Context, tx pgx.Tx, taskID, attemptID, runID uuid.UUID) (*AgentWorkflowTarget, error) {
@@ -104,34 +106,24 @@ func mergeTargetTx(ctx context.Context, tx pgx.Tx, taskID, attemptID, runID uuid
 	if classification.SourceRevision != t.Task.OriginRevision || classification.NextAction != "await_plan_approval" {
 		return nil, ErrConflict
 	}
-	evaluatePassed := false
 	for _, e := range classification.Evaluation {
-		if e.Stage == "evaluate" {
-			if e.Outcome != "passed" {
-				return nil, ErrConflict
-			}
-			evaluatePassed = true
-		}
-		if (e.Stage == "judge" || e.Stage == "verify") && e.Outcome != "passed" {
-			return nil, ErrConflict
-		}
 		if e.Stage == "model" {
 			for _, signal := range e.Signals {
 				if signal == "human" || signal == "reject" || signal == "context" || signal == "uncertain" {
-					return nil, ErrConflict
+					return nil, errMergeRequiresHuman
 				}
 			}
 		}
-	}
-	if !evaluatePassed {
-		return nil, ErrConflict
 	}
 	criteria, proof, err := loadAgentCriterionEvidence(ctx, tx, taskID, attemptID, a.HeadSHA)
 	if err != nil {
 		return nil, err
 	}
-	if !domain.AgentMergeRiskEligible(classification, criteria, proof, plan) || !domain.CriteriaVerified(a.Criteria, proof) {
+	if !domain.CriteriaVerified(a.Criteria, proof) || !domain.CriteriaVerified(criteria, proof) {
 		return nil, ErrConflict
+	}
+	if !domain.AgentMergeRiskEligible(classification, criteria, proof, plan) {
+		return nil, errMergeRequiresHuman
 	}
 	t.Job = domain.ReviewJob{ID: jobID, TenantID: t.Task.TenantID, TenantSlug: slug, InstallationID: t.Task.InstallationID, InstallationExternalID: ext, CredentialRef: credential, Provider: t.Task.Provider, APIBaseURL: t.Task.APIBaseURL, Repository: t.Task.Repository, ReviewNumber: t.Attempt.PullRequestNumber, HeadRef: headRef, BaseRef: reviewBase, BaseSHA: baseSHA, HeadSHA: a.HeadSHA}
 	return t, nil
@@ -148,7 +140,14 @@ func (s *PostgresStore) ClaimAgentMerge(ctx context.Context, worker string) (*Ag
 	defer tx.Rollback(ctx)
 	_, err = tx.Exec(ctx, `INSERT INTO agent_merge_ledger(attempt_id,task_id,review_run_id,head_sha)
  SELECT a.attempt_id,a.task_id,a.review_run_id,a.head_sha FROM agent_task_acceptances a JOIN agent_tasks t ON t.id=a.task_id
- WHERE a.state='awaiting_acceptance' AND a.decision='' AND a.review_run_id IS NOT NULL AND t.workflow->>'auto_merge_low_risk'='true' ON CONFLICT DO NOTHING`)
+ LEFT JOIN agent_merge_ledger l ON l.attempt_id=a.attempt_id
+ WHERE a.state='awaiting_acceptance' AND a.decision='' AND a.review_run_id IS NOT NULL AND t.workflow->>'auto_merge_low_risk'='true'
+ AND (l.attempt_id IS NULL OR l.review_run_id<>a.review_run_id)
+ ON CONFLICT (attempt_id) DO UPDATE SET review_run_id=EXCLUDED.review_run_id,state='ready',authorized_target=NULL,available_at=now(),updated_at=now()
+ WHERE agent_merge_ledger.task_id=EXCLUDED.task_id AND agent_merge_ledger.head_sha=EXCLUDED.head_sha
+ AND agent_merge_ledger.review_run_id<>EXCLUDED.review_run_id AND agent_merge_ledger.worker_id IS NULL
+ AND agent_merge_ledger.attempts=0 AND agent_merge_ledger.provider_sha=''
+ AND (agent_merge_ledger.state='ready' OR (agent_merge_ledger.state='needs_attention' AND agent_merge_ledger.authorized_target IS NULL))`)
 	if err != nil {
 		return nil, err
 	}
@@ -170,7 +169,11 @@ func (s *PostgresStore) ClaimAgentMerge(ctx context.Context, worker string) (*Ag
 		}
 		t, e := mergeTargetTx(ctx, tx, taskID, attemptID, runID)
 		if errors.Is(e, ErrConflict) || errors.Is(e, pgx.ErrNoRows) {
-			_, err = tx.Exec(ctx, `UPDATE agent_merge_ledger SET available_at=now()+interval '1 minute',updated_at=now() WHERE attempt_id=$1`, attemptID)
+			if errors.Is(e, errMergeRequiresHuman) {
+				_, err = tx.Exec(ctx, `UPDATE agent_merge_ledger SET state='needs_attention',updated_at=now() WHERE attempt_id=$1`, attemptID)
+			} else {
+				_, err = tx.Exec(ctx, `UPDATE agent_merge_ledger SET available_at=now()+interval '1 minute',updated_at=now() WHERE attempt_id=$1`, attemptID)
+			}
 			if err != nil {
 				return nil, err
 			}

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { workPlanStage, workPlanNextAction } from "./work-plan-board.ts";
+import { workPlanStage, workPlanNextAction, workPlanHandlingLabel } from "./work-plan-board.ts";
 
 const item = { issue_state: "published", dependencies_ready: true, node: { depends_on: [] } };
 test("board uses explicit current acceptance, not a successful attempt or Draft", () => {
@@ -24,4 +24,16 @@ test("human items remain visible without implying acceptance", () => {
   const human = { ...item, node: { depends_on: [], handling: "human" } };
   assert.equal(workPlanStage(human), "pending");
   assert.match(workPlanNextAction(human, "approved", false), /human delivery evidence/);
+});
+
+test("published Issues can be triaged while prerequisites are pending", () => {
+  const triage = { ...item, dependencies_ready: false, node: { handling: "triage", depends_on: ["api"] } };
+  assert.match(workPlanNextAction(triage, "approved", true), /选择员工/);
+  const returned = { ...triage, decision_handling: "returned" };
+  assert.equal(workPlanStage(returned), "attention");
+  assert.equal(workPlanHandlingLabel(returned, true), "已退回");
+  assert.match(workPlanNextAction(returned, "approved", true), /再次分流/);
+  const pending = { ...triage, decision_handling: "human", error_code: "provider_assignee_unconfirmed" };
+  assert.match(workPlanNextAction(pending, "approved", true), /核对原 Issue 的负责人/);
+  assert.match(workPlanNextAction({ ...triage, decision_handling: "automation" }, "approved", true), /等待上游/);
 });

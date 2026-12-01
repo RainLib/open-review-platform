@@ -6,7 +6,7 @@ import { useEffect, useState, type FormEvent, type ReactElement } from "react";
 
 import type { ProviderInstallation } from "@/lib/control-api";
 import type { CampaignRepository } from "@/lib/agent-campaign";
-import { workPlanNextAction, workPlanStage, type BoardStage } from "@/lib/work-plan-board";
+import { workPlanHandlingLabel, workPlanNextAction, workPlanStage, type BoardStage } from "@/lib/work-plan-board";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useUiLanguage, useWorkflowStatus } from "./ui-language-context";
 import styles from "./work-plan-manager.module.css";
@@ -299,7 +299,7 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
                       </div>
                       <h3 className="mt-2 break-words text-sm font-semibold leading-5"><a className="luminous-focus rounded-sm" href={`#work-plan-item-${item.id}`} onClick={() => revealPlanAnchor(`work-plan-item-${item.id}`)}>{item.node.title}</a></h3>
                       {(item.agent_task_state || item.acceptance_state) && <p className="mt-2 break-words text-xs font-medium text-[var(--ls-text-secondary)]">{item.agent_task_state && workflowStatus(item.agent_task_state)}{item.agent_task_state && item.acceptance_state && " · "}{item.acceptance_state && (item.acceptance_state === "stale_acceptance" ? (zh ? "验收凭据需刷新" : "Acceptance evidence needs refresh") : workflowStatus(item.acceptance_state))}</p>}
-                      <p className="mt-2 text-xs font-medium">{item.node.handling === "triage" ? (item.decision_handling || (zh ? "待分流" : "Awaiting triage")) : item.node.handling === "human" ? (zh ? "人工处理" : "Human handling") : (zh ? "受控自动化" : "Governed automation")}</p>
+                      <p className="mt-2 text-xs font-medium">{workPlanHandlingLabel(item, zh)}</p>
                       <p className="mt-3 break-words text-sm leading-5 text-[var(--ls-text-secondary)]">{workPlanNextAction(item, detail.state, zh)}</p>
                       {item.blocked_by?.length > 0 && !item.dependencies_ready && <p className="mt-2 break-words text-xs text-[var(--ls-warning-text)]">{zh ? "受阻于" : "Blocked by"} · {item.blocked_by.join(", ")}</p>}
                       {item.error_code && <p className="mt-2 break-words text-xs text-[var(--ls-warning-text)]">{issueError[item.error_code] ?? item.error_code}</p>}
@@ -403,7 +403,7 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
                   <div className="mt-3">
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="min-w-0">
-                      <p className={secondary}>{item.node.handling === "triage" ? (item.decision_handling || (zh ? "待分流" : "Awaiting triage")) : item.node.handling === "human" ? (zh ? "人工处理" : "Human handling") : (zh ? "受控自动化" : "Governed automation")}</p>
+                      <p className={secondary}>{workPlanHandlingLabel(item, zh)}</p>
                       <p className={`break-all ${secondary}`}>{item.provider} / {item.node.repository} · <code>{item.node.key}</code></p>
                       {item.node.assignee_id && <p className={secondary}>{zh ? "计划负责人" : "Planned assignee"} · {item.provider === "github" ? "GitHub" : "GitLab"} ID {item.node.assignee_id}</p>}
                     </div>
@@ -434,8 +434,8 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
                     {detail.can_retry && !item.agent_task_id && item.error_code && <button className={button} disabled={busy} onClick={() => retry(item)}>{zh ? "重试此项" : "Retry this item"}</button>}
                   </div>
                   {item.error_code && <p className={`mt-2 ${secondary}`}>{issueError[item.error_code] ?? item.error_code}</p>}
+                  {item.decision_actor && <p className={secondary}>{[item.decision_actor, item.decision_reason].filter(Boolean).join(" · ")}</p>}
                   {detail.can_retry && item.node.handling === "triage" && item.issue_state === "published" && !item.agent_task_id && <div className="mt-3 space-y-2">
-                    {item.decision_actor && <p className={secondary}>{item.decision_actor} · {item.decision_reason}</p>}
                     <label className={secondary}>{zh ? "决定原因（退回时必填）" : "Reason (required when returning)"}<textarea className="mt-1 block w-full rounded-xl border p-2" value={reasons[item.id] ?? ""} onChange={event => setReasons({ ...reasons, [item.id]: event.target.value })} maxLength={2000} /></label>
                     <div className="flex flex-wrap gap-2">
                       <button className={button} disabled={busy} onClick={() => decide(item, "human")}>{zh ? "人工处理" : "Human"}</button>
