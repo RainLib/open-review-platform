@@ -6,7 +6,7 @@ import { useEffect, useState, type FormEvent, type ReactElement } from "react";
 
 import type { ProviderInstallation } from "@/lib/control-api";
 import type { CampaignRepository } from "@/lib/agent-campaign";
-import { workPlanHandlingLabel, workPlanNextAction, workPlanStage, type BoardStage } from "@/lib/work-plan-board";
+import { workPlanAssigneeLabel, workPlanHandlingLabel, workPlanNextAction, workPlanStage, type BoardStage } from "@/lib/work-plan-board";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useUiLanguage, useWorkflowStatus } from "./ui-language-context";
 import styles from "./work-plan-manager.module.css";
@@ -281,7 +281,9 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
                       <span className="flex items-center gap-2"><span aria-hidden="true" className="size-2 shrink-0 rounded-full" style={{ backgroundColor: column.color }} />{column.title}</span>
                       <span className={styles.count} style={{ backgroundColor: `color-mix(in srgb, ${column.color} 15%, transparent)` }} aria-label={zh ? `${items.length} 项` : `${items.length} items`}>{items.length}</span>
                     </h2>
-                    {items.length > 0 && <ul className="mt-4 space-y-3">{items.map(item => <li key={item.id} className={styles.card}>
+                    {items.length > 0 && <ul className="mt-4 space-y-3">{items.map(item => {
+                      const assignee = workPlanAssigneeLabel(item, zh);
+                      return <li key={item.id} className={styles.card}>
                       <div className={styles.cardTop}>
                         <span className={styles.repository} title={`${item.provider} / ${item.node.repository}`}>
                           <GitBranch size={13} aria-hidden="true" /><span>{item.node.repository.split("/").at(-1)}</span>
@@ -307,9 +309,10 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
                       {item.error_code && <p className="mt-2 break-words text-xs text-[var(--ls-warning-text)]">{issueError[item.error_code] ?? item.error_code}</p>}
                       <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--ls-text-secondary)]">
                         {item.issue_url ? <a className="luminous-focus inline-flex items-center gap-1 rounded-sm text-xs font-semibold text-[var(--ls-accent)]" href={item.issue_url} target="_blank" rel="noreferrer" aria-label={`Issue #${item.issue_number}`}>#{item.issue_number}<ExternalLink className="size-3" aria-hidden="true" /></a> : <span>{issueLabel[item.issue_state]}</span>}
-                        <span className={styles.assignee} title={zh ? "计划负责人" : "Planned assignee"}><UserRound className="size-3.5 shrink-0" aria-hidden="true" /><span className="sr-only">{zh ? "计划负责人" : "Planned assignee"} · {item.provider} ID </span><span className="break-all">{item.node.assignee_id || (zh ? "未指派" : "Unassigned")}</span></span>
+                        {assignee && <span className={styles.assignee} title={assignee.title}><UserRound className="size-3.5 shrink-0" aria-hidden="true" /><span className="sr-only">{assignee.title} · {item.provider} ID </span><span className="break-all">{assignee.text}</span></span>}
                       </div>
-                    </li>)}</ul>}
+                    </li>;
+                    })}</ul>}
                   </section>;
                 })}
               </div>
@@ -408,7 +411,7 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
                       <p className={secondary}>{workPlanHandlingLabel(item, zh)}</p>
                       <p className={`break-all ${secondary}`}>{item.provider} / {item.node.repository} · <code>{item.node.key}</code></p>
                       {item.node.assignee_id && <p className={secondary}>{zh ? "计划负责人" : "Planned assignee"} · {item.provider === "github" ? "GitHub" : "GitLab"} ID {item.node.assignee_id}</p>}
-                      {item.decision_assignee_id && <p className={secondary}>{zh ? "选定员工" : "Selected employee"} · {item.provider} ID {item.decision_assignee_id}</p>}
+                      {item.decision_assignee_id && item.decision_assignee_id !== item.confirmed_assignee_id && <p className={secondary}>{zh ? "选定员工" : "Selected employee"} · {item.provider} ID {item.decision_assignee_id}</p>}
                       {item.confirmed_assignee_id && <p className={secondary}>{zh ? "平台已确认负责人" : "Provider-confirmed assignee"} · {item.provider} ID {item.confirmed_assignee_id}</p>}
                     </div>
                     <span className={secondary}>{issueLabel[item.issue_state]}</span>
@@ -440,8 +443,7 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
                   {item.error_code && <p className={`mt-2 ${secondary}`}>{issueError[item.error_code] ?? item.error_code}</p>}
                   {item.decision_actor && <p className={secondary}>{[item.decision_actor, item.decision_reason].filter(Boolean).join(" · ")}</p>}
                   {detail.can_retry && item.node.handling === "triage" && item.issue_state === "published" && !item.agent_task_id && <div className="mt-3 space-y-2">
-                    <label className={secondary}>{zh ? "员工平台数字 ID（当前实例）" : "Employee numeric ID on this provider instance"}<input className="mt-1 block w-full rounded-xl border p-2" inputMode="numeric" value={assignees[item.id] ?? item.decision_assignee_id ?? item.node.assignee_id ?? ""} onChange={event => setAssignees({ ...assignees, [item.id]: event.target.value })} /></label>
-                    <p className={secondary}>{zh ? "更换所选员工不会移除 Issue 上的其他负责人。" : "Changing the selected employee does not remove other Issue assignees."}</p>
+                    <label className={secondary}>{zh ? "员工平台数字 ID（当前实例）" : "Employee numeric ID on this provider instance"}<input className="mt-1 block w-full rounded-xl border p-2" inputMode="numeric" title={zh ? "指派后保留现有协作者" : "Existing collaborators keep their assignments"} value={assignees[item.id] ?? item.decision_assignee_id ?? item.node.assignee_id ?? ""} onChange={event => setAssignees({ ...assignees, [item.id]: event.target.value })} /></label>
                     <label className={secondary}>{zh ? "决定原因（退回时必填）" : "Reason (required when returning)"}<textarea className="mt-1 block w-full rounded-xl border p-2" value={reasons[item.id] ?? ""} onChange={event => setReasons({ ...reasons, [item.id]: event.target.value })} maxLength={2000} /></label>
                     <div className="flex flex-wrap gap-2">
                       <button className={button} disabled={busy} onClick={() => decide(item, "human")}>{zh ? "人工处理" : "Human"}</button>

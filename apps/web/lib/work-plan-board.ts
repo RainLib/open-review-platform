@@ -8,7 +8,9 @@ export type BoardItem = {
   error_code?: string;
   dependencies_ready: boolean;
   decision_handling?: string;
-  node: { depends_on: string[]; handling?: "human" | "automation" | "triage" };
+  decision_assignee_id?: string;
+  confirmed_assignee_id?: string;
+  node: { depends_on: string[]; handling?: "human" | "automation" | "triage"; assignee_id?: string };
 };
 
 // Only the control plane's current acceptance state can place work in Accepted.
@@ -32,6 +34,17 @@ export function workPlanHandlingLabel(item: BoardItem, zh: boolean): string {
     case "human": return zh ? "人工处理" : "Human handling";
     default: return zh ? "受控自动化" : "Governed automation";
   }
+}
+
+export function workPlanAssigneeLabel(item: BoardItem, zh: boolean) {
+  const selected = item.decision_assignee_id;
+  if (selected && selected !== item.confirmed_assignee_id) {
+    return { text: selected + (zh ? " · 待确认" : " · pending"), title: zh ? "等待平台确认指派" : "Awaiting provider confirmation" };
+  }
+  if (item.confirmed_assignee_id) {
+    return { text: item.confirmed_assignee_id, title: zh ? "平台已确认负责人" : "Provider-confirmed assignee" };
+  }
+  return item.node.assignee_id ? { text: item.node.assignee_id, title: zh ? "计划负责人" : "Planned assignee" } : undefined;
 }
 
 export function workPlanNextAction(item: BoardItem, planState: string, zh: boolean): string {

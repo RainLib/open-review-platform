@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { workPlanStage, workPlanNextAction, workPlanHandlingLabel } from "./work-plan-board.ts";
+import { workPlanStage, workPlanNextAction, workPlanHandlingLabel, workPlanAssigneeLabel } from "./work-plan-board.ts";
 
 const item = { issue_state: "published", dependencies_ready: true, node: { depends_on: [] } };
 test("board uses explicit current acceptance, not a successful attempt or Draft", () => {
@@ -36,4 +36,11 @@ test("published Issues can be triaged while prerequisites are pending", () => {
   const pending = { ...triage, decision_handling: "human", error_code: "provider_assignee_unconfirmed" };
   assert.match(workPlanNextAction(pending, "approved", true), /核对原 Issue 的负责人/);
   assert.match(workPlanNextAction({ ...triage, decision_handling: "automation" }, "approved", true), /等待上游/);
+});
+
+test("card owner reflects post-Issue selection and confirmation", () => {
+  assert.equal(workPlanAssigneeLabel(item, true), undefined);
+  const selected = { ...item, decision_assignee_id: "12345", node: { depends_on: [], assignee_id: "123" } };
+  assert.match(workPlanAssigneeLabel(selected, true).text, /12345.*待确认/);
+  assert.equal(workPlanAssigneeLabel({ ...selected, confirmed_assignee_id: "12345" }, true).text, "12345");
 });

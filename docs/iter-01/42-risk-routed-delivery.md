@@ -40,10 +40,10 @@ GitHub 首批合并支持能核实权限的受保护目标分支、严格的必�
 
 GitLab 使用单独启用的合并 Worker 配置，固定 TLS 实例、项目路径、项目数字 ID 和项目绑定的 OAuth 连接。它核对快进合并设置、保护分支、当前 CI、原生审批及未解决的修改请求。执行身份、成员角色或实例返回的门禁不足以核实时，MR 保留给人工处理。普通实例可能不向当前身份返回管理员身份或自定义成员角色字段。两平台可单独部署合并 Worker，各自只领取已配置实例和项目的任务。[GitLab 合并接口](https://docs.gitlab.com/api/merge_requests/#merge-a-merge-request) · [合并服务配置](../../docker-compose.agent-merge.yml) · [GitHub App 配置](../../docker-compose.agent-merge-github.yml)
 
-在已配置 GitHub App 的试验部署中，运维设置 `GITHUB_APP_ID` 与只读 PEM 路径 `GITHUB_APP_PRIVATE_KEY_HOST_PATH`，即可按下列方式启动合并服务。Owner/Admin 在「Agent 任务 → 仓库策略」启用「自动合并已验证的低风险变更」，并指定必须通过的独立 CI。迁移由 Compose 中的 `migrate` 服务执行。
+在已配置 GitHub App 的试验部署中，运维设置 `GITHUB_APP_ID`、只读 PEM 路径 `GITHUB_APP_PRIVATE_KEY_HOST_PATH`，并将 `OPEN_REVIEW_COMPOSE_PROJECT` 设为现有控制面的 Compose 项目名。Owner/Admin 在「Agent 任务 → 仓库策略」启用「自动合并已验证的低风险变更」，并指定必须通过的独立 CI。迁移由 Compose 中的 `migrate` 服务执行。
 
 ```sh
-docker compose -f docker-compose.yml -f docker-compose.agent-merge.yml \
+docker compose -p "$OPEN_REVIEW_COMPOSE_PROJECT" -f docker-compose.yml -f docker-compose.agent-merge.yml \
   -f docker-compose.agent-merge-github.yml --profile agent-merge up -d agent-merge-worker
 ```
 
@@ -68,5 +68,5 @@ docker compose -f docker-compose.yml -f docker-compose.agent-merge.yml \
 | 私有 GitHub 试验仓 | 员工 Issue #3 仍开放并指派给 RainLib。此前的独立 API Draft #2 可从 GitHub 回读，状态为开放 Draft。试验仓的 `main` 当前未启用分支保护。[Issue #3](https://github.com/RainLib/openreview-orca-pilot-20261128-202836-api/issues/3) · [PR #2](https://github.com/RainLib/openreview-orca-pilot-20261128-202836-api/pull/2) |
 | Docker Linux | 真实 Orca Server 和 Git，模型 CLI 与代码平台使用夹具。真实原生 Planner 从一次请求生成绑定父需求的草稿，重放返回同一回执。编码 Worker 提问、收到回复并继续。同一 Run 的两个项目分别交回候选、复审固定 SHA。两个模拟员工身份隔离，重启后 Run 及工作树关联可恢复。[验收脚本](../../deploy/orca/smoke.sh) |
 | 隔离 PostgreSQL 和 HTTP | 覆盖发单后决策、退回及重新分流、重复派发、精确 SHA、独立 CI、合并回执和租约失效。GitHub 合并执行器用真实队列取得资格，传入已审 head，回读不同的合并 SHA，更新验收并拒绝重复执行。代码平台使用 HTTP 夹具。[分流测试](../../internal/store/work_plan_triage_integration_test.go) · [队列到合并回执测试](../../internal/store/agent_merge_writer_integration_test.go) · [Provider 合约测试](../../internal/agentmerge/processor_test.go) |
-| 浏览器与桌面 | 隔离 Chrome 中先退回一张已发布的 Issue，再选择一名员工。控制面记录了同一 Issue 的两次决定，编码尝试为零。桌面 Orca「我的任务」0.2.0 已安装并运行。 |
+| 浏览器与桌面 | 隔离 Chrome 中先退回一张已发布的 Issue，再选择一名员工。控制面记录了同一 Issue 的两次决定，编码尝试为零。桌面 Orca「我的任务」0.2.0 已安装并运行。[中文看板分流实测截图](assets/work-plan-issue-triage-qa.png) |
 | 团队线上 | 12 月 1 日复查公网健康入口返回 HTTP 530、Cloudflare 错误 1033。Orca Adapter 当前限制在开发试点。真实 GitHub App 签名投递、获授权的云端模型账号、执行服务常驻，以及一次受保护试验仓的自动合并回读，仍是线上验收项。GitLab 需在获授权实例另行验收。[Linux 试点与模型预检](38-orca-linux-pilot.md) |
