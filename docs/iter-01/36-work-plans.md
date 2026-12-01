@@ -45,6 +45,7 @@ Replace both installation UUIDs and repository names with exact entries from the
       "installation_id": "e511265e-b298-4f3f-8842-12bedfe0c900",
       "repository": "example/api-contracts",
       "assignee_id": "12345",
+      "handling": "human",
       "title": "Document the cursor response in the API contract",
       "description": "Add a bounded response and a regression fixture.",
       "scope": "Contract documentation and fixtures only. Do not change API behavior.",
@@ -65,7 +66,7 @@ Replace both installation UUIDs and repository names with exact entries from the
 }
 ```
 
-`assignee_id` 可省略，指定时使用目标 Provider 实例的数字用户 ID 字符串。发布器按 ID 核对原生 Issue 的实际负责人。平台若仅完成建单，控制台保留链接并阻塞准入；在原单修正指派后重试会复核同一个 Issue。员工接单、桌面接手及改派语义见[员工任务流程](41-employee-orca-workflow.md)。
+`handling` 可选 `human`（人工处理）或 `automation`（受控自动化）；旧计划省略时沿用自动化行为，摘要不变。人工处理必须指定负责人，发单不会自动启动编码；当前无法验证人工产出的验收证据，依赖项会持续等待。`assignee_id` 可省略（人工处理除外），指定时使用目标 Provider 实例的数字用户 ID 字符串。发布器按 ID 核对原生 Issue 的实际负责人。平台若仅完成建单，控制台保留链接并阻塞准入；在原单修正指派后重试会复核同一个 Issue。员工接单、桌面接手及改派语义见[员工任务流程](41-employee-orca-workflow.md)。
 
 ## API 与运行
 

@@ -152,6 +152,9 @@ func (s *PostgresStore) DeliverWorkPlanItem(ctx context.Context, id uuid.UUID, g
 			return mark("provider_assignee_unconfirmed")
 		}
 	}
+	if d.Node.HumanHandled() {
+		return tx.Commit(ctx)
+	}
 	var ready bool
 	if err = tx.QueryRow(ctx, `SELECT work_plan_item_ready($1)`, d.ID).Scan(&ready); err != nil {
 		return err
@@ -290,6 +293,7 @@ func (s *PostgresStore) scheduleWorkPlanAdmissions(ctx context.Context) error {
 	_, err := s.pool.Exec(ctx, `WITH due AS (
 		SELECT i.id FROM work_plan_items i JOIN work_plans p ON p.id=i.plan_id
 		WHERE p.state='approved' AND NOT (p.draft ? 'aggregate') AND i.issue_state='published' AND i.admitted_at IS NULL AND i.error_code=''
+		  AND COALESCE(i.node->>'handling','') <> 'human'
 		  AND i.admission_dispatch_after<=now() AND work_plan_item_ready(i.id)
 		ORDER BY i.admission_dispatch_after,i.id LIMIT 50 FOR UPDATE OF i SKIP LOCKED
 	), scheduled AS (

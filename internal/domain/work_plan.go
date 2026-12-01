@@ -63,6 +63,7 @@ func (b WorkPlanOrcaBinding) ValidFor(repository AggregateRepository) bool {
 
 type WorkPlanItemInput struct {
 	Key                string    `json:"key"`
+	Handling           string    `json:"handling,omitempty"`
 	InstallationID     uuid.UUID `json:"installation_id"`
 	Repository         string    `json:"repository"`
 	AssigneeID         string    `json:"assignee_id,omitempty"`
@@ -72,6 +73,9 @@ type WorkPlanItemInput struct {
 	AcceptanceCriteria []string  `json:"acceptance_criteria"`
 	DependsOn          []string  `json:"depends_on"`
 }
+
+// Empty handling preserves the behavior and digest of plans created before routing.
+func (n WorkPlanItemInput) HumanHandled() bool { return n.Handling == "human" }
 
 // The plan binds the account on this item's provider instance. A decimal
 // string survives a round trip through the JSON editor without losing digits.
@@ -162,6 +166,12 @@ func NormalizeWorkPlan(input WorkPlanDraft) (WorkPlanDraft, error) {
 	nodes := make(map[string][]string, len(input.Items))
 	for i := range input.Items {
 		n := &input.Items[i]
+		if n.Handling != "" && n.Handling != "human" && n.Handling != "automation" {
+			return WorkPlanDraft{}, fmt.Errorf("item %s has an invalid handling route", n.Key)
+		}
+		if n.HumanHandled() && n.AssigneeID == "" {
+			return WorkPlanDraft{}, fmt.Errorf("item %s needs an accountable provider assignee for human handling", n.Key)
+		}
 		if _, err := n.ProviderAssigneeID(); err != nil {
 			return WorkPlanDraft{}, err
 		}
@@ -259,6 +269,9 @@ func WorkPlanIssueBody(planID, itemID uuid.UUID, node WorkPlanItemInput, parentU
 		fmt.Fprintf(&b, "- %s\n", criterion)
 	}
 	fmt.Fprintf(&b, "\n## Work\n> %s\n\n## Scope\n> %s\n", strings.ReplaceAll(node.Description, "\n", "\n> "), strings.ReplaceAll(node.Scope, "\n", "\n> "))
+	if node.HumanHandled() {
+		b.WriteString("\n## Handling\nAssigned for human handling. Open Review cannot currently verify human-produced acceptance evidence for dependent items.\n")
+	}
 	if len(node.DependsOn) > 0 {
 		fmt.Fprintf(&b, "\n## Dependencies\nBlocked until Open Review verifies acceptance of: %s.\n", strings.Join(node.DependsOn, ", "))
 	}

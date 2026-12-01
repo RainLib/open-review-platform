@@ -19,3 +19,9 @@ test("board distinguishes blocked, running and pending work and gives an action"
   assert.equal(workPlanStage({ ...item, agent_task_state: "needs_attention" }), "attention");
   assert.match(workPlanNextAction({ ...item, acceptance_state: "awaiting_acceptance" }, "approved", true), /验收/);
 });
+
+test("human items remain visible without implying acceptance", () => {
+  const human = { ...item, node: { depends_on: [], handling: "human" } };
+  assert.equal(workPlanStage(human), "pending");
+  assert.match(workPlanNextAction(human, "approved", false), /human delivery evidence/);
+});

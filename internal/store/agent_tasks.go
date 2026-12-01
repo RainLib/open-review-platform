@@ -165,7 +165,7 @@ func (s *PostgresStore) createAgentTask(ctx context.Context, actor, tenantSlug s
 		if !workPlanOwner(role) || item.Actor != actor || item.TenantID != tenantID {
 			return domain.AgentTask{}, ErrForbidden
 		}
-		if item.Generation != selection.workPlanGeneration || item.IssueState != "published" || item.ErrorCode != "" || item.Number <= 0 {
+		if item.Node.HumanHandled() || item.Generation != selection.workPlanGeneration || item.IssueState != "published" || item.ErrorCode != "" || item.Number <= 0 {
 			return domain.AgentTask{}, ErrConflict
 		}
 		if item.AgentTaskID != nil {

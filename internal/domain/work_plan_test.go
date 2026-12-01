@@ -21,6 +21,21 @@ func TestWorkPlanDAGAndFrozenIssueCriteria(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	routed := normal
+	routed.Items = slices.Clone(normal.Items)
+	routed.Items[0].Handling = "human"
+	if _, err := domain.NormalizeWorkPlan(routed); err == nil {
+		t.Fatal("human route requires an assignee")
+	}
+	routed.Items[0].AssigneeID = "123"
+	human, err := domain.NormalizeWorkPlan(routed)
+	if err != nil || !human.Items[0].HumanHandled() || human.SHA256() == normal.SHA256() {
+		t.Fatal("human route must be approved in the digest")
+	}
+	routed.Items[0].Handling = "unknown"
+	if _, err := domain.NormalizeWorkPlan(routed); err == nil {
+		t.Fatal("unknown route accepted")
+	}
 	assigned := normal
 	assigned.Items = slices.Clone(normal.Items)
 	assigned.Items[0].AssigneeID = "9007199254740993"

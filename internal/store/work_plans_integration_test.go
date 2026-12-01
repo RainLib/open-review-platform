@@ -353,3 +353,86 @@ func testWorkPlanCoordinatesNativeIssues(t *testing.T, orcaRun string) {
 		t.Fatalf("identical, freshly verified head did not open the start gate: %v", err)
 	}
 }
+
+func TestWorkPlanHumanRoutingPersistsAndReplayCannotAdmit(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(ctx, isolatedQueueDatabase(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := s.pool.Exec(ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tenant, install := uuid.New(), uuid.New()
+	exec(`INSERT INTO tenants (id,slug,name) VALUES($1,'human-route','Human route')`, tenant)
+	exec(`INSERT INTO memberships (tenant_id,subject,role,active) VALUES($1,'operator','owner',true)`, tenant)
+	exec(`INSERT INTO provider_installations(id,tenant_id,provider,external_id,repository_scope,api_base_url,credential_ref,verification_state) VALUES($1,$2,'github','fixture','team/repo','https://api.github.com','fixture','verified')`, install, tenant)
+	exec(`INSERT INTO provider_repository_inventory(installation_id,external_id,name) VALUES($1,'repo','team/repo')`, install)
+	workflow := domain.AgentWorkflowPolicy{Enabled: true, RequireCriterionEvidence: true, MaxRepairCycles: 1, MaxTaskAttempts: 2, RequiredChecks: []string{"CI"}}
+	_, err = s.SaveAgentTaskPolicy(ctx, "operator", "human-route", domain.AgentTaskPolicyInput{Provider: domain.ProviderGitHub, APIBaseURL: "https://api.github.com", Repository: "team/repo", Mode: "manual", DecisionBackend: "deterministic", Workflow: &workflow, MaxFeedbackCycles: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := func(key string) domain.WorkPlanItemInput {
+		return domain.WorkPlanItemInput{Key: key, InstallationID: install, Repository: "team/repo", Title: "Deliver " + key, Description: "Complete the deliverable", Scope: "Implementation and tests", AcceptanceCriteria: []string{"Evidence is reviewed"}}
+	}
+	human, downstream := node("human"), node("downstream")
+	human.Handling, human.AssigneeID = "human", "123"
+	downstream.Handling = "automation"
+	downstream.DependsOn = []string{"human"}
+	draft, err := s.CreateWorkPlan(ctx, "operator", "human-route", domain.WorkPlanDraft{IdempotencyKey: uuid.New(), Title: "Route work", Requirement: "Complete both items", Concurrency: 1, Items: []domain.WorkPlanItemInput{human, downstream}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := s.ApproveWorkPlan(ctx, "operator", "human-route", draft.ID, domain.WorkPlanApproval{Revision: draft.Revision, PlanSHA: draft.PlanSHA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writes := 0
+	writer := func(_ context.Context, p domain.ExternalIssuePublication) (string, string, error) {
+		writes++
+		if p.IssueID == plan.Items[0].ID && p.RequiredAssigneeID != 123 {
+			t.Fatal("assignee lost")
+		}
+		if p.IssueID == plan.Items[0].ID {
+			return "11", "https://github.com/team/repo/issues/11", nil
+		}
+		return "12", "https://github.com/team/repo/issues/12", nil
+	}
+	for _, i := range plan.Items {
+		if err := s.DeliverWorkPlanItem(ctx, i.ID, 1, writer); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.DeliverWorkPlanItem(ctx, plan.Items[0].ID, 1, writer); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.scheduleWorkPlanAdmissions(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.GetWorkPlan(ctx, "operator", "human-route", plan.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.PlanSHA != draft.PlanSHA || got.Items[0].Node.Handling != "human" || got.Items[0].AgentTaskID != nil || got.Items[0].IssueNumber != 11 || got.Items[1].AgentTaskID != nil || got.Items[1].DependenciesReady || !slices.Equal(got.Items[1].BlockedBy, []string{"human"}) {
+		t.Fatalf("unexpected persisted routing: %+v", got.Items)
+	}
+	if writes != 3 {
+		t.Fatalf("expected issue publication and assignee readback, got %d", writes)
+	}
+	in := workPlanDelivery{ID: got.Items[0].ID, PlanID: got.ID, Node: got.Items[0].Node, Number: 11, Provider: domain.ProviderGitHub, APIBase: "https://api.github.com"}.input()
+	if _, err := s.createAgentTask(ctx, "operator", "human-route", in, &agentIssueSelection{workPlanItemID: got.Items[0].ID, workPlanGeneration: 1}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("human route admitted: %v", err)
+	}
+	if _, err := s.CreateAgentTask(ctx, "operator", "human-route", in); !errors.Is(err, ErrConflict) {
+		t.Fatalf("manual admission bypass: %v", err)
+	}
+	var queued int
+	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM outbox_messages WHERE topic=$1 AND aggregate_id=$2 AND dedupe_key LIKE 'work-plan-admit:%'`, domain.WorkPlanIssueTopic, got.Items[0].ID).Scan(&queued); err != nil || queued != 0 {
+		t.Fatalf("human replay scheduled: %d %v", queued, err)
+	}
+}

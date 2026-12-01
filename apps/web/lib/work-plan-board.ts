@@ -7,7 +7,7 @@ export type BoardItem = {
   acceptance_state?: string;
   error_code?: string;
   dependencies_ready: boolean;
-  node: { depends_on: string[] };
+  node: { depends_on: string[]; handling?: "human" | "automation" };
 };
 
 // Only the control plane's current acceptance state can place work in Accepted.
@@ -37,6 +37,7 @@ export function workPlanNextAction(item: BoardItem, planState: string, zh: boole
   if (stage === "executing") return zh ? "在 Agent 任务中查看执行进度" : "Follow execution in Agent work";
   if (planState === "draft") return zh ? "审阅计划并等待批准发单" : "Review the plan and await approval to publish";
   if (item.issue_state === "queued" || item.issue_state === "unpublished") return zh ? "等待发单" : "Wait for Issue publication";
+  if (item.node.handling === "human") return zh ? "由负责人处理；人工交付证据尚无法在此验收" : "Assigned to a person; human delivery evidence cannot yet be accepted here";
   if (item.agent_task_id) return zh ? "打开 Agent 任务，准备或审批执行计划" : "Open Agent work to prepare or approve an execution plan";
   return zh ? "查看详情，确认任务接收状态" : "View details and confirm task intake status";
 }

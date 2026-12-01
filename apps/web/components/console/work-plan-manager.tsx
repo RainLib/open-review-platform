@@ -18,7 +18,7 @@ export type ParentDraftOrigin = {
   members: { installation_id: string; repository: string }[];
 };
 type Node = {
-  key: string; repository: string; assignee_id?: string; title: string; description: string; scope: string;
+  key: string; repository: string; assignee_id?: string; handling?: "human" | "automation"; title: string; description: string; scope: string;
   acceptance_criteria: string[]; depends_on: string[];
 };
 type Item = {
@@ -74,7 +74,7 @@ function draftTemplate() {
     requirement: "",
     concurrency: 2,
     items: [{
-      key: "first-deliverable", installation_id: "", repository: "", assignee_id: "", title: "",
+      key: "first-deliverable", installation_id: "", repository: "", assignee_id: "", handling: "automation", title: "",
       description: "", scope: "", acceptance_criteria: [""], depends_on: [],
     }],
   }, null, 2);
@@ -87,7 +87,7 @@ function parentTemplate(origin: ParentDraftOrigin) {
     items: Array.from({ length: 2 }, (_, i) => ({
       key: "", installation_id: origin.members.length === 2 ? origin.members[i].installation_id : "",
       repository: origin.members.length === 2 ? origin.members[i].repository : "",
-      assignee_id: "", title: "", description: "", scope: "", acceptance_criteria: [""], depends_on: [],
+      assignee_id: "", handling: "automation", title: "", description: "", scope: "", acceptance_criteria: [""], depends_on: [],
     })),
   }, null, 2);
 }
@@ -289,6 +289,7 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
                       </div>
                       <h3 className="mt-2 break-words text-sm font-semibold leading-5"><a className="luminous-focus rounded-sm" href={`#work-plan-item-${item.id}`} onClick={() => revealPlanAnchor(`work-plan-item-${item.id}`)}>{item.node.title}</a></h3>
                       {(item.agent_task_state || item.acceptance_state) && <p className="mt-2 break-words text-xs font-medium text-[var(--ls-text-secondary)]">{item.agent_task_state && workflowStatus(item.agent_task_state)}{item.agent_task_state && item.acceptance_state && " · "}{item.acceptance_state && (item.acceptance_state === "stale_acceptance" ? (zh ? "验收凭据需刷新" : "Acceptance evidence needs refresh") : workflowStatus(item.acceptance_state))}</p>}
+                      <p className="mt-2 text-xs font-medium">{item.node.handling === "human" ? (zh ? "人工处理" : "Human handling") : (zh ? "受控自动化" : "Governed automation")}</p>
                       <p className="mt-3 break-words text-sm leading-5 text-[var(--ls-text-secondary)]">{workPlanNextAction(item, detail.state, zh)}</p>
                       {item.blocked_by?.length > 0 && !item.dependencies_ready && <p className="mt-2 break-words text-xs text-[var(--ls-warning-text)]">{zh ? "受阻于" : "Blocked by"} · {item.blocked_by.join(", ")}</p>}
                       {item.error_code && <p className="mt-2 break-words text-xs text-[var(--ls-warning-text)]">{issueError[item.error_code] ?? item.error_code}</p>}
@@ -310,7 +311,7 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
             <form className="mt-4 space-y-3" onSubmit={save}>
               <div className="space-y-1">
                 <label htmlFor="work-plan-draft" className="block font-semibold">{detail ? zh ? "编辑工作计划" : "Edit draft" : zh ? "粘贴 Bot 输出的 JSON" : "Paste the planner's JSON"}</label>
-                <p className={secondary}>{zh ? "用 openreview-work-planner 生成草稿。需要指派员工时，在对应项的 assignee_id 填入目标平台的数字用户 ID（字符串）。保存后可预览，批准后发单。" : "Draft with openreview-work-planner. To assign an item, set assignee_id to the provider’s numeric user ID as a string. Save to preview and approve to publish."}</p>
+                <p className={secondary}>{zh ? "用 openreview-work-planner 生成草稿。每项 handling 选择 human 或 automation；人工处理必须指派员工，且其交付目前无法在此验证验收。需要指派员工时，在对应项的 assignee_id 填入目标平台的数字用户 ID（字符串）。保存后可预览，批准后发单。" : "Draft with openreview-work-planner. Set each handling route to human or automation; human work requires an assignee and its delivery cannot yet be verified here. To assign an item, set assignee_id to the provider’s numeric user ID as a string. Save to preview and approve to publish."}</p>
               </div>
               <textarea id="work-plan-draft" spellCheck={false} rows={detail ? 8 : 14} value={raw} onChange={event => setRaw(event.target.value)}
                 className="luminous-focus w-full rounded-lg border border-[var(--ls-line)] bg-[var(--ls-surface-muted)] p-3 font-mono text-xs" disabled={busy} />
@@ -392,6 +393,7 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
                   <div className="mt-3">
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="min-w-0">
+                      <p className={secondary}>{item.node.handling === "human" ? (zh ? "人工处理" : "Human handling") : (zh ? "受控自动化" : "Governed automation")}</p>
                       <p className={`break-all ${secondary}`}>{item.provider} / {item.node.repository} · <code>{item.node.key}</code></p>
                       {item.node.assignee_id && <p className={secondary}>{zh ? "计划负责人" : "Planned assignee"} · {item.provider === "github" ? "GitHub" : "GitLab"} ID {item.node.assignee_id}</p>}
                     </div>
