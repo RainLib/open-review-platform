@@ -3,7 +3,7 @@
   "id": "openreview-task-inbox",
   "name": "Open Review · 我的任务",
   "version": "0.1.0",
-  "description": "Read your assigned GitHub and GitLab issues and see Orca project and worktree status.",
+  "description": "Find and open Orca worktrees linked to your assigned GitHub and GitLab issues.",
   "engines": {
     "orca": ">=1.4.278"
   },

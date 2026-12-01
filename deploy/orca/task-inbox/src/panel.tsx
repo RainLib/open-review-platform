@@ -1,88 +1,217 @@
-import { atom, Badge, Button, Card, Heading, Input, Link, plugin, read, Row, Separator, set, Stack, Text, type PanelContext } from 'orca'
-import type { Inbox, InboxOptions, PersonalSource } from './protocol'
+import { atom, Badge, Button, Card, Collapsible, Heading, Input, Link, plugin, read, Row, Separator, set, Stack, Text, type PanelContext } from 'orca'
+import type { CloudView, Inbox, InboxOptions, Lookup, OpenResult, PersonalSource, WorktreeChoice } from './protocol'
 
 const github = atom('github-host', 'github.com', { persist: 'plugin' })
 const gitlab = atom('gitlab-host', 'gitlab.com', { persist: 'plugin' })
 const environment = atom('orca-environment', 'local', { persist: 'plugin' })
-const inbox = atom<Inbox | null>(null)
+const inbox = atom<{ data: Inbox; settings: string } | null>(null)
 const loading = atom(false)
 const error = atom(false)
+const expired = atom(false)
+type Detail = { issue: string; result?: Lookup; opening?: boolean; receipt?: { tree: WorktreeChoice; status: OpenResult['status'] } }
+const detail = atom<Detail | null>(null)
+const overview = atom<CloudView | 'loading' | 'unavailable' | null>(null)
+let inboxRequest: AbortController | undefined
+let detailRequest: AbortController | undefined
+let overviewRequest: AbortController | undefined
 
 const current = (): InboxOptions => ({ github: read(github), gitlab: read(gitlab), environment: read(environment) })
+function displayed() {
+  const view = read(inbox)
+  return view?.settings === JSON.stringify(current()) ? view.data : null
+}
 
-async function refresh(): Promise<void> {
-  if (read(loading)) return
-  const input = current()
-  const requested = JSON.stringify(input)
-  set(loading, true)
-  set(error, false)
+function clearView() {
+  inboxRequest?.abort()
+  detailRequest?.abort()
+  overviewRequest?.abort()
+  const previous = read(inbox)?.data
+  if (previous) void plugin.request('inbox.dismiss', { snapshot: previous.key }).catch(() => {})
   set(inbox, null)
+  set(detail, null)
+  set(overview, null)
+  set(error, false)
+  set(expired, false)
+  set(loading, false)
+}
+
+async function refresh() {
+  clearView()
+  const request = inboxRequest = new AbortController()
+  const input = current()
+  set(loading, true)
   try {
-    const data = await plugin.request('inbox.refresh', input, { timeoutMs: 32000 })
-    if (JSON.stringify(current()) === requested) set(inbox, data)
+    const data = await plugin.request('inbox.refresh', input, { signal: request.signal, timeoutMs: 60000 })
+    const settings = JSON.stringify(input)
+    if (!request.signal.aborted && JSON.stringify(current()) === settings) set(inbox, { data, settings })
   } catch {
-    set(error, true)
+    if (!request.signal.aborted) set(error, true)
   } finally {
-    set(loading, false)
+    if (!request.signal.aborted) set(loading, false)
+  }
+}
+
+async function lookup(snapshot: string, issue: string) {
+  if (snapshot !== displayed()?.key) return
+  detailRequest?.abort()
+  const request = detailRequest = new AbortController()
+  set(detail, { issue })
+  try {
+    const result = await plugin.request('inbox.lookup', { issue }, { signal: request.signal, timeoutMs: 90000 })
+    if (!request.signal.aborted) {
+      if (result.status === 'stale') expireView()
+      else set(detail, { issue, result })
+    }
+  } catch {
+    if (!request.signal.aborted) set(detail, { issue, result: { status: 'unavailable' } })
+  }
+}
+
+async function open(snapshot: string, issue: string, tree: WorktreeChoice) {
+  const selected = read(detail)
+  if (snapshot !== displayed()?.key || selected?.issue !== issue || selected.opening || selected.receipt ||
+      selected.result?.status !== 'ready' || !selected.result.worktrees.some((item) => item.key === tree.key)) return
+  detailRequest?.abort()
+  const request = detailRequest = new AbortController()
+  set(detail, { ...selected, opening: true })
+  try {
+    const receipt = await plugin.request('inbox.open', { choice: tree.key }, { signal: request.signal, timeoutMs: 120000 })
+    if (!request.signal.aborted) {
+      if (receipt.status === 'stale') expireView()
+      else set(detail, { issue, receipt: { tree, status: receipt.status } })
+    }
+  } catch {
+    if (!request.signal.aborted) set(detail, { issue, receipt: { tree, status: 'unconfirmed' } })
+  }
+}
+
+function expireView() {
+  clearView()
+  set(expired, true)
+}
+
+async function toggleOverview(snapshot: string) {
+  if (snapshot !== displayed()?.key) return
+  overviewRequest?.abort()
+  if (read(overview)) {
+    set(overview, null)
+    return
+  }
+  const request = overviewRequest = new AbortController()
+  set(overview, 'loading')
+  try {
+    const result = await plugin.request('inbox.overview', { snapshot }, { signal: request.signal, timeoutMs: 32000 })
+    if (!request.signal.aborted) set(overview, result)
+  } catch {
+    if (!request.signal.aborted) set(overview, 'unavailable')
   }
 }
 
 export function setup(ctx: PanelContext): () => void {
   void refresh()
   const timer = setInterval(() => {
-    if (read(ctx.visible)) void refresh()
+    const selected = read(detail)
+    const waiting = selected && (selected.opening || (!selected.result && !selected.receipt))
+    if (read(ctx.visible) && !read(loading) && !waiting && read(overview) !== 'loading') void refresh()
   }, 60000)
-  return () => clearInterval(timer)
+  return () => {
+    clearInterval(timer)
+    inboxRequest?.abort()
+    detailRequest?.abort()
+    overviewRequest?.abort()
+  }
 }
 
-function Issues(source: PersonalSource) {
-  const provider = source.provider === 'github' ? 'GitHub' : 'GitLab'
-  return (
-    <Card key={source.provider}>
-      <Stack gap="xs">
-        <Row justify="between">
-          <Heading>{provider}</Heading>
-          {source.account ? <Badge>{source.account}</Badge> : null}
-        </Row>
-        {source.status === 'account-changed' ? <Text muted>查询期间账号已切换，请刷新。</Text> : null}
-        {source.status === 'unavailable' ? <Text muted>请在本机配置对应的 gh 或 glab 登录。</Text> : null}
-        {source.status === 'ready' && source.issues.length === 0 ? <Text muted>没有分配给你的开放 Issue。</Text> : null}
-        {source.issues.map((issue) => <Link key={issue.url} href={issue.url}>{'#' + issue.number + ' ' + issue.title}</Link>)}
-      </Stack>
-    </Card>
-  )
+const receiptText: Record<OpenResult['status'], string> = {
+  requested: '已请求该环境的 Orca 窗口打开工作树，请在窗口中查看。',
+  accepted: 'Orca 已接受打开请求。此版本未提供桌面窗口回执。',
+  'no-window': '该环境没有打开的 Orca 桌面窗口，工作树未打开。',
+  'window-unavailable': '无法连接该环境的 Orca 桌面窗口，工作树未打开。',
+  unconfirmed: '无法确认打开请求的结果，请先检查该环境的 Orca 窗口。',
+  stale: '账号、指派、环境或工作树关联已变化，请刷新任务后重新选择。',
+  unavailable: '无法验证当前指派或访问该环境的工作树，请检查个人登录和 Orca 连接。'
+}
+
+function Worktrees(snapshot: string, selected: Detail) {
+  if (selected.receipt) return <Stack gap="xs">
+    <Text>{selected.receipt.tree.repo + ' / ' + selected.receipt.tree.name}</Text>
+    <Text>{receiptText[selected.receipt.status]}</Text>
+  </Stack>
+  const result = selected.result
+  if (!result) return <Text muted>正在核对当前指派并查询工作树…</Text>
+  if (result.status !== 'ready') return <Text>{receiptText[result.status]}</Text>
+  return <Stack gap="xs">
+    {result.worktrees.length === 0 ? <Text muted>{result.truncated ? '当前结果中没有关联的 Git 工作树。' : '所选环境没有关联此 Issue 的 Git 工作树。'}</Text> : null}
+    {result.worktrees.length > 1 ? <Text>找到多个关联工作树，请选择要打开的一项。</Text> : null}
+    {result.truncated ? <Text>Orca 的查询结果已截断，仅显示已返回的工作树。</Text> : null}
+    {result.worktrees.map((tree) => <Stack key={tree.key} gap="xs">
+      <Text>{tree.repo + ' / ' + tree.name}</Text>
+      <Text muted size="xs">{tree.host + ' · ' + tree.path}</Text>
+      <Button disabled={selected.opening} onPress={() => open(snapshot, selected.issue, tree)}>{'打开 ' + tree.name}</Button>
+    </Stack>)}
+    {selected.opening ? <Text muted>正在核对关联并请求打开…</Text> : null}
+  </Stack>
+}
+
+function Issues(snapshot: string, source: PersonalSource) {
+  const selected = read(detail)
+  return <Card key={source.provider}><Stack gap="xs">
+    <Row justify="between">
+      <Heading>{source.provider === 'github' ? 'GitHub' : 'GitLab'}</Heading>
+      {source.account ? <Badge>{source.account}</Badge> : null}
+    </Row>
+    {source.host ? <Text muted size="xs">{source.host}</Text> : null}
+    {source.status === 'account-changed' ? <Text muted>查询期间账号已切换，请刷新。</Text> : null}
+    {source.status === 'unavailable' ? <Text muted>无法读取个人指派，请检查本机对应的 gh 或 glab 登录。</Text> : null}
+    {source.status === 'ready' && source.issues.length === 0 ? <Text muted>没有分配给你的开放 Issue。</Text> : null}
+    {source.issues.map((issue) => <Stack key={issue.key} gap="xs">
+      <Link href={issue.url}>{'#' + issue.number + ' ' + issue.title}</Link>
+      <Text muted size="xs">{issue.url.split('/').slice(3, -2).filter((part) => part !== '-').join('/')}</Text>
+      <Button variant="outline" size="sm" onPress={() => lookup(snapshot, issue.key)}>
+        {selected?.issue === issue.key ? '重新查询工作树' : '查看关联工作树'}
+      </Button>
+      {selected?.issue === issue.key ? Worktrees(snapshot, selected) : null}
+    </Stack>)}
+  </Stack></Card>
+}
+
+function Overview(data: CloudView) {
+  return <Stack gap="xs">
+    <Text>{data.configured ? '已配置项目' : '暂时无法读取项目配置'}</Text>
+    {data.projects.map((p) => <Text key={p.host + p.path}>{p.name} · {p.host} · {p.path}</Text>)}
+    <Text>{data.observed ? '最近的工作区' : '暂时无法读取工作区'}</Text>
+    {data.worktrees.map((t, i) => <Text key={t.host + t.name + i}>{[t.name, t.host, t.agents.join(' / ')].filter(Boolean).join(' · ')}</Text>)}
+  </Stack>
 }
 
 export default function Panel() {
-  const data = read(inbox)
-  const busy = read(loading)
+  const data = displayed()
+  const cloud = data ? read(overview) : null
   const update = (target: typeof github) => (value: string) => {
+    clearView()
     set(target, value)
-    set(inbox, null)
   }
-  return (
-    <Stack gap="md">
-      <Row justify="between">
-        <Heading>我的任务</Heading>
-        <Button onPress={refresh} disabled={busy}>{busy ? '刷新中' : '刷新'}</Button>
-      </Row>
-      <Text muted size="xs">只显示当前登录账号的开放 Issue。每源最多 30 项，可见时每分钟更新。</Text>
-      <Input label="GitHub 主机" value={read(github)} onChange={update(github)} maxLength={253} />
-      <Input label="GitLab 主机" value={read(gitlab)} onChange={update(gitlab)} maxLength={253} />
-      <Input label="Orca 环境 ID 或名称" value={read(environment)} onChange={update(environment)} maxLength={100} />
-      {read(error) ? <Text>读取失败，请重新刷新。</Text> : null}
-      {data?.sources.map(Issues)}
-      <Separator />
-      <Heading>云端执行</Heading>
-      {data ? (
-        <Stack gap="xs">
-          <Text muted>{data.cloud.environment} · 状态和调度以 Orca 原生视图为准</Text>
-          <Text>{data.cloud.configured ? '已配置项目' : '暂时无法读取项目配置'}</Text>
-          {data.cloud.projects.map((project) => <Text key={project.host + project.path}>{project.name} · {project.host} · {project.path}</Text>)}
-          <Text>{data.cloud.observed ? '最近的工作区' : '暂时无法读取工作区'}</Text>
-          {data.cloud.worktrees.map((tree, idx) => <Text key={tree.host + tree.name + idx}>{[tree.name, tree.host, tree.agents.join(' / ')].filter(Boolean).join(' · ')}</Text>)}
-        </Stack>
-      ) : null}
-    </Stack>
-  )
+  return <Stack gap="md">
+    <Row justify="between">
+      <Heading>我的任务</Heading>
+      <Button onPress={refresh} disabled={read(loading)}>{read(loading) ? '刷新中' : '刷新'}</Button>
+    </Row>
+    <Text muted size="xs">显示本机个人账号最近获派的开放 Issue，每个来源最多 30 项。</Text>
+    <Text>{'工作树环境 · ' + (data?.environment || read(environment).trim() || 'local')}</Text>
+    {read(error) ? <Text>读取失败，请重新刷新。</Text> : null}
+    {read(expired) ? <Text>{receiptText.stale}</Text> : null}
+    {data?.sources.map((source) => Issues(data.key, source))}
+    <Collapsible title="连接设置">
+      <Stack gap="xs">
+        <Input label="GitHub 主机" value={read(github)} onChange={update(github)} maxLength={253} />
+        <Input label="GitLab 主机" value={read(gitlab)} onChange={update(gitlab)} maxLength={253} />
+        <Input label="Orca 环境 ID 或名称" value={read(environment)} onChange={update(environment)} maxLength={100} />
+      </Stack>
+    </Collapsible>
+    <Separator />
+    <Heading>管理 · 环境总览</Heading>
+    <Text muted size="xs">查看整个环境的项目配置和最近工作区。企业任务授权由 Open Review 控制台管理。</Text>
+    <Button disabled={!data} onPress={() => data && toggleOverview(data.key)}>{cloud ? '收起环境总览' : '查看环境总览'}</Button>
+    {cloud === 'loading' ? <Text muted>正在读取环境总览…</Text> : cloud === 'unavailable' ? <Text>暂时无法读取环境总览，请刷新。</Text> : cloud ? Overview(cloud) : null}
+  </Stack>
 }

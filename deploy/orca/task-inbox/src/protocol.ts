@@ -7,6 +7,7 @@ export type InboxOptions = {
 }
 
 export type PersonalIssue = {
+  key: string
   url: string
   title: string
   number: number
@@ -29,12 +30,23 @@ export type CloudView = {
 }
 
 export type Inbox = {
+  key: string
+  environment: string
   sources: PersonalSource[]
-  cloud: CloudView
 }
+
+export type WorktreeChoice = { key: string; name: string; repo: string; path: string; host: string }
+export type Lookup =
+  | { status: 'ready'; worktrees: WorktreeChoice[]; truncated: boolean }
+  | { status: 'stale' | 'unavailable' }
+export type OpenResult = { status: 'requested' | 'accepted' | 'no-window' | 'window-unavailable' | 'unconfirmed' | 'stale' | 'unavailable' }
 
 declare module 'orca' {
   interface PluginRequests {
     'inbox.refresh': { input: InboxOptions; output: Inbox }
+    'inbox.dismiss': { input: { snapshot: string }; output: null }
+    'inbox.lookup': { input: { issue: string }; output: Lookup }
+    'inbox.open': { input: { choice: string }; output: OpenResult }
+    'inbox.overview': { input: { snapshot: string }; output: CloudView }
   }
 }

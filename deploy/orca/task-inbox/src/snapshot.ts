@@ -1,125 +1,117 @@
-import type { CloudView, Inbox, InboxOptions, PersonalSource, Provider } from './protocol'
+import { randomUUID } from 'node:crypto'
+import { exactText, label, object, type RunCLI } from './cli.ts'
+import type { PersonalIssue, PersonalSource, Provider } from './protocol'
 
-export type ReadJSON = (tool: 'gh' | 'glab' | 'orca', argv: string[]) => Promise<unknown>
-
-type Obj = Record<string, unknown>
-const object = (value: unknown): Obj =>
-  value && typeof value === 'object' && !Array.isArray(value) ? (value as Obj) : {}
-const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : [])
-const clean = (value: unknown, max = 180): string =>
-  typeof value === 'string' ? value.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, max) : ''
-const number = (value: unknown): number =>
-  typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : 0
-
-function hostname(value: string): string {
-  const valueTrimmed = value.trim().toLowerCase()
-  if (!/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(valueTrimmed)) {
-    return ''
-  }
-  return valueTrimmed.length <= 253 ? valueTrimmed : ''
+type Account = { id: number; login: string }
+export type AssignedIssue = {
+  provider: Provider
+  host: string
+  account: Account
+  id: number
+  endpoint: string
+  item: PersonalIssue
 }
 
-function issueURL(value: unknown, host: string): string {
-  if (typeof value !== 'string' || value.length > 2048) return ''
-  try {
-    const url = new URL(value)
-    if (url.protocol !== 'https:' || url.host !== host || url.username || url.password || url.search || url.hash) return ''
-    return /^\/(?:[^/]+\/)+issues\/\d+$/.test(url.pathname) ? url.href : ''
-  } catch {
-    return ''
-  }
+export class StaleSelection extends Error {}
+
+function hostname(input: string): string {
+  const host = input.trim().toLowerCase()
+  return host.length <= 253 && /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(host) ? host : ''
 }
 
-async function personal(readJSON: ReadJSON, provider: Provider, input: string): Promise<PersonalSource> {
-  const host = hostname(input)
-  const result: PersonalSource = { provider, host, status: 'unavailable', account: '', issues: [] }
-  if (!host) return result
+const positive = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+const tool = (provider: Provider) => provider === 'github' ? 'gh' : 'glab'
+const get = (run: RunCLI, provider: Provider, host: string, endpoint: string) =>
+  run(tool(provider), ['api', '--hostname', host, '--method', 'GET', endpoint])
+
+async function activeAccount(run: RunCLI, provider: Provider, host: string): Promise<Account> {
+  // An editable host must already have a personal login in this machine's CLI config.
+  const args = ['config', 'get', 'user', ...(provider === 'gitlab' ? ['--global'] : []), '--host', host]
+  const configured = await run(tool(provider), args)
+  if (!exactText(configured, 255)) throw new Error('No local account')
+  const user = object(await get(run, provider, host, 'user'))
+  const login = provider === 'github' ? user.login : user.username
+  if (!positive(user.id) || !exactText(login, 255) || login !== configured) throw new StaleSelection()
+  return { id: user.id, login }
+}
+
+function assignedIssue(provider: Provider, host: string, account: Account, value: unknown) {
+  const row = object(value)
   const github = provider === 'github'
-  const tool = github ? 'gh' : 'glab'
-  const request = (endpoint: string) => readJSON(tool, ['api', '--hostname', host, endpoint])
+  if (row.state !== (github ? 'open' : 'opened') || row.pull_request != null) return
+  if (row.assignees !== undefined && !Array.isArray(row.assignees)) return
+  const owners = Array.isArray(row.assignees) ? row.assignees : [row.assignee]
+  if (!owners.some((owner) => object(owner).id === account.id)) return
+  const number = github ? row.number : row.iid
+  const url = github ? row.html_url : row.web_url
+  if (!positive(row.id) || !positive(number) || !exactText(url, 2048) || !url.startsWith('https://' + host + '/')) return
+  let path: string
   try {
-    // Both endpoints use the active, machine-local CLI login, never a team token from the panel.
-    const before = object(await request('user'))
-    const id = number(before.id)
-    const account = clean(github ? before.login : before.username)
-    if (!id || !account) return result
-    const assigned = await request(github
+    const parsed = new URL(url)
+    if (parsed.origin + parsed.pathname !== url || parsed.host !== host || /%(2f|5c|00)/i.test(parsed.pathname)) return
+    path = parsed.pathname
+  } catch {
+    return
+  }
+  let endpoint: string
+  if (github) {
+    const match = /^\/([a-z0-9_.-]+\/[a-z0-9_.-]+)\/issues\/([1-9]\d*)$/i.exec(path)
+    if (!match || match[2] !== String(number)) return
+    endpoint = 'repos/' + match[1] + '/issues/' + number
+  } else {
+    const match = /^\/(?:[^/]+\/){2,}-\/(?:issues|work_items)\/([1-9]\d*)$/.exec(path)
+    if (!match || match[1] !== String(number) || !positive(row.project_id)) return
+    endpoint = 'projects/' + row.project_id + '/issues/' + number
+  }
+  return { id: row.id, endpoint, url, number, title: label(row.title) }
+}
+
+export async function personal(run: RunCLI, provider: Provider, input: string) {
+  const host = hostname(input)
+  const source: PersonalSource = { provider, host, status: 'unavailable', account: '', issues: [] }
+  const issues = new Map<string, AssignedIssue>()
+  if (!host) return { source, issues }
+  try {
+    const account = await activeAccount(run, provider, host)
+    const rows = await get(run, provider, host, provider === 'github'
       ? 'user/issues?filter=assigned&state=open&sort=updated&per_page=30'
       : 'issues?scope=assigned_to_me&state=opened&order_by=updated_at&sort=desc&per_page=30')
-    if (!Array.isArray(assigned)) return result
-    const after = object(await request('user'))
-    if (number(after.id) !== id || clean(github ? after.login : after.username) !== account) {
-      return { ...result, status: 'account-changed' }
-    }
+    if (!Array.isArray(rows)) return { source, issues }
+    const after = await activeAccount(run, provider, host)
+    if (account.id !== after.id || account.login !== after.login) throw new StaleSelection()
     const seen = new Set<string>()
-    for (const value of assigned.slice(0, 30)) {
-      const row = object(value)
-      if (row.state !== (github ? 'open' : 'opened') || row.pull_request) continue
-      const owners = [...list(row.assignees), row.assignee].map((person) => number(object(person).id))
-      if (!owners.includes(id)) continue
-      const url = issueURL(github ? row.html_url : row.web_url, host)
-      const item = number(github ? row.number : row.iid)
-      const title = clean(row.title)
-      if (!url || !title || !item || seen.has(url)) continue
-      seen.add(url)
-      result.issues.push({ url, title, number: item })
+    for (const row of rows.slice(0, 30)) {
+      const match = assignedIssue(provider, host, account, row)
+      if (!match || !match.title || seen.has(match.url)) continue
+      seen.add(match.url)
+      const item = { key: randomUUID(), url: match.url, number: match.number, title: match.title }
+      issues.set(item.key, { provider, host, account, id: match.id, endpoint: match.endpoint, item })
+      source.issues.push(item)
     }
-    return { ...result, account, status: 'ready' }
-  } catch {
-    // A failed or unconfigured source must not prevent the other source from rendering.
-    return result
+    source.status = 'ready'
+    source.account = account.login
+  } catch (error) {
+    if (error instanceof StaleSelection) source.status = 'account-changed'
   }
+  return { source, issues }
 }
 
-async function cloudView(readJSON: ReadJSON, environmentInput: string): Promise<CloudView> {
-  const environment = environmentInput.trim() || 'local'
-  const out: CloudView = { environment, configured: false, observed: false, projects: [], worktrees: [] }
-  if (environment.length > 100 || /^-|[\x00-\x1f\x7f]/.test(environment)) return out
-  async function rows(args: string[], key: string): Promise<unknown[]> {
-    const reply = object(await readJSON('orca', [...args, '--environment', environment, '--json']))
-    const value = object(reply.result)[key]
-    if (reply.ok !== true || !Array.isArray(value)) throw new Error('Orca snapshot not available')
-    return value
+// Bracket native reads with the exact issue and active login. An action runs only after
+// the second check, including when two local accounts are assigned to the same issue.
+export async function whileAssigned<T>(run: RunCLI, issue: AssignedIssue, read: () => Promise<T>): Promise<T> {
+  const { provider, host, account } = issue
+  async function checkAccount() {
+    const current = await activeAccount(run, provider, host)
+    if (current.id !== account.id || current.login !== account.login) throw new StaleSelection()
   }
-  const [setups, worktrees] = await Promise.allSettled([
-    rows(['project', 'setups'], 'setups'),
-    rows(['worktree', 'ps', '--limit', '12'], 'worktrees')
-  ])
-  if (setups.status === 'fulfilled') {
-    out.configured = true
-    out.projects = setups.value.slice(0, 30).flatMap((entry) => {
-      const row = object(entry)
-      const name = clean(row.displayName ?? row.projectName ?? row.projectId)
-      const path = clean(row.path, 300)
-      return name && path ? [{ name, path, host: clean(row.hostId) || environment }] : []
-    })
+  async function checkIssue() {
+    const row = assignedIssue(provider, host, account, await get(run, provider, host, issue.endpoint))
+    if (!row || row.id !== issue.id || row.url !== issue.item.url || row.endpoint !== issue.endpoint) throw new StaleSelection()
   }
-  if (worktrees.status === 'fulfilled') {
-    out.observed = true
-    out.worktrees = worktrees.value.slice(0, 12).flatMap((entry) => {
-      const row = object(entry)
-      const short = clean(row.displayName ?? row.name ?? row.branch ?? row.path)
-      const repo = clean(row.repo)
-      const name = short && repo ? repo + ' / ' + short : short
-      if (!name) return []
-      const agents = list(row.agents).slice(0, 6).flatMap((value) => {
-        const agent = object(value)
-        const label = clean(agent.agentId ?? agent.agent ?? agent.kind ?? agent.name)
-        const state = clean(agent.state ?? agent.status)
-        const hint = [label, state].filter(Boolean).join(' · ')
-        return hint ? [hint] : []
-      })
-      return [{ name, host: clean(row.host ?? row.hostId) || environment, agents }]
-    })
-  }
-  return out
-}
-
-export async function readInbox(readJSON: ReadJSON, options: InboxOptions): Promise<Inbox> {
-  const [github, gitlab, cloud] = await Promise.all([
-    personal(readJSON, 'github', options.github),
-    personal(readJSON, 'gitlab', options.gitlab),
-    cloudView(readJSON, options.environment)
-  ])
-  return { sources: [github, gitlab], cloud }
+  await checkAccount()
+  await checkIssue()
+  const result = await read()
+  await checkIssue()
+  await checkAccount()
+  return result
 }

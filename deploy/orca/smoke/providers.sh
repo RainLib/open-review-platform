@@ -1,5 +1,5 @@
 #!/bin/sh
-# Offline fixture for the two documented "assigned to me" requests.
+# Offline personal CLI login, assigned-issue and exact issue fixtures.
 set -eu
 [ -z "${GH_TOKEN:-}" ] && [ -z "${GLAB_TOKEN:-}" ] || exit 7
 tool=$(basename "$0")
@@ -19,18 +19,17 @@ if [ "${1:-}" = auth ]; then
   printf '%s\n' "$delivered"
   exit
 fi
-[ "$1" = api ] && [ "$2" = --hostname ] || exit 2
-case "$#" in
-  4) endpoint=$4 ;;
-  6)
-    [ "$4" = --method ] && [ "$5" = GET ] && [ "$6" = user ] || exit 2
-    [ -s "$HOME/.fixture-login-$tool" ] || exit 8
-    endpoint=$6
-    ;;
-  *) exit 2 ;;
-esac
 login=$(cat "$HOME/pilot-principal")
 case "$login" in alice) user_id=101 ;; bob) user_id=202 ;; *) exit 3 ;; esac
+[ -s "$HOME/.fixture-login-$tool" ] || exit 8
+if [ "$1" = config ]; then
+  case "$tool:$*" in
+    'gh:config get user --host github.com'|'glab:config get user --global --host gitlab.com') printf '%s\n' "$login"; exit ;;
+    *) exit 2 ;;
+  esac
+fi
+[ "$#" -eq 6 ] && [ "$1" = api ] && [ "$2" = --hostname ] && [ "$4" = --method ] && [ "$5" = GET ] || exit 2
+endpoint=$6
 
 case "$tool:$3" in
   gh:github.com)
@@ -39,6 +38,9 @@ case "$tool:$3" in
     number_key=number
     url_prefix=https://github.com/openreview-fixture/api/issues
     state=open
+    detail=repos/openreview-fixture/api/issues
+    alice=11
+    bob=22
     query='user/issues?filter=assigned&state=open&sort=updated&per_page=30'
     ;;
   glab:gitlab.com)
@@ -47,6 +49,9 @@ case "$tool:$3" in
     number_key=iid
     url_prefix=https://gitlab.com/openreview-fixture/web/-/issues
     state=opened
+    detail=projects/51/issues
+    alice=22
+    bob=11
     query='issues?scope=assigned_to_me&state=opened&order_by=updated_at&sort=desc&per_page=30'
     ;;
   *) exit 4 ;;
@@ -54,12 +59,19 @@ esac
 
 if [ "$endpoint" = user ]; then
   jq -n --argjson id "$user_id" --arg key "$name_key" --arg login "$login" '{id:$id,($key):$login}'
-elif [ "$endpoint" = "$query" ]; then
-  # Return both accounts' issues intentionally. The view must still isolate by actual assignee.
-  jq -n --arg u "$url_key" --arg n "$number_key" --arg prefix "$url_prefix" --arg state "$state" '
-    [{assignees:[{id:101}],($n):11,($u):($prefix+"/11"),state:$state,title:"Alice fixture"},
-     {assignees:[{id:202}],($n):22,($u):($prefix+"/22"),state:$state,title:"Bob fixture"}]
-  '
 else
-  exit 5
+  case "$endpoint" in
+    "$query") item=0 ;;
+    "$detail/$alice"|"$detail/$bob") item=${endpoint##*/} ;;
+    *) exit 5 ;;
+  esac
+  # The list deliberately includes both accounts. Detail and list agree on immutable identity.
+  jq -n --arg u "$url_key" --arg n "$number_key" --arg prefix "$url_prefix" --arg state "$state" \
+    --argjson alice "$alice" --argjson bob "$bob" --argjson item "$item" '
+    def issue($owner; $num; $title):
+      {id:(800 + $num), project_id:51, assignees:[{id:$owner}], ($n):$num,
+       ($u):($prefix + "/" + ($num | tostring)), state:$state, title:$title};
+    [issue(101; $alice; "Alice fixture"), issue(202; $bob; "Bob fixture")] |
+    if $item == 0 then . else map(select(.[$n] == $item))[0] end
+  '
 fi
