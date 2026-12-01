@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"time"
 
@@ -54,6 +55,8 @@ func (c *Client) Follow(ctx context.Context, opts FollowOptions, emit func(Follo
 		return fmt.Errorf("no repository routes on the selected Run's Orca server")
 	}
 	seen := map[string]bool{}
+	linked := map[string]string{}
+	last := map[string]FollowEvent{}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -68,17 +71,33 @@ func (c *Client) Follow(ctx context.Context, opts FollowOptions, emit func(Follo
 		}
 		var batch []entry
 		flush := func() error {
-			results := make([]FollowEvent, len(batch))
+			type result struct {
+				event             FollowEvent
+				linked, automatic bool
+			}
+			results := make([]result, len(batch))
 			var group sync.WaitGroup
 			for i, next := range batch {
+				attached := linked[next.ticket.AttemptID]
 				group.Go(func() {
-					results[i] = c.followTicket(ctx, next.dir, next.ticket, routes, opts.From, opts.CollectRoot, opts.CollectRepo)
+					e, ok, automatic := c.followTicket(ctx, next.dir, next.ticket, routes, opts.From, opts.CollectRoot, opts.CollectRepo, attached)
+					results[i] = result{e, ok, automatic}
 				})
 			}
 			group.Wait()
-			for _, event := range results {
-				if err := emit(event); err != nil {
-					return err
+			for _, result := range results {
+				event := result.event
+				if result.linked && event.Receipt != nil {
+					linked[event.AttemptID] = event.Receipt.Dispatch
+				}
+				if !result.automatic && event.State == "dispatched" || result.automatic && event.State == "candidate_imported" {
+					seen[event.AttemptID] = true
+				}
+				if prev, ok := last[event.AttemptID]; !ok || !reflect.DeepEqual(prev, event) {
+					if err := emit(event); err != nil {
+						return err
+					}
+					last[event.AttemptID] = event
 				}
 			}
 			batch = batch[:0]
@@ -100,9 +119,6 @@ func (c *Client) Follow(ctx context.Context, opts FollowOptions, emit func(Follo
 				// Do not touch a canceled, completed or expired adapter ticket.
 				continue
 			}
-			if opts.CollectRoot == "" {
-				seen[child.Name()] = true
-			}
 			batch = append(batch, entry{dir: dir, ticket: t})
 			if len(batch) == 4 {
 				if err := flush(); err != nil {
@@ -123,43 +139,57 @@ func (c *Client) Follow(ctx context.Context, opts FollowOptions, emit func(Follo
 	}
 }
 
-func (c *Client) followTicket(ctx context.Context, dir string, t Ticket, routes []route, from, collectRoot, collectRepo string) FollowEvent {
+func (c *Client) followTicket(ctx context.Context, dir string, t Ticket, routes []route, from, legacyRoot, legacyRepo, attached string) (FollowEvent, bool, bool) {
 	event := FollowEvent{AttemptID: t.AttemptID, Item: t.WorkPlan.ItemKey, State: "recovery_required"}
 	target, err := findRoute(t, routes)
 	if err != nil || target.On != "" {
 		event.State = "route_unavailable"
-		return event
+		return event, false, false
+	}
+	root := target.CandidateRoot
+	if legacyRoot != "" && target.OrcaRepo == legacyRepo {
+		if root != "" && root != legacyRoot {
+			event.State = "collection_mapping_required"
+			return event, false, true
+		}
+		root = legacyRoot
+	}
+	automatic := root != ""
+	if automatic && c.selectedEnvironment() != "local" {
+		event.State = "collection_mapping_required"
+		return event, false, true
 	}
 	receipt, err := loadReceipt(dir, t)
 	if errors.Is(err, os.ErrNotExist) {
-		receipt, err = c.start(ctx, dir, t, target, from, collectRoot != "" && target.OrcaRepo == collectRepo)
+		receipt, err = c.start(ctx, dir, t, target, from, automatic)
 	}
 	if err != nil {
 		if errors.Is(err, errDependencyPreflight) {
 			event.State = "dependency_preflight_failed"
 		}
-		return event
+		return event, false, automatic
 	}
 	event.Receipt = &receipt
-	// An old manually recovered receipt may point to another host. Never
-	// attach a link on a different server from the one that issued it.
-	boundRoute, err := loadClaim(dir, t)
-	if err != nil || boundRoute.Route.On != "" || boundRoute.Route.OrcaRepo != target.OrcaRepo {
+	bound, err := loadClaim(dir, t)
+	if err != nil || !sameRouteIdentity(bound.Route, target) {
 		event.State = "reference_pending"
-		return event
+		return event, false, automatic
+	}
+	if attached != receipt.Dispatch {
+		var result struct{}
+		refs := []string{"reference", "add", t.WorkPlan.IssueURL}
+		if t.ParentIssue != nil && t.ParentIssue.URL != t.WorkPlan.IssueURL {
+			refs = append(refs, t.ParentIssue.URL)
+		}
+		if err := c.call(ctx, "", append(refs, "--worktree", "id:"+receipt.Workspace,
+			"--environment", c.selectedEnvironment(), "--json"), &result); err != nil {
+			event.State = "reference_pending"
+			return event, false, automatic
+		}
 	}
 	event.State = "dispatched"
-	var result struct{}
-	refs := []string{"reference", "add", t.WorkPlan.IssueURL}
-	if t.ParentIssue != nil && t.ParentIssue.URL != t.WorkPlan.IssueURL {
-		refs = append(refs, t.ParentIssue.URL)
+	if automatic {
+		event.State = c.collect(ctx, dir, t, target, receipt, root, target.OrcaRepo)
 	}
-	if err := c.call(ctx, "", append(refs, "--worktree", "id:"+receipt.Workspace,
-		"--environment", c.selectedEnvironment(), "--json"), &result); err != nil {
-		event.State = "reference_pending"
-	}
-	if collectRoot != "" && event.State == "dispatched" {
-		event.State = c.collect(ctx, dir, t, target, receipt, collectRoot, collectRepo)
-	}
-	return event
+	return event, true, automatic
 }

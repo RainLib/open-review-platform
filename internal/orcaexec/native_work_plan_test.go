@@ -107,7 +107,7 @@ func TestNativeGovernedWorkPlanFollow(t *testing.T) {
 	for i, item := range draft.Items {
 		key := item.Key
 		baseDir := filepath.Join(home, "projects", key)
-		routes = append(routes, route{Repository: repos[i], Run: run.RunID, OrcaRepo: repoIDFor(baseDir)})
+		routes = append(routes, route{Repository: repos[i], Run: run.RunID, OrcaRepo: repoIDFor(baseDir), CandidateRoot: filepath.Join(home, "orca/workspaces", key)})
 		ticket := testTicket(repos[i])
 		ticket.BaseSHA = strings.TrimSpace(string(git(baseDir, "rev-parse", "HEAD")))
 		ticket.Plan = "PILOT_CODE. Update the README using the tracked fixture skill. expected-contract=" + key
@@ -123,28 +123,36 @@ func TestNativeGovernedWorkPlanFollow(t *testing.T) {
 	if err = publish(q.root, "routes.json", routes); err != nil {
 		t.Fatal(err)
 	}
-	opts := FollowOptions{Root: q.root, Routes: filepath.Join(q.root, "routes.json"), Plan: plan, Run: run.RunID, From: terminal.Terminal.Handle, Once: true}
-	var events []FollowEvent
-	for range 2 {
-		var batch []FollowEvent
-		err = client.Follow(ctx, opts, func(e FollowEvent) error { batch = append(batch, e); return nil })
-		if err != nil || len(batch) != 2 {
-			t.Fatalf("native follow: %+v %v", batch, err)
+	opts := FollowOptions{Root: q.root, Routes: filepath.Join(q.root, "routes.json"), Plan: plan, Run: run.RunID, From: terminal.Terminal.Handle}
+	followCtx, stopFollow := context.WithCancel(ctx)
+	eventsByAttempt := map[string]FollowEvent{}
+	imported := map[string]bool{}
+	err = client.Follow(followCtx, opts, func(e FollowEvent) error {
+		if e.Receipt != nil {
+			if old, ok := eventsByAttempt[e.AttemptID]; ok && old.Receipt.Dispatch != e.Receipt.Dispatch {
+				t.Errorf("duplicate dispatch for %s", e.AttemptID)
+			}
+			eventsByAttempt[e.AttemptID] = e
 		}
-		if events != nil && (batch[0].Receipt == nil || batch[1].Receipt == nil ||
-			batch[0].Receipt.Dispatch != events[0].Receipt.Dispatch || batch[1].Receipt.Dispatch != events[1].Receipt.Dispatch) {
-			t.Fatal("following the same Work Plan produced a different native dispatch")
-		}
-		events = batch
-		for _, e := range events {
-			if e.State != "dispatched" || e.Receipt == nil || e.Receipt.Run != run.RunID {
-				t.Fatalf("native launch or Issue linking did not settle: %+v", e)
+		if e.State == "candidate_imported" {
+			imported[e.AttemptID] = true
+			if len(imported) == 2 {
+				stopFollow()
 			}
 		}
+		return nil
+	})
+	stopFollow()
+	if err != context.Canceled || len(imported) != 2 || len(eventsByAttempt) != 2 {
+		t.Fatalf("native auto collection: %+v %+v %v", eventsByAttempt, imported, err)
 	}
+	var events []FollowEvent
+	for _, e := range eventsByAttempt {
+		events = append(events, e)
+	}
+
 	for _, e := range events {
 		ticket := tickets[e.AttemptID]
-		dir := filepath.Join(q.root, ticket.AttemptID)
 		var refs struct{ References []struct{ URL string } }
 		if err := client.call(ctx, "", []string{"reference", "list", "--worktree", "id:" + e.Receipt.Workspace, "--environment", "local", "--json"}, &refs); err != nil ||
 			len(refs.References) != 1 || refs.References[0].URL != ticket.WorkPlan.IssueURL {
@@ -152,13 +160,7 @@ func TestNativeGovernedWorkPlanFollow(t *testing.T) {
 		}
 		waitWorker(*e.Receipt)
 		_, worktree, _ := strings.Cut(e.Receipt.Workspace, "::")
-		patchFile := filepath.Join(q.root, ticket.AttemptID+".diff")
-		if err = os.WriteFile(patchFile, git(worktree, "diff", "--binary", "--no-ext-diff", ticket.BaseSHA, "HEAD", "--"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err = client.Import(ctx, dir, patchFile); err != nil {
-			t.Fatal(err)
-		}
+
 		// The fixture checkout's commit stands in for an independently
 		// validated published Draft. This does not contact either provider.
 		head := strings.TrimSpace(string(git(worktree, "rev-parse", "HEAD")))
@@ -189,6 +191,7 @@ func TestNativeGovernedWorkPlanFollow(t *testing.T) {
 	go func() { _, _ = q.AwaitPatch(ctx, wrong) }()
 	waitFixtureTicket(t, filepath.Join(q.root, wrong.AttemptID))
 	var blocked []FollowEvent
+	opts.Once = true
 	if err := client.Follow(ctx, opts, func(e FollowEvent) error { blocked = append(blocked, e); return nil }); err != nil ||
 		len(blocked) != 1 || blocked[0].State != "dependency_preflight_failed" || blocked[0].Receipt != nil {
 		t.Fatalf("a mismatched sibling allowed an Agent to start: %+v %v", blocked, err)

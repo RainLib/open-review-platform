@@ -18,7 +18,7 @@ func (c *Client) collect(ctx context.Context, dir string, t Ticket, target route
 		return "collection_mapping_required"
 	}
 	claim, err := loadClaim(dir, t)
-	if err != nil || claim.Route != target || !r.valid(t, claim) {
+	if err != nil || !sameRouteIdentity(claim.Route, target) || !r.valid(t, claim) {
 		return "recovery_required"
 	}
 	_, path, ok := strings.Cut(r.Workspace, "::")

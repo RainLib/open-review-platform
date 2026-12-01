@@ -86,6 +86,13 @@ function finish(spec) {
       appendFileSync(cwd + '/README.md', '\nDeterministic review candidate\n')
       git('add', 'README.md')
       git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Prepare a review candidate')
+      if (spec.includes('.openreview-candidate.patch')) {
+        const base = spec.match(/verify HEAD is exactly ([a-f0-9]{40,64})/)?.[1]
+        if (!base) throw new Error('missing frozen base for candidate export')
+        const patch = execFileSync('git', ['-C', cwd, 'diff', '--binary', '--no-ext-diff', base, '--', '.',
+          ':(exclude).openreview-candidate.patch', ':(exclude).openreview-candidate.patch.tmp'])
+        writeFileSync(cwd + '/.openreview-candidate.patch', patch, { mode: 0o600 })
+      }
     }
     sha = git('rev-parse', 'HEAD')
     if (phase === 'review' &&

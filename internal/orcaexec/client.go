@@ -18,9 +18,10 @@ import (
 
 type route struct {
 	Repository
-	Run      string `json:"run_id"`
-	OrcaRepo string `json:"orca_repository_id"`
-	On       string `json:"on,omitempty"`
+	Run           string `json:"run_id"`
+	OrcaRepo      string `json:"orca_repository_id"`
+	On            string `json:"on,omitempty"`
+	CandidateRoot string `json:"candidate_root,omitempty"`
 }
 
 var (
@@ -31,8 +32,13 @@ var (
 
 func (r route) valid() bool {
 	return r.Repository.valid() && domain.ValidOrcaRunID(r.Run) && opaqueID.MatchString(r.OrcaRepo) &&
+		(r.CandidateRoot == "" || r.On == "" && filepath.IsAbs(r.CandidateRoot) && filepath.Clean(r.CandidateRoot) == r.CandidateRoot && !strings.ContainsAny(r.CandidateRoot, "\x00\r\n")) &&
 		(r.On == "" || (!strings.HasPrefix(r.On, "-") && strings.TrimSpace(r.On) == r.On &&
 			len(r.On) < 128 && !strings.ContainsAny(r.On, "\x00\r\n")))
+}
+
+func sameRouteIdentity(a, b route) bool {
+	return a.Repository == b.Repository && a.Run == b.Run && a.OrcaRepo == b.OrcaRepo && a.On == b.On
 }
 
 type claim struct {
