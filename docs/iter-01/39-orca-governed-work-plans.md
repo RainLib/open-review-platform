@@ -5,7 +5,8 @@
 ```text
 Orca 协调 Agent + Planner Skill → 带 orca_run_id 的 Work Plan 草稿
   → Work Plan 发单审批 → GitHub / GitLab 各仓原生 Issue
-  → 每项原有代码方案审批、上游精确 SHA 验收和并发门禁
+  → 已发布 Issue 选择员工、机器人或退回
+  → 机器人经代码方案审批、上游精确 SHA 验收和并发门禁
   → 活跃票据 → openreview-orca follow → 同 Run 的各仓 worktree
   → 候选补丁交回原 Adapter → 固定验证器 → 分仓 Draft PR/MR
   → 同 Run 中另起复审 Worker，按 Draft 的当前 head SHA 检查
@@ -15,7 +16,7 @@ Orca 协调 Agent + Planner Skill → 带 orca_run_id 的 Work Plan 草稿
 
 在一个已登记的项目上下文中用 Orca 原生 `orchestration run-create` 建 Run。让这个协调会话先执行 `openreview-work-planner` 的 **Orca-governed Work Plan** 模式，传入总 Issue 或需求、授权仓库清单和该 Run 的 ID。Agent 读取各仓的 `AGENTS.md`、Skills 和验收入口，只返回草稿。已知总 Issue 时，可用 `orca reference add` 挂到协调 worktree，草稿也记录来源链接。
 
-草稿与[普通 Work Plan](36-work-plans.md)同格式，顶层增加 `"orca_run_id": "run_…"`。在控制台导入时，审批人会看到该字段。保存草稿不会发单或启动 Worker。计划的 `revision` 和 `plan_sha256` 同时冻结拆解内容和 Run。每项只有一个可写交付仓库。`parent_issue` 可用于[关联总单](37-aggregate-work-plans.md)，不改变分仓执行。编译时需要 `../proto` 等外部仓库，使用[固定提交的只读同级依赖](40-sibling-workspace-dependencies.md)。
+草稿与[普通 Work Plan](36-work-plans.md)同格式，顶层增加 `"orca_run_id": "run_…"`。除了控制台导入，还可以用可信的 `openreview-orca plan` 启动原生 Planner 并将草稿交给现有 API。[Planner 入口](../../internal/orcaplanner/README.md)保存草稿不会发单或启动 Worker。计划的 `revision` 和 `plan_sha256` 同时冻结拆解内容和 Run。每项只有一个可写交付仓库。`parent_issue` 可用于[关联总单](37-aggregate-work-plans.md)，不改变分仓执行。编译时需要 `../proto` 等外部仓库，使用[固定提交的只读同级依赖](40-sibling-workspace-dependencies.md)。
 
 ## 2. 配置可信桥接并批准
 
@@ -38,9 +39,9 @@ go build -o /tmp/openreview-orca ./cmd/openreview-orca
 
 ## 3. 交回候选和复审
 
-保持现有受控交接。[`openreview-orca status` 与 `import`](35-orca-execution-and-context.md) 只接受原 Dispatch 完成后的候选补丁。候选导出仍由受信任的操作者执行，配对模式为同一命令带上 `--environment`。Adapter 仍负责重新应用到固定基线、权限与路径校验、扫描、实际验证和发布分仓 Draft。
+要自动交回候选，在执行节点本机以 `--environment local` 运行 `follow`，在每条可信路由设置 `candidate_root`，例如 `/home/orca/orca/workspaces/api`。各项目分别映射自己的根目录。编码 Worker 产出 `.openreview-candidate.patch`，桥接器等待原 Dispatch 成功，确认工作树和活跃票据后导入。Adapter 在固定基线上独立验证并发布 Draft。没有本机路径映射时，操作者可以使用显式导入。[手动交接命令](35-orca-execution-and-context.md)
 
-拿到实际 Draft URL 后，协调 Agent 在原 Run 以 `orchestration worker-start` 启动独立复审，使用实际 PR/MR 当前的 head SHA 和单独 worktree，复用项目评审 Skill。若 repo 尚未获得该对象，先在正确执行端同步该 Draft，再检查 SHA。当前仍由协调 Agent 发起复审，桥接器不自动导出补丁、不替发 Draft 或批准合并。Orca 的复审报告、独立 CI 和人工验收是不同记录，旧 SHA 的结果不能放行更新后的 Draft。
+拿到实际 Draft URL 后，协调 Agent 在原 Run 以 `orchestration worker-start` 启动独立复审，使用实际 PR/MR 当前的 head SHA 和单独 worktree，复用项目评审 Skill。若 repo 尚未获得该对象，先在正确执行端同步该 Draft，再检查 SHA。同 Run 的 Orca 复审由协调 Agent 发起。控制面的常规 PR Review 由 webhook 或交付监控触发。独立 CI、逐项验收、受保护分支上的合并回执均绑定本次提交。[完整决策与员工接入流程](42-risk-routed-delivery.md)
 
 ## 验证
 

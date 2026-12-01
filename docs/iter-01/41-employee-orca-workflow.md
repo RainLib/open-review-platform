@@ -1,6 +1,6 @@
 # 41 — 员工如何从 Orca 桌面接手 AI 工程任务
 
-本页面向要落地首批试用的研发、平台和运维团队。第一站是 GitHub 私有仓。GitLab 使用同一 Work Plan 和本实例的原生用户 ID，保留独立的实网验收。此页描述「制作流水线」分支。
+本页面向要落地首批试用的研发、平台和运维团队。第一站是 GitHub 私有仓。GitLab 使用同一 Work Plan 和本实例的原生用户 ID，保留独立的实网验收。下文保留首轮桌面试点的现场记录。发单后分流、候选自动交回和按风险合并的现行操作见[从需求拆解到按风险合并](42-risk-routed-delivery.md)。
 
 ## 去哪里看和操作
 
@@ -26,16 +26,18 @@ flowchart TD
   P --> W["Open Review 保存 Work Plan 草稿"]
   W -->|Owner / Admin 批准版本与摘要| O["Outbox → Issue Publisher"]
   O --> N["各交付仓的原生子 Issue，按项指派员工"]
-  N -->|受控准入、依赖就绪| C
+  N --> T{员工、机器人或退回}
+  T -->|机器人 · 受控准入、依赖就绪| C
+  T -->|员工| D
   N --> D["Orca 桌面 · 我的任务"]
   C --> A["捕获来源和基线，批准该项代码方案"]
   A --> R["Runner / Adapter 签发受约束的尝试"]
   R -->|Orca 试点票据| F["可信 follow → Orca Task / Worker / worktree"]
   D -.按 Issue 引用定位.-> F
   F -->|交回候选| V["Adapter 在独立检出上验证并发布 Draft"]
-  V --> Q["当前 Draft 提交的独立 Review、Provider CI、人工验收"]
+  V --> Q["当前 Draft 提交的独立 Review、Provider CI 和逐项验收"]
   Q -->|上游仍是同一 SHA| C
-  Q --> M["仓库维护者按分支保护决定合并"]
+  Q --> M["低风险按仓库策略合并，需人审时由维护者处理"]
 ```
 
 | 系统 | 持有的事实 | 对员工的作用 |
@@ -55,7 +57,7 @@ flowchart TD
 2. **审批人**在工作计划中核对每项仓库、负责人、范围、验收标准、依赖和 Orca Run。更换计划内负责人会改变摘要。发单时 GitHub 先按冻结的用户 ID 解析当前 login，GitLab 直接传数字 ID。发布器核对开放 Issue 的真实 assignees。若平台创建了 Issue 却未落实指派，控制台保存原链接并显示阻塞。修正原单的开放状态或指派后重试，发布器只读已记录的 Issue。已准入后的日常改派随平台反映到个人收件箱，正在进行的尝试沿用既有授权。
 3. **员工**在个人电脑登录 `gh` 或 `glab`，在 Orca 客户端加载「我的任务」。插件打开和可见时定期读取个人指派，按实际登录的账号 ID 复核。选择 Issue 时核对其完整 URL 关联的本机或已配对环境中的工作区。选中正确的工作区再接手。一个 Issue 可能同时关联协调和编码工作区。未创建工作区时，从 Open Review 的计划项或 Agent Work 查看审批、依赖与失败原因。
 4. **远程执行**时由运维先在 Linux 上启动 Orca、以执行账号登录模型 CLI、登记仓库并通过沙箱预检。在员工桌面的 **Remote Orca Servers** 添加该员工获授权的私有配对，再在插件选择相应环境。工作区和模型运行都留在服务器，员工重开桌面可重新连接。每位互不信任的员工在试点使用独立运行时、卷、凭据和配对；已获某一 Orca 环境访问权的人可查看该环境内其他工作区。公司身份和访问范围仍由企业端维护。[桌面插件安装和 Docker 配对步骤](38-orca-linux-pilot.md) · [Orca Remote Servers](https://orca.dev/docs/remote-servers)
-5. **协调人**按 Work Plan 使用 `openreview-orca follow` 接收活跃票据，员工可以通过原生 Orca 查看提问、回复和 Diff。编码完成后由可信操作者导出候选、执行 `import`；Adapter 独立验证、发布，协调人从 Draft 当前 head 启动独立复审。CI、逐条标准的证据和最终验收可从 Agent Work 核对。[桥接参数与候选回收](39-orca-governed-work-plans.md) · [Orca Orchestration](https://orca.dev/docs/cli/orchestration)
+5. **协调人**按 Work Plan 使用 `openreview-orca follow` 接收活跃票据，员工可以通过原生 Orca 查看提问、回复和 Diff。执行节点配置受信任的 `candidate_root` 后，编码成功会自动交回候选，Adapter 独立验证并发布。常规 Review 按 Draft 当前 head 触发，同 Run 的附加复审可由协调人启动。CI、逐条标准的证据和最终验收可从 Agent Work 核对。[桥接参数与候选回收](39-orca-governed-work-plans.md) · [Orca Orchestration](https://orca.dev/docs/cli/orchestration)
 
 ## AI 自动化到什么程度
 
@@ -64,7 +66,7 @@ flowchart TD
 | Issue → 候选 | 仓库显式开启自动准入并命中配置标签。GitHub 支持在符合条件的 Issue 打开、编辑、重新打开时处理，也支持事后给已开放的真人 Issue 添加配置的准入标签。只加标签会保留原有正文分析。同一投递 ID 重放时复用回执；不同投递 ID 命中同一版本时分别记账，共用一项候选和一次回复。进入候选后仍需代码方案审批。 |
 | 父需求 → 拆解 → 各仓 Issue | 拆解 Skill 已有；从 Webhook 自动为父单启动 Planner、导入草稿仍需开发。批准计划可异步发单、关联父子回执并按项指派。 |
 | 代码方案 → 执行 | 上游当前提交已验收、并发有余量、代码方案已批准，Runner 才能产生尝试。Orca 路径还需允许该仓、有效票据、已运行的 `follow` 和执行端账号。当前源码明确把 Orca Adapter 交接限定在开发试点。 |
-| Worktree → Draft | AI 可在独立 worktree 完成修改，按批准范围只读外部依赖。Orca 成功回执之后，候选导出、传输和导入仍需人工操作。Adapter 已有独立验证和发布流程。 |
+| Worktree → Draft | AI 可在独立 worktree 完成修改，按批准范围只读外部依赖。执行节点本机的可信路由可按原 Dispatch 自动收集候选，Adapter 独立验证并发布。远程桌面配对仍通过原生环境定位工作树。 |
 | Draft → 复审 → 验收 | 在原生 Orca 中单独派复审 Worker，平台另有 Review 和 CI 复核。新 head 使旧证据失效。员工或有权限的审批人处理退回和验收，仓库分支保护决定合并。 |
 
 ## 按可验收的工程任务继续开发
@@ -88,5 +90,5 @@ Orca 使用官方发行版、CLI 和桌面插件。企业目录、策略授权�
 - 11 月 29 日的双仓实验使用真实 GitHub 子 Issue、独立 Orca 编码与复审、两张 Draft 和对应 SHA 的 GitHub Actions。新实验前复查两张 PR 仍开放且为 Draft，两次 CI 成功。该轮由操作者发单与协调。[Contracts Draft](https://github.com/RainLib/openreview-orca-pilot-20261128-202836-contracts/pull/3) · [API Draft](https://github.com/RainLib/openreview-orca-pilot-20261128-202836-api/pull/2)
 - 12 月 1 日的员工发单实验在隔离 PostgreSQL 内用真实 Work Plan 和 Issue Publisher，通过本机已登录的 GitHub CLI 将请求只发到私有 API 试验仓。草稿和批准使用试验成员，安装记录为本地夹具。连续处理两次只发送一次创建请求。GitHub 回读显示开放 Issue 指派给 `RainLib`，ID 为 `18674348`；原生个人列表查到它，平台候选处于 `received`。这个实验覆盖员工发单，真实 App 签名投递、云端模型执行和 GitLab 实网是后续验收项。[员工接手试验 Issue](https://github.com/RainLib/openreview-orca-pilot-20261128-202836-api/issues/3)
 - 同一张 #3 通过 Orca 个人面板的正式读取与选择逻辑，分别定位到 macOS 的 `employee-pickup-dec01` 与配对 Docker Linux 中的 `employee-cloud-pickup`。在 Linux 环境显式选择后，原生工作区激活返回 `accepted`。macOS 客户端版本 1.4.284，Linux Server 版本 1.4.278。Linux 重启后仍能查到该关联；Codex 沙箱可用，模型账号预检为 `needs-sign-in`，派发仍在等待。该回执证明运行时接到了激活请求；桌面前台切换和真实模型编码须分别验证。
-- 本机 Orca 已安装本地发布的 `local.openreview-task-inbox` 0.1.0。桌面打开 `Open Review · 我的任务` 成功，插件状态为 `running`，安装类型为固定版本。Pen MCP 已在 Codex 启用，四个管理画面经 MCP 保存和导出。
+- 首次试点安装 `local.openreview-task-inbox` 0.1.0，本次升级到 0.2.0，可以在所选工作树查看需要员工输入的 Agent。桌面打开 `Open Review · 我的任务` 成功，插件状态为 `running`，安装类型为固定版本。Pen MCP 已在 Codex 启用，四个管理画面经 MCP 保存和导出。
 - GitHub 事后打标以签名请求经过实际 HTTP 入口，在独立 PostgreSQL 中验证了去重、一次候选回复与零编码尝试。试点看板在桌面和手机浏览器均从控制 API 显示 #3，并可从卡片进入同一候选。[GitHub 入口回归测试](../../internal/api/github_issue_label_integration_test.go) · [试点 Agent 任务](http://127.0.0.1:64742/dec01-employee-github/agent-work?task=07715d12-edcc-4bae-ac54-997eec648809)

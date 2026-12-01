@@ -120,6 +120,8 @@ Review Configuration、Policy、PR/Review、Connections/Notifications 和企业�
 
 前置拆单 Bot 与跨仓编排见 [36-work-plans.md](36-work-plans.md)。总 Issue 与逐仓 Draft 的关联见 [37-aggregate-work-plans.md](37-aggregate-work-plans.md)。`../proto` 等只读工作区输入见 [40-sibling-workspace-dependencies.md](40-sibling-workspace-dependencies.md)。
 
+任务分析、员工或机器人分流、云端人工接入及 GitHub 风险合并见[从需求拆解到按风险合并](42-risk-routed-delivery.md)。
+
 ## 5. 设计评审门禁
 
 以下项目全部通过后，才允许创建前端实现 PR：
