@@ -49,7 +49,7 @@ func (fixtureResolver) Resolve(context.Context, domain.ReviewJob) (string, error
 }
 
 func TestGitHubExactHeadMergeContract(t *testing.T) {
-	for _, scenario := range []string{"ready", "merge", "robot no review policy", "robot zero approvals", "approval required approved", "codeowners required approved", "approval required null", "codeowners required null", "approval recover", "pending recover", "missing review policy", "missing review count", "missing codeowners policy", "reconcile", "ambiguous reconcile", "mismatched confirmation", "already merged wrong head", "changed head", "changed base", "dirty base", "invalid job sha", "invalid job ref", "wrong repo", "wrong branch", "missing marker", "unprotected", "unprotected draft", "not strict", "bypass", "ruleset", "requested changes", "other reviewer requested changes", "pending with requested changes", "human changes requested", "missing approval", "pending checks", "revoked", "redirect", "ambiguous merge", "missing merge sha", "foreign credential", "foreign origin"} {
+	for _, scenario := range []string{"ready", "merge", "robot no review policy", "robot zero approvals", "approval required approved", "codeowners required approved", "approval required null", "codeowners required null", "approval recover", "pending recover", "missing review policy", "missing review count", "missing codeowners policy", "reconcile", "ambiguous reconcile", "mismatched confirmation", "already merged wrong head", "changed head", "changed base", "dirty base", "invalid job sha", "invalid job ref", "wrong repo", "wrong branch", "missing marker", "unprotected", "unprotected draft", "not strict", "bypass", "ruleset", "requested changes", "other reviewer requested changes", "pending with requested changes", "human changes requested", "missing approval", "pending checks", "revoked", "redirect", "ambiguous merge", "missing merge sha", "foreign credential", "foreign origin", "disabled provider"} {
 		t.Run(scenario, func(t *testing.T) {
 			head, base, merged := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40)
 			branch := "agent/fixture"
@@ -214,6 +214,9 @@ func TestGitHubExactHeadMergeContract(t *testing.T) {
 			trusted := server.URL
 			if scenario == "foreign origin" {
 				trusted = "https://github.invalid"
+			}
+			if scenario == "disabled provider" {
+				trusted = ""
 			}
 			p := Processor{Store: backend, Resolver: fixtureResolver{}, HTTPClient: server.Client(), WorkerID: "fixture", TrustedAPIBase: trusted}
 			if worked, err := p.RunOnce(context.Background()); !worked || err != nil {

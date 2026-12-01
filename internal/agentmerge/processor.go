@@ -36,8 +36,10 @@ type Processor struct {
 	HTTPClient *http.Client
 	WorkerID   string
 	// TrustedAPIBase is the configured origin for the GitHub App installation.
-	TrustedAPIBase       string
-	AllowPrivateNetworks bool
+	TrustedAPIBase          string
+	TrustedGitLabAPIBase    string
+	TrustedGitLabProjectIDs map[string]int64
+	AllowPrivateNetworks    bool
 }
 
 func (p Processor) RunOnce(ctx context.Context) (bool, error) {
@@ -89,6 +91,9 @@ type pull struct {
 }
 
 func (p Processor) process(ctx context.Context, t store.AgentWorkflowTarget) (string, string) {
+	if t.Job.Provider == domain.ProviderGitLab {
+		return p.processGitLab(ctx, t)
+	}
 	j := t.Job
 	if p.Resolver == nil || j.Provider != domain.ProviderGitHub || j.CredentialRef != "github-app" || j.TenantID == uuid.Nil || j.InstallationID == uuid.Nil || t.Task.ID == uuid.Nil || t.Attempt.ID == uuid.Nil || !t.Task.Workflow.Enabled || t.Acceptance.Decision == "changes_requested" || t.Acceptance.State == "superseded" || j.InstallationExternalID == "" || j.ReviewNumber < 1 || j.ReviewNumber != t.Attempt.PullRequestNumber || t.Attempt.TaskID != t.Task.ID || t.Acceptance.TaskID != t.Task.ID || t.Acceptance.AttemptID != t.Attempt.ID || t.Attempt.State != "succeeded" || t.Attempt.BranchName != t.Task.ExecutionBranch || t.Attempt.HeadSHA != t.Acceptance.HeadSHA || j.HeadSHA != t.Acceptance.HeadSHA || j.HeadRef != t.Attempt.BranchName || !validSHA(t.Acceptance.HeadSHA) || !validSHA(j.BaseSHA) || j.BaseRef == "" || j.Repository != t.Task.Repository || j.Provider != t.Task.Provider || j.APIBaseURL != t.Task.APIBaseURL || j.InstallationID != t.Task.InstallationID || j.TenantID != t.Task.TenantID {
 		return "blocked", ""
