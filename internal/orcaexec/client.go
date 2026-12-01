@@ -147,7 +147,7 @@ func (c *Client) Start(ctx context.Context, dir, routesFile string) (Receipt, er
 	if err != nil {
 		return Receipt{}, err
 	}
-	return c.start(ctx, dir, t, target, "")
+	return c.start(ctx, dir, t, target, "", false)
 }
 
 func readRoutes(file string) ([]route, error) {
@@ -183,7 +183,7 @@ func findRoute(t Ticket, rows []route) (route, error) {
 	return target, nil
 }
 
-func (c *Client) start(ctx context.Context, dir string, t Ticket, target route, from string) (Receipt, error) {
+func (c *Client) start(ctx context.Context, dir string, t Ticket, target route, from string, collect bool) (Receipt, error) {
 	if err := ctx.Err(); err != nil {
 		return Receipt{}, err
 	}
@@ -233,7 +233,7 @@ func (c *Client) start(ctx context.Context, dir string, t Ticket, target route, 
 	if err := requireActiveTicket(dir, t, time.Now()); err != nil {
 		return Receipt{}, err
 	}
-	if err := c.call(ctx, workerSpec(t, target.On), argv, &r); err != nil {
+	if err := c.call(ctx, workerSpec(t, target.On, collect), argv, &r); err != nil {
 		return Receipt{}, fmt.Errorf("Orca launch not confirmed; reconcile Run %s before another attempt: %w", target.Run, err)
 	}
 	r.TicketSHA = t.hash()
@@ -243,7 +243,7 @@ func (c *Client) start(ctx context.Context, dir string, t Ticket, target route, 
 	return r, publish(dir, receiptFile, r)
 }
 
-func workerSpec(t Ticket, on string) string {
+func workerSpec(t Ticket, on string, collect bool) string {
 	place := "the explicitly configured local Orca project"
 	if on != "" {
 		place = "the explicitly configured paired Orca project"
@@ -261,6 +261,9 @@ func workerSpec(t Ticket, on string) string {
 			fmt.Fprintf(&binding, "Verified prerequisite %s: %s at %s.\n", p.ItemKey, p.RequestURL, p.HeadSHA)
 		}
 	}
+	if collect {
+		binding.WriteString("\nBefore worker_done, create .openreview-candidate.patch at the worktree root. Include intended new files using git add -N -- <paths>, then export committed, staged and working changes against the frozen SHA with git diff --binary --no-ext-diff <frozen-sha> -- . ':(exclude).openreview-candidate.patch' ':(exclude).openreview-candidate.patch.tmp' > .openreview-candidate.patch.tmp and rename the temporary file to .openreview-candidate.patch. Do not include the artifact itself or unrelated files.\n")
+	}
 	return fmt.Sprintf(`Open Review attempt %s
 Work only in this dedicated worktree on %s. Before editing, verify HEAD is exactly %s. If it differs, report that and do not change the checkout.
 Provider: %s. Repository: %s. Origin: %s #%d. Approved plan digest: %s.%s
@@ -276,6 +279,7 @@ type Status struct {
 	Outcome       string `json:"outcome"`
 	Liveness      string `json:"liveness"`
 	Activity      string `json:"activity"`
+	HostScope     string `json:"host_scope"`
 	HumanWait     *bool  `json:"human_wait,omitempty"`
 }
 
@@ -341,7 +345,7 @@ func (c *Client) status(ctx context.Context, dir string, t Ticket) (Status, erro
 	if o.Dispatch.TaskID != r.Task || o.Dispatch.RunID != r.Run || o.Worker.WorktreeID != r.Workspace {
 		return Status{}, fmt.Errorf("Orca observation does not match the retained worktree, Run and Task")
 	}
-	s := Status{Receipt: r, DispatchState: o.Dispatch.Status, Outcome: o.Projection.Outcome, Liveness: o.Projection.Liveness.Verdict, Activity: o.Projection.Stage.Activity}
+	s := Status{Receipt: r, DispatchState: o.Dispatch.Status, Outcome: o.Projection.Outcome, Liveness: o.Projection.Liveness.Verdict, Activity: o.Projection.Stage.Activity, HostScope: o.Dispatch.HostScope.Kind}
 	s.State = o.Worker.State
 	if len(o.Observation.AgentWait) > 0 {
 		wait := string(o.Observation.AgentWait) != "null"
@@ -409,6 +413,24 @@ func (c *Client) Import(ctx context.Context, dir, patchFile string) error {
 	data, err := readFile(patchFile, MaxPatchBytes)
 	if err != nil {
 		return err
+	}
+	return c.importData(ctx, dir, t, data, false)
+}
+
+// importData rechecks the live dispatch after reading untrusted bytes.
+func (c *Client) importData(ctx context.Context, dir string, t Ticket, data []byte, localOnly bool) error {
+	if len(data) > MaxPatchBytes {
+		return fmt.Errorf("candidate exceeds byte limit")
+	}
+	if !time.Now().Before(t.Deadline) {
+		return fmt.Errorf("approved Orca attempt has expired")
+	}
+	s, err := c.status(ctx, dir, t)
+	if err != nil {
+		return err
+	}
+	if s.DispatchState != "completed" || s.Outcome != "succeeded" || s.State != "succeeded" || s.HumanWait != nil && *s.HumanWait || localOnly && s.HostScope != "local" {
+		return fmt.Errorf("wait for the exact Orca Dispatch to report success before importing a candidate patch")
 	}
 	if !bytes.HasPrefix(data, []byte("diff --git ")) {
 		return fmt.Errorf("candidate must be a nonempty Git patch")

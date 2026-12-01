@@ -79,6 +79,8 @@ func run(ctx context.Context, args []string) error {
 		flags.StringVar(&follow.Run, "run", "", "Exact Orca Run in the approved draft")
 		flags.StringVar(&follow.From, "from", os.Getenv("ORCA_TERMINAL_HANDLE"), "Native Run coordinator handle")
 		flags.BoolVar(&follow.Once, "once", false, "Process currently active tickets and exit")
+		flags.StringVar(&follow.CollectRoot, "collect-root", "", "Trusted local parent directory containing the assigned worktree")
+		flags.StringVar(&follow.CollectRepo, "collect-repo", "", "Exact allowlisted Orca repository ID for automatic collection")
 	}
 	if err := flags.Parse(args[1:]); err != nil {
 		return err

@@ -17,9 +17,10 @@ import (
 // Work Plan and native Run. It never opens Issues, owns dependencies, consumes
 // Orca mail, or attempts to recover an ambiguous launch by starting again.
 type FollowOptions struct {
-	Root, Routes, Run, From string
-	Plan                    uuid.UUID
-	Once                    bool
+	Root, Routes, Run, From  string
+	CollectRoot, CollectRepo string
+	Plan                     uuid.UUID
+	Once                     bool
 }
 
 type FollowEvent struct {
@@ -32,6 +33,9 @@ type FollowEvent struct {
 func (c *Client) Follow(ctx context.Context, opts FollowOptions, emit func(FollowEvent) error) error {
 	if !filepath.IsAbs(opts.Root) || opts.Plan == uuid.Nil || !domain.ValidOrcaRunID(opts.Run) || !opaqueID.MatchString(opts.From) || emit == nil {
 		return fmt.Errorf("an absolute private exchange, approved plan, Run and coordinator handle are required")
+	}
+	if (opts.CollectRoot == "") != (opts.CollectRepo == "") || opts.CollectRoot != "" && (!filepath.IsAbs(opts.CollectRoot) || !opaqueID.MatchString(opts.CollectRepo) || c.selectedEnvironment() != "local") {
+		return fmt.Errorf("automatic collection requires an absolute local repository root and exact Orca repository ID")
 	}
 	if err := privateDirectory(opts.Root); err != nil {
 		return err
@@ -67,7 +71,9 @@ func (c *Client) Follow(ctx context.Context, opts FollowOptions, emit func(Follo
 			results := make([]FollowEvent, len(batch))
 			var group sync.WaitGroup
 			for i, next := range batch {
-				group.Go(func() { results[i] = c.followTicket(ctx, next.dir, next.ticket, routes, opts.From) })
+				group.Go(func() {
+					results[i] = c.followTicket(ctx, next.dir, next.ticket, routes, opts.From, opts.CollectRoot, opts.CollectRepo)
+				})
 			}
 			group.Wait()
 			for _, event := range results {
@@ -94,7 +100,9 @@ func (c *Client) Follow(ctx context.Context, opts FollowOptions, emit func(Follo
 				// Do not touch a canceled, completed or expired adapter ticket.
 				continue
 			}
-			seen[child.Name()] = true
+			if opts.CollectRoot == "" {
+				seen[child.Name()] = true
+			}
 			batch = append(batch, entry{dir: dir, ticket: t})
 			if len(batch) == 4 {
 				if err := flush(); err != nil {
@@ -115,7 +123,7 @@ func (c *Client) Follow(ctx context.Context, opts FollowOptions, emit func(Follo
 	}
 }
 
-func (c *Client) followTicket(ctx context.Context, dir string, t Ticket, routes []route, from string) FollowEvent {
+func (c *Client) followTicket(ctx context.Context, dir string, t Ticket, routes []route, from, collectRoot, collectRepo string) FollowEvent {
 	event := FollowEvent{AttemptID: t.AttemptID, Item: t.WorkPlan.ItemKey, State: "recovery_required"}
 	target, err := findRoute(t, routes)
 	if err != nil || target.On != "" {
@@ -124,7 +132,7 @@ func (c *Client) followTicket(ctx context.Context, dir string, t Ticket, routes 
 	}
 	receipt, err := loadReceipt(dir, t)
 	if errors.Is(err, os.ErrNotExist) {
-		receipt, err = c.start(ctx, dir, t, target, from)
+		receipt, err = c.start(ctx, dir, t, target, from, collectRoot != "" && target.OrcaRepo == collectRepo)
 	}
 	if err != nil {
 		if errors.Is(err, errDependencyPreflight) {
@@ -149,6 +157,9 @@ func (c *Client) followTicket(ctx context.Context, dir string, t Ticket, routes 
 	if err := c.call(ctx, "", append(refs, "--worktree", "id:"+receipt.Workspace,
 		"--environment", c.selectedEnvironment(), "--json"), &result); err != nil {
 		event.State = "reference_pending"
+	}
+	if collectRoot != "" && event.State == "dispatched" {
+		event.State = c.collect(ctx, dir, t, target, receipt, collectRoot, collectRepo)
 	}
 	return event
 }
