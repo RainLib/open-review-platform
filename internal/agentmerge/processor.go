@@ -52,6 +52,9 @@ func (p Processor) RunOnce(ctx context.Context) (bool, error) {
 		return false, errors.New("empty merge claim")
 	}
 	state, sha := p.process(ctx, *target)
+	if state == "blocked" {
+		state = "needs_attention"
+	}
 	return true, p.Store.FinishAgentMerge(ctx, p.WorkerID, *target, state, sha)
 }
 
@@ -87,7 +90,7 @@ type pull struct {
 
 func (p Processor) process(ctx context.Context, t store.AgentWorkflowTarget) (string, string) {
 	j := t.Job
-	if p.Resolver == nil || j.Provider != domain.ProviderGitHub || j.CredentialRef != "github-app" || j.TenantID == uuid.Nil || j.InstallationID == uuid.Nil || t.Task.ID == uuid.Nil || t.Attempt.ID == uuid.Nil || !t.Task.Workflow.Enabled || t.Acceptance.Decision == "changes_requested" || t.Acceptance.State == "superseded" || j.InstallationExternalID == "" || j.ReviewNumber < 1 || j.ReviewNumber != t.Attempt.PullRequestNumber || t.Attempt.TaskID != t.Task.ID || t.Acceptance.TaskID != t.Task.ID || t.Acceptance.AttemptID != t.Attempt.ID || t.Attempt.State != "succeeded" || t.Attempt.BranchName != t.Task.ExecutionBranch || t.Attempt.HeadSHA != t.Acceptance.HeadSHA || !validSHA(t.Acceptance.HeadSHA) || !validSHA(j.BaseSHA) || j.BaseRef == "" || j.Repository != t.Task.Repository || j.Provider != t.Task.Provider || j.APIBaseURL != t.Task.APIBaseURL || j.InstallationID != t.Task.InstallationID || j.TenantID != t.Task.TenantID {
+	if p.Resolver == nil || j.Provider != domain.ProviderGitHub || j.CredentialRef != "github-app" || j.TenantID == uuid.Nil || j.InstallationID == uuid.Nil || t.Task.ID == uuid.Nil || t.Attempt.ID == uuid.Nil || !t.Task.Workflow.Enabled || t.Acceptance.Decision == "changes_requested" || t.Acceptance.State == "superseded" || j.InstallationExternalID == "" || j.ReviewNumber < 1 || j.ReviewNumber != t.Attempt.PullRequestNumber || t.Attempt.TaskID != t.Task.ID || t.Acceptance.TaskID != t.Task.ID || t.Acceptance.AttemptID != t.Attempt.ID || t.Attempt.State != "succeeded" || t.Attempt.BranchName != t.Task.ExecutionBranch || t.Attempt.HeadSHA != t.Acceptance.HeadSHA || j.HeadSHA != t.Acceptance.HeadSHA || j.HeadRef != t.Attempt.BranchName || !validSHA(t.Acceptance.HeadSHA) || !validSHA(j.BaseSHA) || j.BaseRef == "" || j.Repository != t.Task.Repository || j.Provider != t.Task.Provider || j.APIBaseURL != t.Task.APIBaseURL || j.InstallationID != t.Task.InstallationID || j.TenantID != t.Task.TenantID {
 		return "blocked", ""
 	}
 	installationID, err := strconv.ParseInt(j.InstallationExternalID, 10, 64)
@@ -136,32 +139,8 @@ func (p Processor) process(ctx context.Context, t store.AgentWorkflowTarget) (st
 	if base.Path == "/api/v3" {
 		graphql = strings.TrimSuffix(root, "/api/v3") + "/api/graphql"
 	}
-	if *pr.Draft {
-		if state := p.reviewsClear(ctx, token, prURL); state != "" {
-			return state, ""
-		}
-		if err := p.Store.ValidateAgentMergeClaim(ctx, p.WorkerID, t); err != nil {
-			return "retry", ""
-		}
-		var result struct {
-			Data struct {
-				Ready struct {
-					PullRequest struct {
-						ID      string `json:"id"`
-						IsDraft *bool  `json:"isDraft"`
-					} `json:"pullRequest"`
-				} `json:"markPullRequestReadyForReview"`
-			} `json:"data"`
-			Errors []json.RawMessage `json:"errors"`
-		}
-		status, err = p.request(ctx, token, http.MethodPost, graphql, map[string]any{"query": "mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{id isDraft}}}", "variables": map[string]string{"id": pr.NodeID}}, &result)
-		if err != nil || status != 200 || len(result.Errors) != 0 || result.Data.Ready.PullRequest.ID != pr.NodeID || result.Data.Ready.PullRequest.IsDraft == nil || *result.Data.Ready.PullRequest.IsDraft {
-			return "retry", ""
-		}
-		return "ready", ""
-	}
-	// Require a genuinely protected branch and a current, native approval. The
-	// provider still enforces all configured checks/rules at merge time.
+	// Check protection before either mutation; GitHub still enforces its rules
+	// at merge time.
 	var branch struct {
 		Protected *bool `json:"protected"`
 		Commit    struct {
@@ -187,20 +166,30 @@ func (p Processor) process(ctx context.Context, t store.AgentWorkflowTarget) (st
 			Contexts []string          `json:"contexts"`
 			Checks   []json.RawMessage `json:"checks"`
 		} `json:"required_status_checks"`
-		Reviews *struct {
-			Bypass *struct {
-				Users []json.RawMessage `json:"users"`
-				Teams []json.RawMessage `json:"teams"`
-				Apps  []json.RawMessage `json:"apps"`
-			} `json:"bypass_pull_request_allowances"`
-		} `json:"required_pull_request_reviews"`
+		Reviews json.RawMessage `json:"required_pull_request_reviews"`
 	}
 	status, err = p.request(ctx, token, http.MethodGet, repo+"/branches/"+url.PathEscape(j.BaseRef)+"/protection", nil, &protection)
 	if err != nil || status != 200 {
 		return readFailure(status), ""
 	}
-	if protection.EnforceAdmins == nil || protection.EnforceAdmins.Enabled == nil || !*protection.EnforceAdmins.Enabled || protection.Reviews == nil || protection.Reviews.Bypass == nil || protection.Reviews.Bypass.Users == nil || protection.Reviews.Bypass.Teams == nil || protection.Reviews.Bypass.Apps == nil || len(protection.Reviews.Bypass.Users)+len(protection.Reviews.Bypass.Teams)+len(protection.Reviews.Bypass.Apps) != 0 {
+	if protection.EnforceAdmins == nil || protection.EnforceAdmins.Enabled == nil || !*protection.EnforceAdmins.Enabled || len(protection.Reviews) == 0 {
 		return "blocked", ""
+	}
+	approvalRequired := false
+	if string(protection.Reviews) != "null" {
+		var reviewPolicy struct {
+			Count      *int  `json:"required_approving_review_count"`
+			CodeOwners *bool `json:"require_code_owner_reviews"`
+			Bypass     *struct {
+				Users []json.RawMessage `json:"users"`
+				Teams []json.RawMessage `json:"teams"`
+				Apps  []json.RawMessage `json:"apps"`
+			} `json:"bypass_pull_request_allowances"`
+		}
+		if json.Unmarshal(protection.Reviews, &reviewPolicy) != nil || reviewPolicy.Count == nil || *reviewPolicy.Count < 0 || reviewPolicy.CodeOwners == nil || reviewPolicy.Bypass == nil || reviewPolicy.Bypass.Users == nil || reviewPolicy.Bypass.Teams == nil || reviewPolicy.Bypass.Apps == nil || len(reviewPolicy.Bypass.Users)+len(reviewPolicy.Bypass.Teams)+len(reviewPolicy.Bypass.Apps) != 0 {
+			return "blocked", ""
+		}
+		approvalRequired = *reviewPolicy.Count > 0 || *reviewPolicy.CodeOwners
 	}
 	// GitHub's merge API compares only the head SHA. Strict required checks
 	// make GitHub reject an out-of-date head if the protected base advances.
@@ -215,11 +204,36 @@ func (p Processor) process(ctx context.Context, t store.AgentWorkflowTarget) (st
 	if rulesets == nil || len(rulesets) != 0 {
 		return "blocked", ""
 	}
+	if *pr.Draft {
+		if state := p.reviewsClear(ctx, token, prURL); state != "" {
+			return state, ""
+		}
+		if err := p.Store.ValidateAgentMergeClaim(ctx, p.WorkerID, t); err != nil {
+			return "retry", ""
+		}
+		var result struct {
+			Data struct {
+				Ready struct {
+					PullRequest struct {
+						ID      string `json:"id"`
+						IsDraft *bool  `json:"isDraft"`
+					} `json:"pullRequest"`
+				} `json:"markPullRequestReadyForReview"`
+			} `json:"data"`
+			Errors []json.RawMessage `json:"errors"`
+		}
+		status, err = p.request(ctx, token, http.MethodPost, graphql, map[string]any{"query": "mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{id isDraft}}}", "variables": map[string]string{"id": pr.NodeID}}, &result)
+		if err != nil || status != 200 || len(result.Errors) != 0 || result.Data.Ready.PullRequest.ID != pr.NodeID || result.Data.Ready.PullRequest.IsDraft == nil || *result.Data.Ready.PullRequest.IsDraft {
+			return "retry", ""
+		}
+		return "ready", ""
+	}
 	var graph struct {
 		Data struct {
 			Node struct {
-				ID, HeadRefOid, BaseRefOid, ReviewDecision, MergeStateStatus, Mergeable string
-				IsDraft                                                                 *bool `json:"isDraft"`
+				ID, HeadRefOid, BaseRefOid, MergeStateStatus, Mergeable string
+				ReviewDecision                                          json.RawMessage `json:"reviewDecision"`
+				IsDraft                                                 *bool           `json:"isDraft"`
 			} `json:"node"`
 		} `json:"data"`
 		Errors []json.RawMessage `json:"errors"`
@@ -229,13 +243,34 @@ func (p Processor) process(ctx context.Context, t store.AgentWorkflowTarget) (st
 		return "retry", ""
 	}
 	n := graph.Data.Node
-	if n.ID != pr.NodeID || n.HeadRefOid != t.Acceptance.HeadSHA || n.BaseRefOid != j.BaseSHA || n.IsDraft == nil || *n.IsDraft || n.ReviewDecision != "APPROVED" || n.MergeStateStatus != "CLEAN" || n.Mergeable != "MERGEABLE" {
+	if n.ID != pr.NodeID || n.HeadRefOid != t.Acceptance.HeadSHA || n.BaseRefOid != j.BaseSHA || n.IsDraft == nil || *n.IsDraft || len(n.ReviewDecision) == 0 {
 		return "blocked", ""
 	}
-	// ReviewDecision can depend on provider review policy. Independently block
-	// outstanding requested changes, including non-required reviewers.
+	// Check every native review even when the required-review decision is
+	// still pending: an outstanding request for changes is a human hold.
 	if state := p.reviewsClear(ctx, token, prURL); state != "" {
 		return state, ""
+	}
+	decision := ""
+	if string(n.ReviewDecision) != "null" && json.Unmarshal(n.ReviewDecision, &decision) != nil {
+		return "blocked", ""
+	}
+	if decision == "CHANGES_REQUESTED" {
+		return "blocked", ""
+	}
+	if decision == "REVIEW_REQUIRED" || approvalRequired && decision == "" {
+		// No write was attempted. The store's ready state reschedules without
+		// consuming the bounded ambiguous-mutation retry budget.
+		return "ready", ""
+	}
+	if decision != "" && decision != "APPROVED" {
+		return "blocked", ""
+	}
+	if n.Mergeable == "UNKNOWN" || n.MergeStateStatus == "UNKNOWN" || n.MergeStateStatus == "PENDING" || n.MergeStateStatus == "BLOCKED" {
+		return "ready", ""
+	}
+	if n.Mergeable != "MERGEABLE" || n.MergeStateStatus != "CLEAN" {
+		return "blocked", ""
 	}
 	if err := p.Store.ValidateAgentMergeClaim(ctx, p.WorkerID, t); err != nil {
 		return "retry", ""

@@ -49,13 +49,14 @@ func (fixtureResolver) Resolve(context.Context, domain.ReviewJob) (string, error
 }
 
 func TestGitHubExactHeadMergeContract(t *testing.T) {
-	for _, scenario := range []string{"ready", "merge", "reconcile", "ambiguous reconcile", "mismatched confirmation", "already merged wrong head", "changed head", "changed base", "wrong repo", "wrong branch", "missing marker", "unprotected", "not strict", "bypass", "ruleset", "requested changes", "other reviewer requested changes", "human changes requested", "missing approval", "pending checks", "revoked", "redirect", "ambiguous merge", "missing merge sha", "foreign credential", "foreign origin"} {
+	for _, scenario := range []string{"ready", "merge", "robot no review policy", "robot zero approvals", "approval required approved", "codeowners required approved", "approval required null", "codeowners required null", "approval recover", "pending recover", "missing review policy", "missing review count", "missing codeowners policy", "reconcile", "ambiguous reconcile", "mismatched confirmation", "already merged wrong head", "changed head", "changed base", "dirty base", "invalid job sha", "invalid job ref", "wrong repo", "wrong branch", "missing marker", "unprotected", "unprotected draft", "not strict", "bypass", "ruleset", "requested changes", "other reviewer requested changes", "pending with requested changes", "human changes requested", "missing approval", "pending checks", "revoked", "redirect", "ambiguous merge", "missing merge sha", "foreign credential", "foreign origin"} {
 		t.Run(scenario, func(t *testing.T) {
 			head, base, merged := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40)
 			branch := "agent/fixture"
 			digest := sha256.Sum256([]byte(branch))
 			marker := "<!-- open-review-agent:" + hex.EncodeToString(digest[:]) + " -->"
 			writes := 0
+			graphReads := 0
 			providerMerged := false
 			var backend *fixtureStore
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -105,15 +106,29 @@ func TestGitHubExactHeadMergeContract(t *testing.T) {
 						_, _ = w.Write([]byte(`{"data":{"markPullRequestReadyForReview":{"pullRequest":{"id":"node","isDraft":false}}}}`))
 						return
 					}
-					decision, status := "APPROVED", "CLEAN"
+					var decision any = "APPROVED"
+					status := "CLEAN"
+					graphReads++
+					if scenario == "approval recover" && graphReads == 1 {
+						decision = nil
+					}
+					if scenario == "pending recover" && graphReads == 1 {
+						status = "PENDING"
+					}
+					if scenario == "robot no review policy" || scenario == "robot zero approvals" || scenario == "approval required null" || scenario == "codeowners required null" {
+						decision = nil
+					}
 					if scenario == "requested changes" {
 						decision = "CHANGES_REQUESTED"
 					}
 					if scenario == "missing approval" {
 						decision = "REVIEW_REQUIRED"
 					}
-					if scenario == "pending checks" {
+					if scenario == "pending checks" || scenario == "pending with requested changes" {
 						status = "PENDING"
+					}
+					if scenario == "dirty base" {
+						status = "DIRTY"
 					}
 					_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"node": map[string]any{"id": "node", "headRefOid": head, "baseRefOid": base, "reviewDecision": decision, "mergeStateStatus": status, "mergeable": "MERGEABLE", "isDraft": false}}})
 					return
@@ -136,15 +151,33 @@ func TestGitHubExactHeadMergeContract(t *testing.T) {
 					if scenario == "missing marker" {
 						gotMarker = ""
 					}
-					_ = json.NewEncoder(w).Encode(map[string]any{"number": 19, "node_id": "node", "state": "open", "body": gotMarker, "draft": scenario == "ready", "merged": providerMerged || scenario == "reconcile" || scenario == "already merged wrong head", "merge_commit_sha": merged, "head": map[string]any{"sha": gotHead, "ref": gotBranch, "repo": map[string]string{"full_name": gotRepo}}, "base": map[string]any{"sha": gotBase, "ref": "main", "repo": map[string]string{"full_name": "team/repo"}}})
+					_ = json.NewEncoder(w).Encode(map[string]any{"number": 19, "node_id": "node", "state": "open", "body": gotMarker, "draft": scenario == "ready" || scenario == "unprotected draft", "merged": providerMerged || scenario == "reconcile" || scenario == "already merged wrong head", "merge_commit_sha": merged, "head": map[string]any{"sha": gotHead, "ref": gotBranch, "repo": map[string]string{"full_name": gotRepo}}, "base": map[string]any{"sha": gotBase, "ref": "main", "repo": map[string]string{"full_name": "team/repo"}}})
 				case "/repos/team/repo/branches/main":
-					_ = json.NewEncoder(w).Encode(map[string]any{"protected": scenario != "unprotected", "commit": map[string]string{"sha": base}})
+					_ = json.NewEncoder(w).Encode(map[string]any{"protected": scenario != "unprotected" && scenario != "unprotected draft", "commit": map[string]string{"sha": base}})
 				case "/repos/team/repo/branches/main/protection":
 					apps := []string{}
 					if scenario == "bypass" {
 						apps = []string{"app"}
 					}
-					_ = json.NewEncoder(w).Encode(map[string]any{"enforce_admins": map[string]bool{"enabled": true}, "required_status_checks": map[string]any{"strict": scenario != "not strict", "contexts": []string{"CI"}}, "required_pull_request_reviews": map[string]any{"bypass_pull_request_allowances": map[string]any{"users": []string{}, "teams": []string{}, "apps": apps}}})
+					count := 0
+					if scenario == "missing approval" || scenario == "approval required null" || scenario == "approval required approved" || scenario == "approval recover" {
+						count = 1
+					}
+					reviews := map[string]any{"required_approving_review_count": count, "require_code_owner_reviews": scenario == "codeowners required null" || scenario == "codeowners required approved", "bypass_pull_request_allowances": map[string]any{"users": []string{}, "teams": []string{}, "apps": apps}}
+					if scenario == "missing review count" {
+						delete(reviews, "required_approving_review_count")
+					}
+					if scenario == "missing codeowners policy" {
+						delete(reviews, "require_code_owner_reviews")
+					}
+					protection := map[string]any{"enforce_admins": map[string]bool{"enabled": true}, "required_status_checks": map[string]any{"strict": scenario != "not strict", "contexts": []string{"CI"}}, "required_pull_request_reviews": reviews}
+					if scenario == "robot no review policy" {
+						protection["required_pull_request_reviews"] = nil
+					}
+					if scenario == "missing review policy" {
+						delete(protection, "required_pull_request_reviews")
+					}
+					_ = json.NewEncoder(w).Encode(protection)
 				case "/repos/team/repo/rulesets":
 					if scenario == "ruleset" {
 						_, _ = w.Write([]byte(`[{}]`))
@@ -152,7 +185,7 @@ func TestGitHubExactHeadMergeContract(t *testing.T) {
 						_, _ = w.Write([]byte(`[]`))
 					}
 				case "/repos/team/repo/pulls/19/reviews":
-					if scenario == "other reviewer requested changes" {
+					if scenario == "other reviewer requested changes" || scenario == "pending with requested changes" {
 						_, _ = w.Write([]byte(`[{"id":1,"state":"CHANGES_REQUESTED","submitted_at":"2026-01-01T00:00:00Z","user":{"id":7}}]`))
 					} else {
 						_, _ = w.Write([]byte(`[]`))
@@ -164,7 +197,13 @@ func TestGitHubExactHeadMergeContract(t *testing.T) {
 			}))
 			defer server.Close()
 			task, attempt, tenant, installation := uuid.New(), uuid.New(), uuid.New(), uuid.New()
-			backend = &fixtureStore{target: store.AgentWorkflowTarget{Task: domain.AgentTask{ID: task, TenantID: tenant, InstallationID: installation, Provider: domain.ProviderGitHub, APIBaseURL: server.URL, Repository: "team/repo", ExecutionBranch: branch, Workflow: domain.AgentWorkflowPolicy{Enabled: true}}, Attempt: domain.AgentTaskAttempt{ID: attempt, TaskID: task, State: "succeeded", BranchName: branch, HeadSHA: head, PullRequestNumber: 19}, Acceptance: domain.AgentTaskAcceptance{TaskID: task, AttemptID: attempt, HeadSHA: head}, Job: domain.ReviewJob{TenantID: tenant, InstallationID: installation, InstallationExternalID: "123", CredentialRef: "github-app", Provider: domain.ProviderGitHub, APIBaseURL: server.URL, Repository: "team/repo", ReviewNumber: 19, BaseRef: "main", BaseSHA: base}}}
+			backend = &fixtureStore{target: store.AgentWorkflowTarget{Task: domain.AgentTask{ID: task, TenantID: tenant, InstallationID: installation, Provider: domain.ProviderGitHub, APIBaseURL: server.URL, Repository: "team/repo", ExecutionBranch: branch, Workflow: domain.AgentWorkflowPolicy{Enabled: true}}, Attempt: domain.AgentTaskAttempt{ID: attempt, TaskID: task, State: "succeeded", BranchName: branch, HeadSHA: head, PullRequestNumber: 19}, Acceptance: domain.AgentTaskAcceptance{TaskID: task, AttemptID: attempt, HeadSHA: head}, Job: domain.ReviewJob{TenantID: tenant, InstallationID: installation, InstallationExternalID: "123", CredentialRef: "github-app", Provider: domain.ProviderGitHub, APIBaseURL: server.URL, Repository: "team/repo", ReviewNumber: 19, BaseRef: "main", BaseSHA: base, HeadRef: branch, HeadSHA: head}}}
+			if scenario == "invalid job sha" {
+				backend.target.Job.HeadSHA = strings.Repeat("f", 40)
+			}
+			if scenario == "invalid job ref" {
+				backend.target.Job.HeadRef = "agent/elsewhere"
+			}
 			backend.revoked = scenario == "revoked"
 			if scenario == "human changes requested" {
 				backend.target.Acceptance.Decision = "changes_requested"
@@ -180,14 +219,16 @@ func TestGitHubExactHeadMergeContract(t *testing.T) {
 			if worked, err := p.RunOnce(context.Background()); !worked || err != nil {
 				t.Fatalf("run: %v %v", worked, err)
 			}
-			want, wantWrites := "blocked", 0
+			want, wantWrites := "needs_attention", 0
 			switch scenario {
 			case "ready":
 				want, wantWrites = "ready", 1
-			case "merge":
+			case "merge", "robot no review policy", "robot zero approvals", "approval required approved", "codeowners required approved":
 				want, wantWrites = "merged", 1
 			case "reconcile":
 				want = "merged"
+			case "pending checks", "missing approval", "approval required null", "codeowners required null", "approval recover", "pending recover":
+				want = "ready"
 			case "redirect", "revoked":
 				want = "retry"
 			case "ambiguous merge", "ambiguous reconcile", "mismatched confirmation", "missing merge sha":
@@ -202,6 +243,11 @@ func TestGitHubExactHeadMergeContract(t *testing.T) {
 			if scenario == "ambiguous reconcile" {
 				if worked, err := p.RunOnce(context.Background()); !worked || err != nil || backend.state != "merged" || backend.sha != merged || writes != 1 {
 					t.Fatalf("reconciliation: worked=%v err=%v state=%s sha=%s writes=%d", worked, err, backend.state, backend.sha, writes)
+				}
+			}
+			if scenario == "approval recover" || scenario == "pending recover" {
+				if worked, err := p.RunOnce(context.Background()); !worked || err != nil || backend.state != "merged" || backend.sha != merged || writes != 1 || graphReads != 2 {
+					t.Fatalf("retry recovery: worked=%v err=%v state=%s sha=%s writes=%d reads=%d", worked, err, backend.state, backend.sha, writes, graphReads)
 				}
 			}
 		})
