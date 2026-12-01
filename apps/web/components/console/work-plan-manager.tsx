@@ -1,12 +1,13 @@
 "use client";
 
 import Link from "next/link";
-import { Bot, ExternalLink, GitPullRequest, Plus, RefreshCw, UserRound } from "lucide-react";
-import { useEffect, useState, type FormEvent } from "react";
+import { Bot, ChevronDown, ExternalLink, GitBranch, GitPullRequest, Layers, ListTree, Plus, RefreshCw, UserRound } from "lucide-react";
+import { useEffect, useState, type FormEvent, type ReactElement } from "react";
 
 import type { ProviderInstallation } from "@/lib/control-api";
 import type { CampaignRepository } from "@/lib/agent-campaign";
 import { workPlanNextAction, workPlanStage, type BoardStage } from "@/lib/work-plan-board";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useUiLanguage, useWorkflowStatus } from "./ui-language-context";
 import styles from "./work-plan-manager.module.css";
 
@@ -34,10 +35,27 @@ type Detail = Summary & {
   items: Item[]; can_edit: boolean; can_approve: boolean; can_retry: boolean;
 };
 
-const panel = "rounded-xl border border-[var(--ls-line)] bg-[var(--ls-surface)] p-4 sm:p-5";
-const button = "luminous-focus inline-flex min-h-10 items-center justify-center gap-2 rounded-lg border border-[var(--ls-line)] px-3 py-2 text-sm disabled:opacity-40";
+const panel = "rounded-[20px] bg-[var(--ls-surface)] p-4 sm:p-5";
+const button = "luminous-focus inline-flex min-h-10 items-center justify-center gap-2 rounded-xl px-3 py-2 text-sm font-medium transition-colors disabled:opacity-40";
 const secondary = "text-sm text-[var(--ls-text-secondary)]";
 const link = "luminous-focus inline-flex items-center gap-1 text-sm font-medium text-[var(--ls-accent)]";
+
+function ActionHint({ label, children }: { label: string; children: ReactElement }) {
+  return <Tooltip>
+    <TooltipTrigger asChild>{children}</TooltipTrigger>
+    <TooltipContent sideOffset={6}>{label}</TooltipContent>
+  </Tooltip>;
+}
+
+function revealPlanAnchor(id: string) {
+  if (id !== "work-plan-details" && !id.startsWith("work-plan-item-")) return;
+  const target = document.getElementById(id);
+  const plan = document.getElementById("work-plan-details");
+  if (!(target instanceof HTMLDetailsElement) || !(plan instanceof HTMLDetailsElement) || !plan.contains(target)) return;
+  plan.open = true;
+  target.open = true;
+  target.scrollIntoView({ block: "start" });
+}
 
 async function api<T>(path: string, method: "GET" | "POST" | "PUT" = "GET", body?: unknown, signal?: AbortSignal): Promise<T> {
   const result = await fetch(path, { method, signal, cache: "no-store",
@@ -108,15 +126,7 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
   }, [endpoint]);
 
   useEffect(() => {
-    function revealHash() {
-      const id = decodeURIComponent(window.location.hash.slice(1));
-      if (!id.startsWith("work-plan-item-")) return;
-      const target = document.getElementById(id);
-      if (target instanceof HTMLDetailsElement) {
-        target.open = true;
-        requestAnimationFrame(() => target.scrollIntoView());
-      }
-    }
+    function revealHash() { revealPlanAnchor(window.location.hash.slice(1)); }
     revealHash();
     window.addEventListener("hashchange", revealHash);
     return () => window.removeEventListener("hashchange", revealHash);
@@ -201,9 +211,9 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
   return (
     <div className="space-y-5">
       <header className="flex flex-wrap items-center justify-between gap-4">
-        <h1 className="text-2xl font-semibold tracking-tight">{zh ? "交付看板" : "Delivery board"}</h1>
+        <h1 id="work-plan-board-title" className="text-[clamp(1.65rem,2.3vw,2.125rem)] font-semibold tracking-tight">{zh ? "交付看板" : "Delivery board"}</h1>
         <div className="flex flex-wrap items-center gap-2">
-          <button className={`${button} size-10 px-0`} aria-label={zh ? "刷新状态" : "Refresh status"} title={zh ? "刷新状态" : "Refresh status"} disabled={busy || loading || dirty} onClick={() => void perform(refresh)}><RefreshCw className="size-4" aria-hidden="true" /></button>
+          <ActionHint label={zh ? "刷新状态" : "Refresh status"}><button className={`${button} size-10 bg-[var(--ls-surface)] px-0 hover:text-[var(--ls-accent)]`} aria-label={zh ? "刷新状态" : "Refresh status"} disabled={busy || loading || dirty} onClick={() => void perform(refresh)}><RefreshCw className="size-4" aria-hidden="true" /></button></ActionHint>
           {canDraft && <button className={`${button} bg-[var(--ls-accent)] text-white`} disabled={busy || loading || dirty} onClick={() => { setError(""); setDetail(undefined); setRaw(draftTemplate()); }}><Plus className="size-4" aria-hidden="true" />{zh ? "导入 Bot 草稿" : "Import planner draft"}</button>}
         </div>
       </header>
@@ -228,14 +238,17 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
 
       <div className="space-y-4">
         <div className="flex flex-wrap items-center gap-3">
-          <label htmlFor="work-plan-select" className="text-sm font-medium">{zh ? "工作计划" : "Work plan"}</label>
           {loading ? <p className={secondary}>{zh ? "加载中…" : "Loading…"}</p> : !listLoaded ? <p className={secondary}>{zh ? "无法加载计划，请刷新重试。" : "Could not load plans. Refresh to retry."}</p> : plans.length === 0 ? <p className={secondary}>{zh ? (canDraft ? "暂无计划。导入 Bot 草稿以创建计划。" : "暂无计划。请联系管理员或审核员创建计划。") : (canDraft ? "No work plans yet. Import a planner draft to create one." : "No work plans yet. Ask an admin or reviewer to create one.")}</p> : (
-            <select id="work-plan-select" aria-label={zh ? "选择工作计划" : "Select work plan"} className="luminous-focus max-w-full rounded-lg border border-[var(--ls-line)] bg-[var(--ls-surface)] px-3 py-2 text-sm" value={detail?.id ?? ""} disabled={busy || dirty} onChange={event => { const id = event.target.value; if (id) void perform(async () => show(await api<Detail>(`${endpoint}/${id}`))); }}>
+            <div className={styles.picker}>
+              <Layers size={16} aria-hidden="true" />
+              <select id="work-plan-select" aria-label={zh ? "选择工作计划" : "Select work plan"} value={detail?.id ?? ""} disabled={busy || dirty} onChange={event => { const id = event.target.value; if (id) void perform(async () => show(await api<Detail>(`${endpoint}/${id}`))); }}>
               {!detail && <option value="">{zh ? "选择工作计划" : "Select a work plan"}</option>}
-              {plans.map(plan => <option key={plan.id} value={plan.id}>{plan.title} · {planLabel[plan.state]} · r{plan.revision}</option>)}
-            </select>
+              {plans.map(plan => <option key={plan.id} value={plan.id}>{plan.title}</option>)}
+              </select>
+              <ChevronDown size={14} aria-hidden="true" />
+            </div>
           )}
-          {detail && <a href="#work-plan-details" className={link}>{zh ? "计划详情与操作" : "Plan details and actions"}</a>}
+          {detail && <span className={styles.planMeta}>{planLabel[detail.state]} · r{detail.revision}</span>}
         </div>
 
         <div className="min-w-0 space-y-4">
@@ -254,23 +267,35 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
                   return <section key={column.key} className={styles.stage} aria-label={`${column.title} (${items.length})`}>
                     <h2 className="flex items-center justify-between gap-2 text-sm font-semibold">
                       <span className="flex items-center gap-2"><span aria-hidden="true" className="size-2 shrink-0 rounded-full" style={{ backgroundColor: column.color }} />{column.title}</span>
-                      <span className={styles.count} style={{ color: column.color, backgroundColor: `color-mix(in srgb, ${column.color} 14%, transparent)` }} aria-label={zh ? `${items.length} 项` : `${items.length} items`}>{items.length}</span>
+                      <span className={styles.count} style={{ backgroundColor: `color-mix(in srgb, ${column.color} 15%, transparent)` }} aria-label={zh ? `${items.length} 项` : `${items.length} items`}>{items.length}</span>
                     </h2>
-                    {items.length > 0 && <ul className="mt-4 space-y-3">{items.map(item => <li key={item.id} className={`${styles.card} ${item.draft_url || item.agent_task_id ? styles.hasActions : ""}`}>
-                      <h3 className="break-words text-sm font-semibold leading-5"><a className="luminous-focus rounded-sm" href={`#work-plan-item-${item.id}`} onClick={() => { const target = document.getElementById(`work-plan-item-${item.id}`); if (target instanceof HTMLDetailsElement) { target.open = true; requestAnimationFrame(() => target.scrollIntoView()); } }}>{item.node.title}</a></h3>
-                      <p className={styles.repository} title={`${item.provider} / ${item.node.repository}`}>{item.provider} / {item.node.repository}</p>
+                    {items.length > 0 && <ul className="mt-4 space-y-3">{items.map(item => <li key={item.id} className={styles.card}>
+                      <div className={styles.cardTop}>
+                        <span className={styles.repository} title={`${item.provider} / ${item.node.repository}`}>
+                          <GitBranch size={13} aria-hidden="true" /><span>{item.node.repository.split("/").at(-1)}</span>
+                        </span>
+                        {(item.draft_url || item.agent_task_id) && <div className={styles.actions}>
+                          {item.draft_url && <ActionHint label={zh ? "查看 Draft PR/MR" : "Open Draft PR/MR"}>
+                            <a className={`luminous-focus ${styles.iconAction}`} href={item.draft_url} target="_blank" rel="noreferrer" aria-label={zh ? "查看 Draft PR/MR" : "Open Draft PR/MR"}>
+                              <GitPullRequest size={15} aria-hidden="true" /><span className={styles.touchLabel} aria-hidden="true">Draft</span>
+                            </a>
+                          </ActionHint>}
+                          {item.agent_task_id && <ActionHint label={zh ? "打开 Agent 任务" : "Open Agent work"}>
+                            <Link className={`luminous-focus ${styles.iconAction}`} href={`/${encodeURIComponent(org)}/agent-work?task=${encodeURIComponent(item.agent_task_id)}`} aria-label={zh ? "打开 Agent 任务" : "Open Agent work"}>
+                              <Bot size={15} aria-hidden="true" /><span className={styles.touchLabel} aria-hidden="true">{zh ? "Agent 任务" : "Agent work"}</span>
+                            </Link>
+                          </ActionHint>}
+                        </div>}
+                      </div>
+                      <h3 className="mt-2 break-words text-sm font-semibold leading-5"><a className="luminous-focus rounded-sm" href={`#work-plan-item-${item.id}`} onClick={() => revealPlanAnchor(`work-plan-item-${item.id}`)}>{item.node.title}</a></h3>
                       {(item.agent_task_state || item.acceptance_state) && <p className="mt-2 break-words text-xs font-medium text-[var(--ls-text-secondary)]">{item.agent_task_state && workflowStatus(item.agent_task_state)}{item.agent_task_state && item.acceptance_state && " · "}{item.acceptance_state && (item.acceptance_state === "stale_acceptance" ? (zh ? "验收凭据需刷新" : "Acceptance evidence needs refresh") : workflowStatus(item.acceptance_state))}</p>}
                       <p className="mt-3 break-words text-sm leading-5 text-[var(--ls-text-secondary)]">{workPlanNextAction(item, detail.state, zh)}</p>
-                      {item.blocked_by.length > 0 && !item.dependencies_ready && <p className="mt-2 break-words text-xs text-[var(--ls-warning)]">{zh ? "受阻于" : "Blocked by"} · {item.blocked_by.join(", ")}</p>}
-                      {item.error_code && <p className="mt-2 break-words text-xs text-[var(--ls-warning)]">{issueError[item.error_code] ?? item.error_code}</p>}
+                      {item.blocked_by?.length > 0 && !item.dependencies_ready && <p className="mt-2 break-words text-xs text-[var(--ls-warning-text)]">{zh ? "受阻于" : "Blocked by"} · {item.blocked_by.join(", ")}</p>}
+                      {item.error_code && <p className="mt-2 break-words text-xs text-[var(--ls-warning-text)]">{issueError[item.error_code] ?? item.error_code}</p>}
                       <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--ls-text-secondary)]">
-                        {item.issue_url ? <a className={link} href={item.issue_url} target="_blank" rel="noreferrer">Issue #{item.issue_number}<ExternalLink className="size-3" aria-hidden="true" /></a> : <span>{issueLabel[item.issue_state]}</span>}
-                        <span className={styles.assignee}><UserRound className="size-3.5 shrink-0" aria-hidden="true" /><span className="break-all">{item.node.assignee_id ? `${item.provider === "github" ? "GitHub" : "GitLab"} ID ${item.node.assignee_id}` : (zh ? "未指派" : "Unassigned")}</span></span>
+                        {item.issue_url ? <a className="luminous-focus inline-flex items-center gap-1 rounded-sm text-xs font-semibold text-[var(--ls-accent)]" href={item.issue_url} target="_blank" rel="noreferrer" aria-label={`Issue #${item.issue_number}`}>#{item.issue_number}<ExternalLink className="size-3" aria-hidden="true" /></a> : <span>{issueLabel[item.issue_state]}</span>}
+                        <span className={styles.assignee} title={zh ? "计划负责人" : "Planned assignee"}><UserRound className="size-3.5 shrink-0" aria-hidden="true" /><span className="sr-only">{zh ? "计划负责人" : "Planned assignee"} · {item.provider} ID </span><span className="break-all">{item.node.assignee_id || (zh ? "未指派" : "Unassigned")}</span></span>
                       </div>
-                      {(item.draft_url || item.agent_task_id) && <div className={`${styles.actions} mt-2 flex gap-2`}>
-                        {item.draft_url && <a className={`luminous-focus ${styles.iconAction}`} href={item.draft_url} target="_blank" rel="noreferrer" aria-label={zh ? "查看 Draft PR/MR" : "Open Draft PR/MR"} title={zh ? "查看 Draft PR/MR" : "Open Draft PR/MR"}><GitPullRequest className="size-4" aria-hidden="true" /><span className={styles.touchLabel} aria-hidden="true">Draft</span></a>}
-                        {item.agent_task_id && <Link className={`luminous-focus ${styles.iconAction}`} href={`/${encodeURIComponent(org)}/agent-work?task=${encodeURIComponent(item.agent_task_id)}`} aria-label={zh ? "打开 Agent 任务" : "Open Agent work"} title={zh ? "打开 Agent 任务" : "Open Agent work"}><Bot className="size-4" aria-hidden="true" /><span className={styles.touchLabel} aria-hidden="true">{zh ? "Agent 任务" : "Agent work"}</span></Link>}
-                      </div>}
                     </li>)}</ul>}
                   </section>;
                 })}
@@ -316,8 +341,13 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
           )}
 
           {detail && (
-            <section id="work-plan-details" className="space-y-3" aria-label={detail.title}>
-              <div className={panel}>
+            <details id="work-plan-details" key={detail.id} open={detail.can_approve || detail.items.some(item => item.error_code) || undefined} className={`${panel} ${styles.details}`}>
+              <summary className="luminous-focus flex cursor-pointer list-none items-center gap-3 rounded-lg font-semibold [&::-webkit-details-marker]:hidden">
+                <ListTree size={17} className="text-[var(--ls-accent)]" aria-hidden="true" />
+                {zh ? "计划详情与操作" : "Plan details and actions"}
+                <ChevronDown size={16} className="ml-auto text-[var(--ls-text-secondary)]" aria-hidden="true" />
+              </summary>
+              <div className="mt-5">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div>
                     <h2 className="break-words text-lg font-semibold">{detail.title}</h2>
@@ -357,7 +387,7 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
                 )}
               </div>
               {detail.items.map(item => (
-                <details id={`work-plan-item-${item.id}`} className={panel} key={item.id}>
+                <details id={`work-plan-item-${item.id}`} className="mt-3 scroll-mt-20 rounded-2xl bg-[var(--ls-surface-muted)] p-4" key={item.id}>
                   <summary className="cursor-pointer break-words font-semibold">{item.node.title}</summary>
                   <div className="mt-3">
                   <div className="flex flex-wrap items-start justify-between gap-3">
@@ -391,7 +421,7 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
                   </div>
                 </details>
               ))}
-            </section>
+            </details>
           )}
         </div>
       </div>
