@@ -61,7 +61,7 @@ func testWorkPlanCoordinatesNativeIssues(t *testing.T, orcaRun string) {
 	foreign := configure(foreignTenant, domain.ProviderGitHub, githubBase, "other/private")
 	node := func(key, repo string, install uuid.UUID, deps ...string) domain.WorkPlanItemInput {
 		return domain.WorkPlanItemInput{Key: key, InstallationID: install, Repository: repo, Title: "Document the clear response in " + key,
-			Description: "Add an example response and a regression fixture.", Scope: "Documentation and tests only", DependsOn: deps,
+			Description: "Add an example response and a regression fixture.", Scope: "Documentation and tests only", DependsOn: deps, ContextPaths: []string{"docs/contract.md"},
 			AcceptanceCriteria: []string{"Document the bounded response and validate its fixture"}}
 	}
 	input := domain.WorkPlanDraft{IdempotencyKey: uuid.New(), Title: "Document API response", Requirement: "Agree on a response and document how the client consumes it.", Concurrency: 1, OrcaRunID: orcaRun,
@@ -245,7 +245,7 @@ func testWorkPlanCoordinatesNativeIssues(t *testing.T, orcaRun string) {
 		if err != nil || (binding != nil) != useOrca {
 			t.Fatalf("incorrect Work Plan binding for %s: %+v %v", item.Provider, binding, err)
 		}
-		if useOrca && (binding.RunID != orcaRun || binding.PlanID != draft.ID || binding.ItemID != item.ID || binding.PlanSHA != draft.PlanSHA || binding.IssueURL != item.IssueURL) {
+		if useOrca && (binding.RunID != orcaRun || binding.PlanID != draft.ID || binding.ItemID != item.ID || binding.PlanSHA != draft.PlanSHA || binding.IssueURL != item.IssueURL || !slices.Equal(binding.ContextPaths, item.Node.ContextPaths)) {
 			t.Fatalf("Orca approval or provider receipt was not preserved: %+v for %+v", binding, item)
 		}
 		return d.Task, domain.AgentTaskExecutionRequest{TaskID: d.Task.ID, TaskRevision: d.Task.Revision + 1, PlanID: plan.ID, PlanRevision: plan.Revision, PlanSHA256: plan.PlanSHA256}
@@ -434,5 +434,33 @@ func TestWorkPlanHumanRoutingPersistsAndReplayCannotAdmit(t *testing.T) {
 	var queued int
 	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM outbox_messages WHERE topic=$1 AND aggregate_id=$2 AND dedupe_key LIKE 'work-plan-admit:%'`, domain.WorkPlanIssueTopic, got.Items[0].ID).Scan(&queued); err != nil || queued != 0 {
 		t.Fatalf("human replay scheduled: %d %v", queued, err)
+	}
+
+	// Removing coding policy must still allow an employee-only plan to publish
+	// an assigned Issue on the verified repository.
+	exec(`DELETE FROM agent_task_policies WHERE tenant_id=$1`, tenant)
+	humanOnly := got.Draft
+	humanOnly.IdempotencyKey = uuid.New()
+	humanOnly.Items = humanOnly.Items[:1]
+	newDraft, err := s.CreateWorkPlan(ctx, "operator", "human-route", humanOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	approved, err := s.ApproveWorkPlan(ctx, "operator", "human-route", newDraft.ID, domain.WorkPlanApproval{Revision: newDraft.Revision, PlanSHA: newDraft.PlanSHA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = s.DeliverWorkPlanItem(ctx, approved.Items[0].ID, 1, func(_ context.Context, p domain.ExternalIssuePublication) (string, string, error) {
+		if p.RequiredAssigneeID != 123 {
+			t.Fatal("employee assignment was lost")
+		}
+		return "13", "https://github.com/team/repo/issues/13", nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	delivered, err := s.GetWorkPlan(ctx, "operator", "human-route", newDraft.ID)
+	if err != nil || delivered.Items[0].IssueState != "published" || delivered.Items[0].AgentTaskID != nil {
+		t.Fatalf("employee Issue in repository without a coding policy: %+v %v", delivered, err)
 	}
 }

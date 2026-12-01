@@ -241,9 +241,9 @@ func (s *PostgresStore) loadWorkPlanOrcaBinding(ctx context.Context, task domain
 	var repo domain.AggregateRepository
 	var issueURL string
 	err := s.pool.QueryRow(ctx, `SELECT p.id,p.plan_sha256,i.id,i.item_key,p.draft->>'orca_run_id',
-		COALESCE(i.issue_number,0),i.issue_url,i.provider,i.api_base_url,i.repository,p.state='approved' `+
+		COALESCE(i.issue_number,0),i.issue_url,COALESCE(i.node->'context_paths','[]'::jsonb),i.provider,i.api_base_url,i.repository,p.state='approved' `+
 		workPlanExecutionJoin+` AND COALESCE(p.draft->>'orca_run_id','')<>''`, task.TenantID, task.ExecutionBranch).
-		Scan(&b.PlanID, &b.PlanSHA, &b.ItemID, &b.ItemKey, &b.RunID, &b.IssueNumber, &issueURL, &repo.Provider, &repo.APIBaseURL, &repo.Repository, &approved)
+		Scan(&b.PlanID, &b.PlanSHA, &b.ItemID, &b.ItemKey, &b.RunID, &b.IssueNumber, &issueURL, &b.ContextPaths, &repo.Provider, &repo.APIBaseURL, &repo.Repository, &approved)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}

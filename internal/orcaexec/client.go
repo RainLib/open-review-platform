@@ -257,6 +257,12 @@ func workerSpec(t Ticket, on string, collect bool) string {
 	}
 	if b := t.WorkPlan; b != nil {
 		fmt.Fprintf(&binding, "\nApproved Work Plan %s, item %s (%s), digest %s. Native Issue: %s.\n", b.PlanID, b.ItemKey, b.ItemID, b.PlanSHA, b.IssueURL)
+		if len(b.ContextPaths) > 0 {
+			fmt.Fprintf(&binding, "Read the following tracked files from the approved repository at %s. If a file is missing, ask in this Run.\n", t.BaseSHA)
+			for _, name := range b.ContextPaths {
+				fmt.Fprintf(&binding, "  %q\n", name)
+			}
+		}
 		for _, p := range t.Prerequisites {
 			fmt.Fprintf(&binding, "Verified prerequisite %s: %s at %s.\n", p.ItemKey, p.RequestURL, p.HeadSHA)
 		}

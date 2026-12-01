@@ -71,6 +71,10 @@ func resolveWorkPlanRepoTx(ctx context.Context, tx pgx.Tx, tenant uuid.UUID, inp
 		if routes != 1 {
 			return r, ErrConflict
 		}
+		if input.HumanHandled() {
+			// Human delivery only needs an authorized, unambiguous Issue route.
+			return r, nil
+		}
 		var mode string
 		var workflow domain.AgentWorkflowPolicy
 		err = tx.QueryRow(ctx, `SELECT mode,workflow FROM agent_task_policies

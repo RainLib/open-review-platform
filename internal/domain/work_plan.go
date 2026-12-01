@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 )
@@ -46,19 +48,20 @@ func ValidOrcaRunID(id string) bool { return orcaRunID.MatchString(id) }
 // WorkPlanOrcaBinding comes from the approved Work Plan ledger, not provider
 // text. It routes the approved attempt without carrying a host or a command.
 type WorkPlanOrcaBinding struct {
-	PlanID      uuid.UUID `json:"plan_id"`
-	PlanSHA     string    `json:"plan_sha256"`
-	ItemID      uuid.UUID `json:"item_id"`
-	ItemKey     string    `json:"item_key"`
-	RunID       string    `json:"run_id"`
-	IssueNumber int       `json:"issue_number"`
-	IssueURL    string    `json:"issue_url"`
+	PlanID       uuid.UUID `json:"plan_id"`
+	PlanSHA      string    `json:"plan_sha256"`
+	ItemID       uuid.UUID `json:"item_id"`
+	ItemKey      string    `json:"item_key"`
+	RunID        string    `json:"run_id"`
+	IssueNumber  int       `json:"issue_number"`
+	IssueURL     string    `json:"issue_url"`
+	ContextPaths []string  `json:"context_paths,omitempty"`
 }
 
 func (b WorkPlanOrcaBinding) ValidFor(repository AggregateRepository) bool {
 	return b.PlanID != uuid.Nil && b.ItemID != uuid.Nil && workPlanDigest.MatchString(b.PlanSHA) &&
 		workPlanKey.MatchString(b.ItemKey) && ValidOrcaRunID(b.RunID) &&
-		b.IssueURL != "" && b.IssueURL == repository.NativeIssueURL(b.IssueNumber)
+		b.IssueURL != "" && b.IssueURL == repository.NativeIssueURL(b.IssueNumber) && validWorkPlanContextPaths(b.ContextPaths)
 }
 
 type WorkPlanItemInput struct {
@@ -70,12 +73,31 @@ type WorkPlanItemInput struct {
 	Title              string    `json:"title"`
 	Description        string    `json:"description"`
 	Scope              string    `json:"scope"`
+	ContextPaths       []string  `json:"context_paths,omitempty"`
 	AcceptanceCriteria []string  `json:"acceptance_criteria"`
 	DependsOn          []string  `json:"depends_on"`
 }
 
 // Empty handling preserves the behavior and digest of plans created before routing.
 func (n WorkPlanItemInput) HumanHandled() bool { return n.Handling == "human" }
+
+// References are repository-relative names for reading tracked blobs at the
+// task baseline. They carry no URL, credential or permission to write a file.
+func validWorkPlanContextPaths(paths []string) bool {
+	if len(paths) > 16 {
+		return false
+	}
+	seen := make(map[string]bool, len(paths))
+	for _, name := range paths {
+		if name == "." || !fs.ValidPath(name) || len(name) > 512 || strings.TrimSpace(name) != name ||
+			strings.ContainsAny(name, "\\:*?") || strings.IndexFunc(name, func(r rune) bool { return !unicode.IsPrint(r) }) >= 0 ||
+			strings.Contains("/"+strings.ToLower(name)+"/", "/.git/") || seen[name] {
+			return false
+		}
+		seen[name] = true
+	}
+	return true
+}
 
 // The plan binds the account on this item's provider instance. A decimal
 // string survives a round trip through the JSON editor without losing digits.
@@ -172,6 +194,11 @@ func NormalizeWorkPlan(input WorkPlanDraft) (WorkPlanDraft, error) {
 		if n.HumanHandled() && n.AssigneeID == "" {
 			return WorkPlanDraft{}, fmt.Errorf("item %s needs an accountable provider assignee for human handling", n.Key)
 		}
+		if !validWorkPlanContextPaths(n.ContextPaths) {
+			return WorkPlanDraft{}, fmt.Errorf("item %s requires unique repository-relative files in context_paths", n.Key)
+		}
+		n.ContextPaths = append([]string(nil), n.ContextPaths...)
+		sort.Strings(n.ContextPaths)
 		if _, err := n.ProviderAssigneeID(); err != nil {
 			return WorkPlanDraft{}, err
 		}
@@ -269,6 +296,12 @@ func WorkPlanIssueBody(planID, itemID uuid.UUID, node WorkPlanItemInput, parentU
 		fmt.Fprintf(&b, "- %s\n", criterion)
 	}
 	fmt.Fprintf(&b, "\n## Work\n> %s\n\n## Scope\n> %s\n", strings.ReplaceAll(node.Description, "\n", "\n> "), strings.ReplaceAll(node.Scope, "\n", "\n> "))
+	if len(node.ContextPaths) > 0 {
+		b.WriteString("\n## Repository context\n\n")
+		for _, name := range node.ContextPaths {
+			fmt.Fprintf(&b, "    %s\n", name)
+		}
+	}
 	if node.HumanHandled() {
 		b.WriteString("\n## Handling\nAssigned for human handling. Open Review cannot currently verify human-produced acceptance evidence for dependent items.\n")
 	}

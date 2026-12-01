@@ -78,6 +78,25 @@ func TestWorkPlanDAGAndFrozenIssueCriteria(t *testing.T) {
 		!slices.Equal(agentplan.AcceptanceCriteria(body), c.AcceptanceCriteria) {
 		t.Fatalf("Issue did not preserve exactly the signed criteria: %s", body)
 	}
+	withContext := normal
+	withContext.Items = slices.Clone(normal.Items)
+	withContext.Items[0].ContextPaths = []string{"docs/接口约束.md", "apps/[org]/page.tsx"}
+	contextPlan, err := domain.NormalizeWorkPlan(withContext)
+	if err != nil || contextPlan.SHA256() == normal.SHA256() ||
+		!slices.Equal(contextPlan.Items[0].ContextPaths, []string{"apps/[org]/page.tsx", "docs/接口约束.md"}) {
+		t.Fatalf("context references did not survive approval: %v", err)
+	}
+	body = domain.WorkPlanIssueBody(uuid.New(), itemID, contextPlan.Items[0])
+	if !strings.Contains(body, "    docs/接口约束.md\n") || !slices.Equal(agentplan.AcceptanceCriteria(body), c.AcceptanceCriteria) {
+		t.Fatal("native Issue lost context or changed the frozen criteria")
+	}
+	for _, refs := range [][]string{{"../proto/README.md"}, {"/etc/hosts"}, {"C:\\spec.md"}, {"docs/../private.md"},
+		{".git/config"}, {"external/.Git/config"}, {"https://example.test/context"}, {"docs/*"}, {"docs/a\nb"}, {"a", "a"}} {
+		withContext.Items[0].ContextPaths = refs
+		if _, err := domain.NormalizeWorkPlan(withContext); err == nil {
+			t.Fatalf("invalid context references accepted: %q", refs)
+		}
+	}
 	for _, deps := range [][]string{{"gamma"}, {"missing"}, {"alpha", "alpha"}} {
 		d.Items[0].DependsOn = deps
 		if _, err = domain.NormalizeWorkPlan(d); err == nil {

@@ -19,7 +19,7 @@ export type ParentDraftOrigin = {
 };
 type Node = {
   key: string; repository: string; assignee_id?: string; handling?: "human" | "automation"; title: string; description: string; scope: string;
-  acceptance_criteria: string[]; depends_on: string[];
+  acceptance_criteria: string[]; depends_on: string[]; context_paths?: string[];
 };
 type Item = {
   id: string; node: Node; provider: "github" | "gitlab"; issue_state: "unpublished" | "queued" | "failed" | "published";
@@ -411,6 +411,10 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
                     <p className="mt-2 whitespace-pre-wrap break-words">{item.node.description}</p>
                     <p className={`mt-1 whitespace-pre-wrap break-words ${secondary}`}>{item.node.scope}</p>
                     <ul className="mt-2 list-disc space-y-1 pl-5">{item.node.acceptance_criteria.map(criterion => <li key={criterion} className="break-words">{criterion}</li>)}</ul>
+                    {Boolean(item.node.context_paths?.length) && <div className="mt-3">
+                      <p className={secondary}>{zh ? "参考文件" : "Reference files"}</p>
+                      {item.node.context_paths?.map(path => <code className="block break-all" key={path}>{path}</code>)}
+                    </div>}
                   </details>
                   <div className="mt-3 flex flex-wrap items-center gap-3">
                     {item.issue_url && <a className={link} href={item.issue_url} target="_blank" rel="noreferrer">Issue #{item.issue_number} <ExternalLink className="size-3" aria-hidden="true" /></a>}
