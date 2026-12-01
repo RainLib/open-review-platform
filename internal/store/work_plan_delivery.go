@@ -23,6 +23,7 @@ type workPlanDelivery struct {
 	ParentIssueURL, IssueURL, ErrorCode string
 	Number                              int
 	Generation                          int
+	DecisionHandling                    string
 	AgentTaskID                         *uuid.UUID
 	AdmittedAt                          *time.Time
 }
@@ -33,12 +34,19 @@ type workPlanDelivery struct {
 func loadWorkPlanDeliveryTx(ctx context.Context, tx pgx.Tx, id uuid.UUID) (workPlanDelivery, error) {
 	var d workPlanDelivery
 	err := tx.QueryRow(ctx, `SELECT i.id,i.plan_id,p.tenant_id,i.node,i.provider,i.api_base_url,i.provider_repository_id,
-		COALESCE(NULLIF(i.dispatch_by,''),p.approved_by),p.requested_by,t.slug,i.issue_state,COALESCE(i.issue_number,0),i.issue_url,i.error_code,i.generation,i.agent_task_id,i.admitted_at,COALESCE(a.source->>'issue_url','')
+		COALESCE(NULLIF(i.dispatch_by,''),p.approved_by),p.requested_by,t.slug,i.issue_state,COALESCE(i.issue_number,0),i.issue_url,i.error_code,i.generation,i.agent_task_id,i.admitted_at,i.decision_handling,COALESCE(a.source->>'issue_url','')
 		FROM work_plan_items i JOIN work_plans p ON p.id=i.plan_id JOIN tenants t ON t.id=p.tenant_id
 		LEFT JOIN work_plan_aggregates a ON a.plan_id=p.id
 		WHERE i.id=$1 AND p.state='approved' AND NOT (p.draft ? 'aggregate') FOR UPDATE OF i`, id).
-		Scan(&d.ID, &d.PlanID, &d.TenantID, &d.Node, &d.Provider, &d.APIBase, &d.ProviderRepositoryID, &d.Actor, &d.RequestedBy, &d.Slug, &d.IssueState, &d.Number, &d.IssueURL, &d.ErrorCode, &d.Generation, &d.AgentTaskID, &d.AdmittedAt, &d.ParentIssueURL)
+		Scan(&d.ID, &d.PlanID, &d.TenantID, &d.Node, &d.Provider, &d.APIBase, &d.ProviderRepositoryID, &d.Actor, &d.RequestedBy, &d.Slug, &d.IssueState, &d.Number, &d.IssueURL, &d.ErrorCode, &d.Generation, &d.AgentTaskID, &d.AdmittedAt, &d.DecisionHandling, &d.ParentIssueURL)
 	return d, err
+}
+
+func (d workPlanDelivery) automationAllowed() bool {
+	if d.Node.Handling == "triage" {
+		return d.DecisionHandling == "automation"
+	}
+	return !d.Node.HumanHandled()
 }
 
 func (d workPlanDelivery) input() domain.AgentTaskInput {
@@ -152,7 +160,10 @@ func (s *PostgresStore) DeliverWorkPlanItem(ctx context.Context, id uuid.UUID, g
 			return mark("provider_assignee_unconfirmed")
 		}
 	}
-	if d.Node.HumanHandled() {
+	if d.Node.Handling == "triage" && d.DecisionHandling == "human" && assigneeID == 0 {
+		return mark("provider_assignee_unconfirmed")
+	}
+	if !d.automationAllowed() {
 		return tx.Commit(ctx)
 	}
 	var ready bool
@@ -293,7 +304,7 @@ func (s *PostgresStore) scheduleWorkPlanAdmissions(ctx context.Context) error {
 	_, err := s.pool.Exec(ctx, `WITH due AS (
 		SELECT i.id FROM work_plan_items i JOIN work_plans p ON p.id=i.plan_id
 		WHERE p.state='approved' AND NOT (p.draft ? 'aggregate') AND i.issue_state='published' AND i.admitted_at IS NULL AND i.error_code=''
-		  AND COALESCE(i.node->>'handling','') <> 'human'
+		  AND (COALESCE(i.node->>'handling','') NOT IN ('human','triage') OR (i.node->>'handling'='triage' AND i.decision_handling='automation'))
 		  AND i.admission_dispatch_after<=now() AND work_plan_item_ready(i.id)
 		ORDER BY i.admission_dispatch_after,i.id LIMIT 50 FOR UPDATE OF i SKIP LOCKED
 	), scheduled AS (

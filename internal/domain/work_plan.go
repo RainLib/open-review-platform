@@ -136,6 +136,10 @@ type WorkPlanDetail struct {
 }
 
 type WorkPlanItem struct {
+	DecisionRevision  int               `json:"decision_revision"`
+	DecisionHandling  string            `json:"decision_handling,omitempty"`
+	DecisionReason    string            `json:"decision_reason,omitempty"`
+	DecisionActor     string            `json:"decision_actor,omitempty"`
 	ID                uuid.UUID         `json:"id"`
 	Node              WorkPlanItemInput `json:"node"`
 	Provider          Provider          `json:"provider"`
@@ -151,6 +155,14 @@ type WorkPlanItem struct {
 	DependenciesReady bool              `json:"dependencies_ready"`
 	BlockedBy         []string          `json:"blocked_by"`
 	ErrorCode         string            `json:"error_code,omitempty"`
+}
+
+type WorkPlanDecision struct {
+	RequestID uuid.UUID `json:"request_id"`
+	Revision  int       `json:"revision"`
+	PlanSHA   string    `json:"plan_sha256"`
+	Handling  string    `json:"handling"`
+	Reason    string    `json:"reason"`
 }
 
 type WorkPlanApproval struct {
@@ -188,7 +200,7 @@ func NormalizeWorkPlan(input WorkPlanDraft) (WorkPlanDraft, error) {
 	nodes := make(map[string][]string, len(input.Items))
 	for i := range input.Items {
 		n := &input.Items[i]
-		if n.Handling != "" && n.Handling != "human" && n.Handling != "automation" {
+		if n.Handling != "" && n.Handling != "human" && n.Handling != "automation" && n.Handling != "triage" {
 			return WorkPlanDraft{}, fmt.Errorf("item %s has an invalid handling route", n.Key)
 		}
 		if n.HumanHandled() && n.AssigneeID == "" {

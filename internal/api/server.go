@@ -281,6 +281,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /v1/tenants/{slug}/work-plans/{planID}", s.workPlans)
 	mux.HandleFunc("POST /v1/tenants/{slug}/work-plans/{planID}/approve", s.workPlans)
 	mux.HandleFunc("POST /v1/tenants/{slug}/work-plans/{planID}/items/{itemID}/retry", s.workPlans)
+	mux.HandleFunc("POST /v1/tenants/{slug}/work-plans/{planID}/items/{itemID}/{action}", s.workPlans)
 	mux.HandleFunc("GET /v1/tenants/{slug}/agent-campaigns", s.listAgentCampaigns)
 	mux.HandleFunc("POST /v1/tenants/{slug}/agent-campaigns", s.createAgentCampaign)
 	mux.HandleFunc("GET /v1/tenants/{slug}/agent-campaigns/{campaignID}", s.getAgentCampaign)

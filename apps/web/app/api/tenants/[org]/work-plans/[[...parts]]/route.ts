@@ -12,7 +12,7 @@ async function forward(request: Request, { params }: Context, method: "GET" | "P
     : uuid.test(plan) && (
       (parts.length === 1 && method !== "POST") ||
       (parts.length === 2 && method === "POST" && action === "approve") ||
-      (parts.length === 4 && method === "POST" && action === "items" && uuid.test(item) && retry === "retry")
+      (parts.length === 4 && method === "POST" && action === "items" && uuid.test(item) && (retry === "retry" || retry === "decision"))
     );
   if (!valid) return Response.json({ error: "Unknown work plan operation" }, { status: 404 });
   const write = method !== "GET";

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
+	"time"
 
 	"github.com/RainLib/open-review-platform/internal/agenttasksource/identity"
 	"github.com/RainLib/open-review-platform/internal/domain"
@@ -18,6 +20,80 @@ type workPlanRepo struct {
 	Provider                           domain.Provider
 	APIBase, ExternalID, CredentialRef string
 	RepositoryID                       string
+}
+
+// DecideWorkPlanItem keeps the published node immutable and serializes decisions
+// with admission and provider delivery through the item row lock.
+func (s *PostgresStore) DecideWorkPlanItem(ctx context.Context, actor, slug string, planID, itemID uuid.UUID, in domain.WorkPlanDecision) error {
+	if in.RequestID == uuid.Nil || in.Revision < 0 || len(in.PlanSHA) != 64 || (in.Handling != "human" && in.Handling != "automation" && in.Handling != "returned") || len(in.Reason) > 2000 || (in.Handling == "returned" && strings.TrimSpace(in.Reason) == "") {
+		return ErrInvalidWorkPlan
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	tenant, role, err := authorizedTenantTx(ctx, tx, actor, slug)
+	if err != nil {
+		return err
+	}
+	if !workPlanOwner(role) {
+		return ErrForbidden
+	}
+	var node domain.WorkPlanItemInput
+	var sha, state, handling string
+	var revision int
+	var admitted *uuid.UUID
+	var admittedAt *time.Time
+	err = tx.QueryRow(ctx, `SELECT i.node,p.plan_sha256,i.issue_state,i.decision_revision,i.decision_handling,i.agent_task_id,i.admitted_at FROM work_plan_items i JOIN work_plans p ON p.id=i.plan_id WHERE i.id=$1 AND p.id=$2 AND p.tenant_id=$3 AND p.state='approved' AND NOT (p.draft ? 'aggregate') FOR UPDATE OF i`, itemID, planID, tenant).Scan(&node, &sha, &state, &revision, &handling, &admitted, &admittedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	var same bool
+	err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM work_plan_item_decisions WHERE item_id=$1 AND request_id=$2 AND revision=$3 AND plan_sha256=$4 AND handling=$5 AND reason=$6 AND actor=$7)`, itemID, in.RequestID, in.Revision+1, in.PlanSHA, in.Handling, in.Reason, actor).Scan(&same)
+	if err != nil {
+		return err
+	}
+	if same {
+		return tx.Commit(ctx)
+	}
+	var used bool
+	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM work_plan_item_decisions WHERE item_id=$1 AND request_id=$2)`, itemID, in.RequestID).Scan(&used); err != nil {
+		return err
+	}
+	if used || node.Handling != "triage" || sha != in.PlanSHA || revision != in.Revision || state != "published" || admitted != nil || admittedAt != nil {
+		return ErrConflict
+	}
+	if in.Handling == "automation" {
+		if _, err = resolveWorkPlanRepoTx(ctx, tx, tenant, node, true); err != nil {
+			return err
+		}
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO work_plan_item_decisions(item_id,request_id,revision,plan_sha256,handling,reason,actor) VALUES($1,$2,$3,$4,$5,$6,$7)`, itemID, in.RequestID, revision+1, sha, in.Handling, in.Reason, actor); err != nil {
+		return err
+	}
+	// Human selection requires the existing provider writer to reconfirm the
+	// frozen assignee on the open Issue; until then it is explicitly pending.
+	code := ""
+	if in.Handling == "human" {
+		code = "provider_assignee_unconfirmed"
+	}
+	var generation int
+	if err = tx.QueryRow(ctx, `UPDATE work_plan_items SET decision_revision=$2,decision_handling=$3,decision_reason=$4,decision_actor=$5,dispatch_by=$5,error_code=$6,generation=generation+1 WHERE id=$1 RETURNING generation`, itemID, revision+1, in.Handling, in.Reason, actor, code).Scan(&generation); err != nil {
+		return err
+	}
+	if in.Handling != "returned" {
+		if _, err = tx.Exec(ctx, `INSERT INTO outbox_messages(aggregate_type,aggregate_id,topic,dedupe_key,payload) VALUES('work_plan_item',$1,$2,'work-plan-issue:'||$1::uuid::text||':'||$3::int,jsonb_build_object('item_id',$1::uuid::text,'generation',$3::int))`, itemID, domain.WorkPlanIssueTopic, generation); err != nil {
+			return err
+		}
+	}
+	if err = auditWorkPlan(ctx, tx, tenant, actor, planID, "triage_decision", itemID.String()); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func resolveWorkPlanRepoTx(ctx context.Context, tx pgx.Tx, tenant uuid.UUID, input domain.WorkPlanItemInput, checkPolicy bool) (workPlanRepo, error) {
@@ -304,7 +380,7 @@ func (s *PostgresStore) GetWorkPlan(ctx context.Context, actor, slug string, pla
 		CASE WHEN a.state='accepted' AND NOT work_plan_item_accepted(i.id) THEN 'stale_acceptance' ELSE COALESCE(a.state,'') END,work_plan_item_ready(i.id),
 		ARRAY(SELECT prerequisite.item_key FROM work_plan_edges e JOIN work_plan_items prerequisite ON prerequisite.id=e.prerequisite_id
 			WHERE e.plan_id=i.plan_id AND e.item_id=i.id AND NOT work_plan_item_accepted(e.prerequisite_id) ORDER BY prerequisite.position),
-		i.error_code
+		i.error_code,i.decision_revision,i.decision_handling,i.decision_reason,i.decision_actor
 		FROM work_plan_items i LEFT JOIN agent_tasks root ON root.id=i.agent_task_id
 		LEFT JOIN LATERAL (SELECT t.id,t.state FROM agent_tasks t WHERE t.tenant_id=root.tenant_id AND t.execution_branch=root.execution_branch
 			ORDER BY t.created_at DESC,t.id DESC LIMIT 1) latest ON TRUE
@@ -320,7 +396,7 @@ func (s *PostgresStore) GetWorkPlan(ctx context.Context, actor, slug string, pla
 	d.Items = []domain.WorkPlanItem{}
 	for rows.Next() {
 		var i domain.WorkPlanItem
-		if err = rows.Scan(&i.ID, &i.Node, &i.Provider, &i.APIBaseURL, &i.IssueState, &i.IssueNumber, &i.IssueURL, &i.AgentTaskID, &i.AgentTaskState, &i.DraftURL, &i.DraftHeadSHA, &i.AcceptanceState, &i.DependenciesReady, &i.BlockedBy, &i.ErrorCode); err != nil {
+		if err = rows.Scan(&i.ID, &i.Node, &i.Provider, &i.APIBaseURL, &i.IssueState, &i.IssueNumber, &i.IssueURL, &i.AgentTaskID, &i.AgentTaskState, &i.DraftURL, &i.DraftHeadSHA, &i.AcceptanceState, &i.DependenciesReady, &i.BlockedBy, &i.ErrorCode, &i.DecisionRevision, &i.DecisionHandling, &i.DecisionReason, &i.DecisionActor); err != nil {
 			return d, err
 		}
 		d.Items = append(d.Items, i)

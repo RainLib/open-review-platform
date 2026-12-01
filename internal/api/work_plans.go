@@ -17,6 +17,7 @@ type workPlanStore interface {
 	EditWorkPlan(context.Context, string, string, uuid.UUID, domain.WorkPlanEdit) (domain.WorkPlanDetail, error)
 	ApproveWorkPlan(context.Context, string, string, uuid.UUID, domain.WorkPlanApproval) (domain.WorkPlanDetail, error)
 	RetryWorkPlanItem(context.Context, string, string, uuid.UUID, uuid.UUID) error
+	DecideWorkPlanItem(context.Context, string, string, uuid.UUID, uuid.UUID, domain.WorkPlanDecision) error
 }
 
 const workPlanJSONLimit = 160 << 10
@@ -104,7 +105,19 @@ func (s *Server) workPlans(w http.ResponseWriter, r *http.Request) {
 				workPlanError(w, store.ErrNotFound)
 				return
 			}
-			if err = backend.RetryWorkPlanItem(ctx, actor, slug, id, itemID); err != nil {
+			if r.PathValue("action") == "decision" {
+				var input domain.WorkPlanDecision
+				if !decodeJSON(w, r, &input) {
+					return
+				}
+				err = backend.DecideWorkPlanItem(ctx, actor, slug, id, itemID, input)
+			} else if r.PathValue("action") == "" {
+				err = backend.RetryWorkPlanItem(ctx, actor, slug, id, itemID)
+			} else {
+				http.NotFound(w, r)
+				return
+			}
+			if err != nil {
 				workPlanError(w, err)
 				return
 			}
