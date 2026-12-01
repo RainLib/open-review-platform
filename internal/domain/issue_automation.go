@@ -215,5 +215,6 @@ type ExternalIssuePublication struct {
 	Labels                 []string  `json:"-"`
 	AssigneeExternalID     string    `json:"-"`
 	// Work Plans freeze a numeric account ID and require provider confirmation.
-	RequiredAssigneeID int64 `json:"-"`
+	RequiredAssigneeID          int64 `json:"-"`
+	AssignExistingWorkPlanIssue bool  `json:"-"`
 }

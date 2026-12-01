@@ -175,4 +175,48 @@ func TestWorkPlanTriageReturnRetryAndAdmission(t *testing.T) {
 	if err != nil || got.Items[0].ErrorCode != "provider_assignee_unconfirmed" || got.Items[0].AgentTaskID != nil {
 		t.Fatalf("unassigned human: %+v %v", got.Items[0], err)
 	}
+	first := domain.WorkPlanDecision{RequestID: uuid.New(), Revision: 1, PlanSHA: plan.PlanSHA, Handling: "human", AssigneeID: "123"}
+	if err = s.DecideWorkPlanItem(ctx, "owner", "triage-test", plan.ID, id, first); err != nil {
+		t.Fatal(err)
+	}
+	changed := first
+	changed.AssigneeID = "456"
+	if err = s.DecideWorkPlanItem(ctx, "owner", "triage-test", plan.ID, id, changed); !errors.Is(err, ErrConflict) {
+		t.Fatalf("request id reused for another employee: %v", err)
+	}
+	changed.RequestID = uuid.New()
+	changed.Revision = 2
+	if err = s.DecideWorkPlanItem(ctx, "owner", "triage-test", plan.ID, id, changed); err != nil {
+		t.Fatal(err)
+	}
+	writes := 0
+	assign := func(_ context.Context, p domain.ExternalIssuePublication) (string, string, error) {
+		writes++
+		if !p.AssignExistingWorkPlanIssue || p.RequiredAssigneeID != 456 || p.ExternalID != "12" {
+			t.Fatalf("unexpected frozen decision: %+v", p)
+		}
+		return "12", "https://github.com/team/repo/issues/12", nil
+	}
+	if err = s.DeliverWorkPlanItem(ctx, id, 3, assign); err != nil || writes != 0 {
+		t.Fatalf("stale assignment ran: %v %d", err, writes)
+	}
+	if err = s.DeliverWorkPlanItem(ctx, id, 4, assign); err != nil {
+		t.Fatal(err)
+	}
+	got, err = s.GetWorkPlan(ctx, "owner", "triage-test", plan.ID)
+	if err != nil || got.PlanSHA != draft.PlanSHA || got.Items[0].Node.AssigneeID != "" || got.Items[0].DecisionAssigneeID != "456" || got.Items[0].ConfirmedAssigneeID != "456" || got.Items[0].AgentTaskID != nil {
+		t.Fatalf("selected confirmation: %+v %v", got.Items[0], err)
+	}
+	returned := domain.WorkPlanDecision{RequestID: uuid.New(), Revision: 3, PlanSHA: plan.PlanSHA, Handling: "returned", Reason: "Need clarity"}
+	if err = s.DecideWorkPlanItem(ctx, "owner", "triage-test", plan.ID, id, returned); err != nil {
+		t.Fatal(err)
+	}
+	got, err = s.GetWorkPlan(ctx, "owner", "triage-test", plan.ID)
+	if err != nil || got.Items[0].ConfirmedAssigneeID != "" {
+		t.Fatalf("returned confirmation: %+v %v", got.Items[0], err)
+	}
+	var history int
+	if err = s.pool.QueryRow(ctx, `SELECT count(*) FROM work_plan_item_decisions WHERE item_id=$1 AND assignee_id IN ('123','456')`, id).Scan(&history); err != nil || history != 2 {
+		t.Fatalf("decision audit history: %d %v", history, err)
+	}
 }

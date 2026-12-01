@@ -37,7 +37,7 @@ func TestWorkPlanDecisionAPI(t *testing.T) {
 	mux := http.NewServeMux()
 	New(backend, fixedAuthenticator{}, "secret", "gitlab-secret").Register(mux)
 	endpoint := "/v1/tenants/acme/work-plans/" + uuid.NewString() + "/items/" + uuid.NewString() + "/decision"
-	decision := domain.WorkPlanDecision{RequestID: uuid.New(), Revision: 1, PlanSHA: strings.Repeat("a", 64), Handling: "returned", Reason: "Clarify"}
+	decision := domain.WorkPlanDecision{RequestID: uuid.New(), Revision: 1, PlanSHA: strings.Repeat("a", 64), Handling: "human", Reason: "Assign", AssigneeID: "9007199254740993"}
 	raw, _ := json.Marshal(decision)
 	for _, tc := range []struct {
 		err    error

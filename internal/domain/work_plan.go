@@ -136,33 +136,36 @@ type WorkPlanDetail struct {
 }
 
 type WorkPlanItem struct {
-	DecisionRevision  int               `json:"decision_revision"`
-	DecisionHandling  string            `json:"decision_handling,omitempty"`
-	DecisionReason    string            `json:"decision_reason,omitempty"`
-	DecisionActor     string            `json:"decision_actor,omitempty"`
-	ID                uuid.UUID         `json:"id"`
-	Node              WorkPlanItemInput `json:"node"`
-	Provider          Provider          `json:"provider"`
-	APIBaseURL        string            `json:"api_base_url"`
-	IssueState        string            `json:"issue_state"`
-	IssueNumber       int               `json:"issue_number,omitempty"`
-	IssueURL          string            `json:"issue_url,omitempty"`
-	AgentTaskID       *uuid.UUID        `json:"agent_task_id,omitempty"`
-	AgentTaskState    string            `json:"agent_task_state,omitempty"`
-	DraftURL          string            `json:"draft_url,omitempty"`
-	DraftHeadSHA      string            `json:"draft_head_sha,omitempty"`
-	AcceptanceState   string            `json:"acceptance_state,omitempty"`
-	DependenciesReady bool              `json:"dependencies_ready"`
-	BlockedBy         []string          `json:"blocked_by"`
-	ErrorCode         string            `json:"error_code,omitempty"`
+	DecisionRevision    int               `json:"decision_revision"`
+	DecisionHandling    string            `json:"decision_handling,omitempty"`
+	DecisionReason      string            `json:"decision_reason,omitempty"`
+	DecisionActor       string            `json:"decision_actor,omitempty"`
+	DecisionAssigneeID  string            `json:"decision_assignee_id,omitempty"`
+	ConfirmedAssigneeID string            `json:"confirmed_assignee_id,omitempty"`
+	ID                  uuid.UUID         `json:"id"`
+	Node                WorkPlanItemInput `json:"node"`
+	Provider            Provider          `json:"provider"`
+	APIBaseURL          string            `json:"api_base_url"`
+	IssueState          string            `json:"issue_state"`
+	IssueNumber         int               `json:"issue_number,omitempty"`
+	IssueURL            string            `json:"issue_url,omitempty"`
+	AgentTaskID         *uuid.UUID        `json:"agent_task_id,omitempty"`
+	AgentTaskState      string            `json:"agent_task_state,omitempty"`
+	DraftURL            string            `json:"draft_url,omitempty"`
+	DraftHeadSHA        string            `json:"draft_head_sha,omitempty"`
+	AcceptanceState     string            `json:"acceptance_state,omitempty"`
+	DependenciesReady   bool              `json:"dependencies_ready"`
+	BlockedBy           []string          `json:"blocked_by"`
+	ErrorCode           string            `json:"error_code,omitempty"`
 }
 
 type WorkPlanDecision struct {
-	RequestID uuid.UUID `json:"request_id"`
-	Revision  int       `json:"revision"`
-	PlanSHA   string    `json:"plan_sha256"`
-	Handling  string    `json:"handling"`
-	Reason    string    `json:"reason"`
+	RequestID  uuid.UUID `json:"request_id"`
+	Revision   int       `json:"revision"`
+	PlanSHA    string    `json:"plan_sha256"`
+	Handling   string    `json:"handling"`
+	Reason     string    `json:"reason"`
+	AssigneeID string    `json:"assignee_id,omitempty"`
 }
 
 type WorkPlanApproval struct {

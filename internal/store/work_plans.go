@@ -52,8 +52,18 @@ func (s *PostgresStore) DecideWorkPlanItem(ctx context.Context, actor, slug stri
 	if err != nil {
 		return err
 	}
+	selected := in.AssigneeID
+	if in.Handling == "human" && selected == "" {
+		selected = node.AssigneeID
+	}
+	if in.Handling != "human" && selected != "" {
+		return ErrInvalidWorkPlan
+	}
+	if _, err = (domain.WorkPlanItemInput{AssigneeID: selected}).ProviderAssigneeID(); err != nil {
+		return ErrInvalidWorkPlan
+	}
 	var same bool
-	err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM work_plan_item_decisions WHERE item_id=$1 AND request_id=$2 AND revision=$3 AND plan_sha256=$4 AND handling=$5 AND reason=$6 AND actor=$7)`, itemID, in.RequestID, in.Revision+1, in.PlanSHA, in.Handling, in.Reason, actor).Scan(&same)
+	err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM work_plan_item_decisions WHERE item_id=$1 AND request_id=$2 AND revision=$3 AND plan_sha256=$4 AND handling=$5 AND reason=$6 AND actor=$7 AND assignee_id=$8)`, itemID, in.RequestID, in.Revision+1, in.PlanSHA, in.Handling, in.Reason, actor, selected).Scan(&same)
 	if err != nil {
 		return err
 	}
@@ -73,17 +83,17 @@ func (s *PostgresStore) DecideWorkPlanItem(ctx context.Context, actor, slug stri
 			return err
 		}
 	}
-	if _, err = tx.Exec(ctx, `INSERT INTO work_plan_item_decisions(item_id,request_id,revision,plan_sha256,handling,reason,actor) VALUES($1,$2,$3,$4,$5,$6,$7)`, itemID, in.RequestID, revision+1, sha, in.Handling, in.Reason, actor); err != nil {
+	if _, err = tx.Exec(ctx, `INSERT INTO work_plan_item_decisions(item_id,request_id,revision,plan_sha256,handling,reason,actor,assignee_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8)`, itemID, in.RequestID, revision+1, sha, in.Handling, in.Reason, actor, selected); err != nil {
 		return err
 	}
-	// Human selection requires the existing provider writer to reconfirm the
-	// frozen assignee on the open Issue; until then it is explicitly pending.
+	// The selected account remains pending until the provider confirms it on
+	// the exact open Issue; its decision revision does not alter the plan hash.
 	code := ""
 	if in.Handling == "human" {
 		code = "provider_assignee_unconfirmed"
 	}
 	var generation int
-	if err = tx.QueryRow(ctx, `UPDATE work_plan_items SET decision_revision=$2,decision_handling=$3,decision_reason=$4,decision_actor=$5,dispatch_by=$5,error_code=$6,generation=generation+1 WHERE id=$1 RETURNING generation`, itemID, revision+1, in.Handling, in.Reason, actor, code).Scan(&generation); err != nil {
+	if err = tx.QueryRow(ctx, `UPDATE work_plan_items SET decision_revision=$2,decision_handling=$3,decision_reason=$4,decision_actor=$5,dispatch_by=$5,error_code=$6,generation=generation+1,decision_assignee_id=$7,confirmed_assignee_id='' WHERE id=$1 RETURNING generation`, itemID, revision+1, in.Handling, in.Reason, actor, code, selected).Scan(&generation); err != nil {
 		return err
 	}
 	if in.Handling != "returned" {
@@ -381,7 +391,7 @@ func (s *PostgresStore) GetWorkPlan(ctx context.Context, actor, slug string, pla
 		CASE WHEN a.state='accepted' AND NOT work_plan_item_accepted(i.id) THEN 'stale_acceptance' ELSE COALESCE(a.state,'') END,work_plan_item_ready(i.id),
 		ARRAY(SELECT prerequisite.item_key FROM work_plan_edges e JOIN work_plan_items prerequisite ON prerequisite.id=e.prerequisite_id
 			WHERE e.plan_id=i.plan_id AND e.item_id=i.id AND NOT work_plan_item_accepted(e.prerequisite_id) ORDER BY prerequisite.position),
-		i.error_code,i.decision_revision,i.decision_handling,i.decision_reason,i.decision_actor
+		i.error_code,i.decision_revision,i.decision_handling,i.decision_reason,i.decision_actor,i.decision_assignee_id,i.confirmed_assignee_id
 		FROM work_plan_items i LEFT JOIN agent_tasks root ON root.id=i.agent_task_id
 		LEFT JOIN LATERAL (SELECT t.id,t.state FROM agent_tasks t WHERE t.tenant_id=root.tenant_id AND t.execution_branch=root.execution_branch
 			ORDER BY t.created_at DESC,t.id DESC LIMIT 1) latest ON TRUE
@@ -397,7 +407,7 @@ func (s *PostgresStore) GetWorkPlan(ctx context.Context, actor, slug string, pla
 	d.Items = []domain.WorkPlanItem{}
 	for rows.Next() {
 		var i domain.WorkPlanItem
-		if err = rows.Scan(&i.ID, &i.Node, &i.Provider, &i.APIBaseURL, &i.IssueState, &i.IssueNumber, &i.IssueURL, &i.AgentTaskID, &i.AgentTaskState, &i.DraftURL, &i.DraftHeadSHA, &i.AcceptanceState, &i.DependenciesReady, &i.BlockedBy, &i.ErrorCode, &i.DecisionRevision, &i.DecisionHandling, &i.DecisionReason, &i.DecisionActor); err != nil {
+		if err = rows.Scan(&i.ID, &i.Node, &i.Provider, &i.APIBaseURL, &i.IssueState, &i.IssueNumber, &i.IssueURL, &i.AgentTaskID, &i.AgentTaskState, &i.DraftURL, &i.DraftHeadSHA, &i.AcceptanceState, &i.DependenciesReady, &i.BlockedBy, &i.ErrorCode, &i.DecisionRevision, &i.DecisionHandling, &i.DecisionReason, &i.DecisionActor, &i.DecisionAssigneeID, &i.ConfirmedAssigneeID); err != nil {
 			return d, err
 		}
 		d.Items = append(d.Items, i)

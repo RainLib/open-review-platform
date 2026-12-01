@@ -2,6 +2,7 @@ package publisher
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -113,6 +114,9 @@ func (p *HTTPPublisher) CloseExternalIssue(ctx context.Context, publication doma
 func (p *HTTPPublisher) publishGitHubExternalIssue(ctx context.Context, publication domain.ExternalIssuePublication, token string) (ExternalIssueResult, error) {
 	base := githubAPIBase(publication.APIBaseURL)
 	endpoint := fmt.Sprintf("%s/repos/%s/issues", base, publication.Repository)
+	if publication.AssignExistingWorkPlanIssue {
+		return p.assignExistingWorkPlanIssue(ctx, endpoint, token, publication)
+	}
 	if publication.RequiredAssigneeID > 0 && publication.ExternalID != "" {
 		return p.readAssignedWorkPlanIssue(ctx, endpoint, token, publication)
 	}
@@ -158,6 +162,9 @@ func (p *HTTPPublisher) publishGitLabExternalIssue(ctx context.Context, publicat
 		base = "https://gitlab.com/api/v4"
 	}
 	endpoint := fmt.Sprintf("%s/projects/%s/issues", base, url.PathEscape(publication.Repository))
+	if publication.AssignExistingWorkPlanIssue {
+		return p.assignExistingWorkPlanIssue(ctx, endpoint, token, publication)
+	}
 	if publication.RequiredAssigneeID > 0 && publication.ExternalID != "" {
 		return p.readAssignedWorkPlanIssue(ctx, endpoint, token, publication)
 	}
@@ -187,6 +194,98 @@ func (p *HTTPPublisher) publishGitLabExternalIssue(ctx context.Context, publicat
 		return ExternalIssueResult{}, fmt.Errorf("create GitLab external issue: %w", err)
 	}
 	return publicationIssueResult(created, publication, domain.ProviderGitLab)
+}
+
+// Assignment always starts with an exact receipt read and ends with another
+// provider read, including after an ambiguous mutation response.
+func (p *HTTPPublisher) assignExistingWorkPlanIssue(ctx context.Context, endpoint, token string, pub domain.ExternalIssuePublication) (ExternalIssueResult, error) {
+	if pub.RequiredAssigneeID <= 0 || pub.ExternalID == "" || pub.ExternalURL == "" || !strings.HasPrefix(pub.Marker, domain.WorkPlanMarkerPrefix) {
+		return ExternalIssueResult{}, fmt.Errorf("invalid work plan assignment")
+	}
+	issueEndpoint := endpoint + "/" + url.PathEscape(pub.ExternalID)
+	read := func() (ExternalIssueResult, providerExternalIssue, error) {
+		var issue providerExternalIssue
+		if err := p.requestJSON(ctx, http.MethodGet, issueEndpoint, token, nil, &issue); err != nil {
+			return ExternalIssueResult{}, issue, err
+		}
+		result, found, err := recoverExternalIssue([]providerExternalIssue{issue}, pub, pub.Provider)
+		if !found || result.ExternalID != pub.ExternalID || result.ExternalURL != pub.ExternalURL {
+			return ExternalIssueResult{}, issue, fmt.Errorf("recorded work plan Issue no longer matches its receipt")
+		}
+		if err != nil && !errors.Is(err, domain.ErrWorkPlanAssigneeUnconfirmed) {
+			return ExternalIssueResult{}, issue, err
+		}
+		if issue.PullRequest != nil || (pub.Provider == domain.ProviderGitHub && (issue.Number <= 0 || issue.State != "open")) || (pub.Provider == domain.ProviderGitLab && (issue.IID <= 0 || issue.State != "opened")) {
+			return result, issue, domain.ErrWorkPlanAssigneeUnconfirmed
+		}
+		return result, issue, err
+	}
+	result, issue, err := read()
+	alreadyAssigned := err == nil
+	if err != nil && !errors.Is(err, domain.ErrWorkPlanAssigneeUnconfirmed) {
+		return result, err
+	}
+	if (pub.Provider == domain.ProviderGitHub && issue.State != "open") || (pub.Provider == domain.ProviderGitLab && issue.State != "opened") || issue.PullRequest != nil {
+		return result, domain.ErrWorkPlanAssigneeUnconfirmed
+	}
+	base := strings.TrimSuffix(strings.TrimSpace(pub.APIBaseURL), "/")
+	var user struct {
+		ID       int64  `json:"id"`
+		Login    string `json:"login"`
+		Username string `json:"username"`
+		Type     string `json:"type"`
+		State    string `json:"state"`
+		Bot      bool   `json:"bot"`
+	}
+	userBase := base
+	if pub.Provider == domain.ProviderGitHub {
+		userBase = githubAPIBase(base)
+	}
+	if err = p.requestJSON(ctx, http.MethodGet, fmt.Sprintf("%s/user%s/%d", userBase, map[bool]string{true: "s", false: ""}[pub.Provider == domain.ProviderGitLab], pub.RequiredAssigneeID), token, nil, &user); err != nil {
+		return result, domain.ErrWorkPlanAssigneeUnconfirmed
+	}
+	login := user.Login
+	if pub.Provider == domain.ProviderGitLab {
+		login = user.Username
+	}
+	if user.ID != pub.RequiredAssigneeID || strings.TrimSpace(login) == "" || user.Bot || (pub.Provider == domain.ProviderGitHub && user.Type != "User") || (pub.Provider == domain.ProviderGitLab && user.State != "active") {
+		return result, domain.ErrWorkPlanAssigneeUnconfirmed
+	}
+	if alreadyAssigned {
+		return result, nil
+	}
+	if pub.Provider == domain.ProviderGitHub {
+		if err = p.requestJSON(ctx, http.MethodGet, issueEndpoint+"/assignees/"+url.PathEscape(login), token, nil, nil); err != nil {
+			return result, domain.ErrWorkPlanAssigneeUnconfirmed
+		}
+		err = p.requestJSON(ctx, http.MethodPost, issueEndpoint+"/assignees", token, map[string]any{"assignees": []string{login}}, nil)
+	} else {
+		root, ok := strings.CutSuffix(base, "/api/v4")
+		if !ok {
+			return result, domain.ErrWorkPlanAssigneeUnconfirmed
+		}
+		var response struct {
+			Errors []any `json:"errors"`
+			Data   struct {
+				IssueSetAssignees *struct {
+					Errors []string `json:"errors"`
+				} `json:"issueSetAssignees"`
+			} `json:"data"`
+		}
+		query := `mutation Assign($input: IssueSetAssigneesInput!) { issueSetAssignees(input: $input) { errors } }`
+		payload := map[string]any{"query": query, "variables": map[string]any{"input": map[string]any{"projectPath": pub.Repository, "iid": pub.ExternalID, "assigneeUsernames": []string{login}, "operationMode": "APPEND"}}}
+		err = p.requestJSON(ctx, http.MethodPost, root+"/api/graphql", token, payload, &response)
+		if err == nil && (len(response.Errors) > 0 || response.Data.IssueSetAssignees == nil || len(response.Data.IssueSetAssignees.Errors) > 0) {
+			err = fmt.Errorf("GitLab assignment was not accepted")
+		}
+	}
+	// A successful write is not confirmation; an error can still mean the
+	// provider committed the mutation before the response was lost.
+	confirmed, _, readErr := read()
+	if readErr == nil {
+		return confirmed, nil
+	}
+	return result, domain.ErrWorkPlanAssigneeUnconfirmed
 }
 
 // A previous create can succeed while the provider drops its assignee.

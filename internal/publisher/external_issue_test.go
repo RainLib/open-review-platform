@@ -291,3 +291,130 @@ func TestWorkPlanVerifiesAssignedIssueOnCreateRecoveryAndRetry(t *testing.T) {
 		})
 	}
 }
+
+func TestWorkPlanAssignsPublishedIssueWithoutReplacingOwners(t *testing.T) {
+	for _, provider := range []domain.Provider{domain.ProviderGitHub, domain.ProviderGitLab} {
+		t.Run(string(provider), func(t *testing.T) {
+			p := testExternalIssuePublication(provider)
+			p.Marker = domain.WorkPlanIssueMarker(p.ID)
+			p.Body = "Approved\n" + p.Marker
+			p.RequiredAssigneeID = 82
+			p.AssignExistingWorkPlanIssue = true
+			p.ExternalID = "7"
+			p.ExternalURL = "https://example.org/RainLib/demo/issues/7"
+			path, state, basePath := "/repos/RainLib/demo/issues/7", "open", ""
+			if provider == domain.ProviderGitLab {
+				path, state, basePath = "/api/v4/projects/RainLib%2Fdemo/issues/7", "opened", "/api/v4"
+				p.ExternalURL = "https://example.org/RainLib/demo/-/issues/7"
+			}
+			issueURL := p.ExternalURL
+			assigned, changed, mismatchUser, bot, ignored := false, false, false, false, false
+			writes := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.EscapedPath() == path:
+					body := p.Body
+					if changed {
+						body = "changed\n" + p.Marker
+					}
+					owners := []map[string]int64{{"id": 81}}
+					if assigned {
+						owners = append(owners, map[string]int64{"id": 82})
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"title": p.Title, "body": body, "description": body, "html_url": issueURL, "web_url": issueURL, "number": 7, "iid": 7, "state": state, "assignees": owners})
+				case r.Method == http.MethodGet && (r.URL.Path == "/user/82" || r.URL.Path == "/api/v4/users/82"):
+					id := 82
+					if mismatchUser {
+						id = 99
+					}
+					typ := "User"
+					if bot {
+						typ = "Bot"
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"id": id, "login": "employee", "username": "employee", "type": typ, "state": "active", "bot": bot})
+				case r.Method == http.MethodGet && r.URL.Path == path+"/assignees/employee":
+					w.WriteHeader(http.StatusNoContent)
+				case r.Method == http.MethodPost && provider == domain.ProviderGitHub && r.URL.Path == path+"/assignees":
+					var body struct {
+						Assignees []string `json:"assignees"`
+					}
+					if json.NewDecoder(r.Body).Decode(&body) != nil || len(body.Assignees) != 1 || body.Assignees[0] != "employee" {
+						t.Errorf("bad GitHub assignment: %+v", body)
+					}
+					writes++
+					if ignored {
+						w.WriteHeader(http.StatusOK)
+						return
+					}
+					assigned = true
+					w.WriteHeader(http.StatusInternalServerError)
+				case r.Method == http.MethodPost && provider == domain.ProviderGitLab && r.URL.Path == "/api/graphql":
+					var body struct {
+						Variables struct {
+							Input struct {
+								Project string   `json:"projectPath"`
+								IID     string   `json:"iid"`
+								Mode    string   `json:"operationMode"`
+								Names   []string `json:"assigneeUsernames"`
+							} `json:"input"`
+						} `json:"variables"`
+					}
+					if json.NewDecoder(r.Body).Decode(&body) != nil || body.Variables.Input.Project != "RainLib/demo" || body.Variables.Input.IID != "7" || body.Variables.Input.Mode != "APPEND" || len(body.Variables.Input.Names) != 1 || body.Variables.Input.Names[0] != "employee" {
+						t.Errorf("bad GitLab assignment: %+v", body)
+					}
+					writes++
+					if ignored {
+						_, _ = w.Write([]byte(`{"data":{"issueSetAssignees":{"errors":[]}}}`))
+						return
+					}
+					assigned = true
+					w.WriteHeader(http.StatusInternalServerError)
+				case r.Method == http.MethodGet && strings.Contains(r.URL.EscapedPath(), "other"):
+					http.NotFound(w, r)
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			p.APIBaseURL = server.URL + basePath
+			client := NewHTTPWithResolver(tokenResolver{})
+			client.client = server.Client()
+			mismatchUser = true
+			if _, err := client.PublishExternalIssue(context.Background(), p); !errors.Is(err, domain.ErrWorkPlanAssigneeUnconfirmed) || writes != 0 {
+				t.Fatalf("mismatched user: %v writes=%d", err, writes)
+			}
+			mismatchUser = false
+			changed = true
+			if _, err := client.PublishExternalIssue(context.Background(), p); err == nil || writes != 0 {
+				t.Fatalf("changed Issue: %v writes=%d", err, writes)
+			}
+			changed = false
+			p.Repository = "other/repo"
+			if _, err := client.PublishExternalIssue(context.Background(), p); err == nil || writes != 0 {
+				t.Fatalf("mismatched repo: %v writes=%d", err, writes)
+			}
+			p.Repository = "RainLib/demo"
+			ignored = true
+			if _, err := client.PublishExternalIssue(context.Background(), p); !errors.Is(err, domain.ErrWorkPlanAssigneeUnconfirmed) || writes != 1 {
+				t.Fatalf("ignored assignment falsely confirmed: %v writes=%d", err, writes)
+			}
+			ignored = false
+			if _, err := client.PublishExternalIssue(context.Background(), p); err != nil || writes != 2 {
+				t.Fatalf("ambiguous write readback: %v writes=%d", err, writes)
+			}
+			if _, err := client.PublishExternalIssue(context.Background(), p); err != nil || writes != 2 {
+				t.Fatalf("replay: %v writes=%d", err, writes)
+			}
+			bot = true
+			if _, err := client.PublishExternalIssue(context.Background(), p); !errors.Is(err, domain.ErrWorkPlanAssigneeUnconfirmed) || writes != 2 {
+				t.Fatalf("bot accepted: %v writes=%d", err, writes)
+			}
+			bot = false
+			p.ExternalURL += "-different"
+			if _, err := client.PublishExternalIssue(context.Background(), p); err == nil || writes != 2 {
+				t.Fatalf("mismatched receipt: %v writes=%d", err, writes)
+			}
+		})
+	}
+}

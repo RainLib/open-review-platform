@@ -24,6 +24,7 @@ type workPlanDelivery struct {
 	Number                              int
 	Generation                          int
 	DecisionHandling                    string
+	DecisionAssigneeID                  string
 	AgentTaskID                         *uuid.UUID
 	AdmittedAt                          *time.Time
 }
@@ -34,11 +35,11 @@ type workPlanDelivery struct {
 func loadWorkPlanDeliveryTx(ctx context.Context, tx pgx.Tx, id uuid.UUID) (workPlanDelivery, error) {
 	var d workPlanDelivery
 	err := tx.QueryRow(ctx, `SELECT i.id,i.plan_id,p.tenant_id,i.node,i.provider,i.api_base_url,i.provider_repository_id,
-		COALESCE(NULLIF(i.dispatch_by,''),p.approved_by),p.requested_by,t.slug,i.issue_state,COALESCE(i.issue_number,0),i.issue_url,i.error_code,i.generation,i.agent_task_id,i.admitted_at,i.decision_handling,COALESCE(a.source->>'issue_url','')
+		COALESCE(NULLIF(i.dispatch_by,''),p.approved_by),p.requested_by,t.slug,i.issue_state,COALESCE(i.issue_number,0),i.issue_url,i.error_code,i.generation,i.agent_task_id,i.admitted_at,i.decision_handling,i.decision_assignee_id,COALESCE(a.source->>'issue_url','')
 		FROM work_plan_items i JOIN work_plans p ON p.id=i.plan_id JOIN tenants t ON t.id=p.tenant_id
 		LEFT JOIN work_plan_aggregates a ON a.plan_id=p.id
 		WHERE i.id=$1 AND p.state='approved' AND NOT (p.draft ? 'aggregate') FOR UPDATE OF i`, id).
-		Scan(&d.ID, &d.PlanID, &d.TenantID, &d.Node, &d.Provider, &d.APIBase, &d.ProviderRepositoryID, &d.Actor, &d.RequestedBy, &d.Slug, &d.IssueState, &d.Number, &d.IssueURL, &d.ErrorCode, &d.Generation, &d.AgentTaskID, &d.AdmittedAt, &d.DecisionHandling, &d.ParentIssueURL)
+		Scan(&d.ID, &d.PlanID, &d.TenantID, &d.Node, &d.Provider, &d.APIBase, &d.ProviderRepositoryID, &d.Actor, &d.RequestedBy, &d.Slug, &d.IssueState, &d.Number, &d.IssueURL, &d.ErrorCode, &d.Generation, &d.AgentTaskID, &d.AdmittedAt, &d.DecisionHandling, &d.DecisionAssigneeID, &d.ParentIssueURL)
 	return d, err
 }
 
@@ -88,7 +89,7 @@ func (s *PostgresStore) DeliverWorkPlanItem(ctx context.Context, id uuid.UUID, g
 		return nil
 	}
 	mark := func(code string) error {
-		_, err := tx.Exec(ctx, `UPDATE work_plan_items SET issue_state=CASE WHEN issue_number IS NULL THEN 'failed' ELSE 'published' END,error_code=$2 WHERE id=$1`, id, code)
+		_, err := tx.Exec(ctx, `UPDATE work_plan_items SET issue_state=CASE WHEN issue_number IS NULL THEN 'failed' ELSE 'published' END,error_code=$2,confirmed_assignee_id=CASE WHEN decision_handling='human' THEN '' ELSE confirmed_assignee_id END WHERE id=$1`, id, code)
 		if err != nil {
 			return err
 		}
@@ -120,6 +121,10 @@ func (s *PostgresStore) DeliverWorkPlanItem(ctx context.Context, id uuid.UUID, g
 		return mark("repository_changed")
 	}
 	assigneeID, err := d.Node.ProviderAssigneeID()
+	assignExisting := d.Node.Handling == "triage" && d.DecisionHandling == "human" && d.Number != 0
+	if assignExisting {
+		assigneeID, err = (domain.WorkPlanItemInput{AssigneeID: d.DecisionAssigneeID}).ProviderAssigneeID()
+	}
 	if err != nil {
 		return err
 	}
@@ -129,7 +134,8 @@ func (s *PostgresStore) DeliverWorkPlanItem(ctx context.Context, id uuid.UUID, g
 			TenantID:             d.TenantID, APIBaseURL: d.APIBase,
 			InstallationExternalID: repo.ExternalID, CredentialRef: repo.CredentialRef,
 			Title: d.Node.Title, Body: d.issueBody(), Marker: domain.WorkPlanIssueMarker(d.ID),
-			RequiredAssigneeID: assigneeID,
+			RequiredAssigneeID:          assigneeID,
+			AssignExistingWorkPlanIssue: assignExisting,
 		}
 		if d.Number != 0 {
 			publication.ExternalID, publication.ExternalURL = strconv.Itoa(d.Number), d.IssueURL
@@ -162,6 +168,14 @@ func (s *PostgresStore) DeliverWorkPlanItem(ctx context.Context, id uuid.UUID, g
 		d.Number = n
 		if assignmentPending {
 			return mark("provider_assignee_unconfirmed")
+		}
+		if assignExisting && assigneeID != 0 {
+			if _, err = tx.Exec(ctx, `UPDATE work_plan_items SET confirmed_assignee_id=$2 WHERE id=$1`, id, d.DecisionAssigneeID); err != nil {
+				return err
+			}
+			if err = auditWorkPlan(ctx, tx, d.TenantID, d.Actor, d.PlanID, "assignee_confirmed", id.String()+":"+d.DecisionAssigneeID); err != nil {
+				return err
+			}
 		}
 	}
 	if d.Node.Handling == "triage" && d.DecisionHandling == "human" && assigneeID == 0 {

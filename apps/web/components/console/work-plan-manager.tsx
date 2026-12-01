@@ -27,6 +27,7 @@ type Item = {
   draft_url?: string; draft_head_sha?: string;
   acceptance_state?: string; dependencies_ready: boolean; blocked_by: string[]; error_code?: string;
   decision_revision: number; decision_handling?: string; decision_reason?: string; decision_actor?: string;
+  decision_assignee_id?: string; confirmed_assignee_id?: string;
 };
 type Detail = Summary & {
   draft: { requirement: string; concurrency: number; orca_run_id?: string }; plan_sha256: string;
@@ -105,6 +106,7 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
   const [listLoaded, setListLoaded] = useState(false);
   const [error, setError] = useState("");
   const [reasons, setReasons] = useState<Record<string, string>>({});
+  const [assignees, setAssignees] = useState<Record<string, string>>({});
   const [installation, setInstallation] = useState(installations[0]?.id ?? "");
   const [catalog, setCatalog] = useState<{ repositories: CampaignRepository[]; complete: boolean }>();
   const saved = detail ? JSON.stringify(detail.draft, null, 2) : undefined;
@@ -150,7 +152,7 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
   function decide(item: Item, handling: "human" | "automation" | "returned") {
     if (!detail) return;
     void perform(async () => {
-      await api(`${endpoint}/${detail.id}/items/${item.id}/decision`, "POST", { request_id: crypto.randomUUID(), revision: item.decision_revision, plan_sha256: detail.plan_sha256, handling, reason: reasons[item.id] ?? "" });
+      await api(`${endpoint}/${detail.id}/items/${item.id}/decision`, "POST", { request_id: crypto.randomUUID(), revision: item.decision_revision, plan_sha256: detail.plan_sha256, handling, reason: reasons[item.id] ?? "", assignee_id: handling === "human" ? (assignees[item.id] ?? item.decision_assignee_id ?? item.node.assignee_id ?? "") : "" });
       await refresh();
     });
   }
@@ -321,7 +323,7 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
             <form className="mt-4 space-y-3" onSubmit={save}>
               <div className="space-y-1">
                 <label htmlFor="work-plan-draft" className="block font-semibold">{detail ? zh ? "编辑工作计划" : "Edit draft" : zh ? "粘贴 Bot 输出的 JSON" : "Paste the planner's JSON"}</label>
-                <p className={secondary}>{zh ? "默认发单后再决定处理方式。人工处理需要预先填写平台数字用户 ID，并确认 Issue 指派。" : "By default, decide handling after the Issue is published. Human handling requires a provider numeric user ID in the plan and confirmation on the Issue."}</p>
+                <p className={secondary}>{zh ? "默认发单后再决定处理方式。人工处理可在发单后选择平台数字用户 ID，需由平台确认 Issue 指派。" : "By default, decide handling after the Issue is published. Select a provider numeric user ID for human handling; the provider must confirm the assignment."}</p>
               </div>
               <textarea id="work-plan-draft" spellCheck={false} rows={detail ? 8 : 14} value={raw} onChange={event => setRaw(event.target.value)}
                 className="luminous-focus w-full rounded-lg border border-[var(--ls-line)] bg-[var(--ls-surface-muted)] p-3 font-mono text-xs" disabled={busy} />
@@ -406,6 +408,8 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
                       <p className={secondary}>{workPlanHandlingLabel(item, zh)}</p>
                       <p className={`break-all ${secondary}`}>{item.provider} / {item.node.repository} · <code>{item.node.key}</code></p>
                       {item.node.assignee_id && <p className={secondary}>{zh ? "计划负责人" : "Planned assignee"} · {item.provider === "github" ? "GitHub" : "GitLab"} ID {item.node.assignee_id}</p>}
+                      {item.decision_assignee_id && <p className={secondary}>{zh ? "选定员工" : "Selected employee"} · {item.provider} ID {item.decision_assignee_id}</p>}
+                      {item.confirmed_assignee_id && <p className={secondary}>{zh ? "平台已确认负责人" : "Provider-confirmed assignee"} · {item.provider} ID {item.confirmed_assignee_id}</p>}
                     </div>
                     <span className={secondary}>{issueLabel[item.issue_state]}</span>
                   </div>
@@ -436,6 +440,8 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
                   {item.error_code && <p className={`mt-2 ${secondary}`}>{issueError[item.error_code] ?? item.error_code}</p>}
                   {item.decision_actor && <p className={secondary}>{[item.decision_actor, item.decision_reason].filter(Boolean).join(" · ")}</p>}
                   {detail.can_retry && item.node.handling === "triage" && item.issue_state === "published" && !item.agent_task_id && <div className="mt-3 space-y-2">
+                    <label className={secondary}>{zh ? "员工平台数字 ID（当前实例）" : "Employee numeric ID on this provider instance"}<input className="mt-1 block w-full rounded-xl border p-2" inputMode="numeric" value={assignees[item.id] ?? item.decision_assignee_id ?? item.node.assignee_id ?? ""} onChange={event => setAssignees({ ...assignees, [item.id]: event.target.value })} /></label>
+                    <p className={secondary}>{zh ? "更换所选员工不会移除 Issue 上的其他负责人。" : "Changing the selected employee does not remove other Issue assignees."}</p>
                     <label className={secondary}>{zh ? "决定原因（退回时必填）" : "Reason (required when returning)"}<textarea className="mt-1 block w-full rounded-xl border p-2" value={reasons[item.id] ?? ""} onChange={event => setReasons({ ...reasons, [item.id]: event.target.value })} maxLength={2000} /></label>
                     <div className="flex flex-wrap gap-2">
                       <button className={button} disabled={busy} onClick={() => decide(item, "human")}>{zh ? "人工处理" : "Human"}</button>
