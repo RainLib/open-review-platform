@@ -19,6 +19,7 @@ func TestAgentWorkflowPlansDeliveryRereviewAndRequirementAcceptance(t *testing.T
 	for _, origin := range []string{"issue", "campaign"} {
 		t.Run("github/"+origin, func(t *testing.T) { agentWorkflowClosureFixture(t, origin, domain.ProviderGitHub) })
 	}
+	t.Run("github/merge", func(t *testing.T) { agentWorkflowClosureFixture(t, "merge", domain.ProviderGitHub) })
 	t.Run("gitlab/issue", func(t *testing.T) { agentWorkflowClosureFixture(t, "issue", domain.ProviderGitLab) })
 }
 func agentWorkflowClosureFixture(t *testing.T, origin string, provider domain.Provider) {
@@ -47,6 +48,10 @@ func agentWorkflowClosureFixture(t *testing.T, origin string, provider domain.Pr
 	exec(`INSERT INTO memberships(tenant_id,subject,role,active) VALUES($1,'owner','owner',true),($1,'reviewer','reviewer',true),($1,'campaign-author','admin',true)`, tenant)
 	exec(`INSERT INTO provider_installations(id,tenant_id,provider,external_id,repository_scope,api_base_url,credential_ref,verification_state) VALUES($1,$2,$3,$4,'team/repo',$5,'fixture','verified')`, installation, tenant, provider, installation.String(), apiBase)
 	workflow := domain.AgentWorkflowPolicy{Enabled: true, RequireCriterionEvidence: true, MaxRepairCycles: 2, MaxTaskAttempts: 3, RequiredChecks: []string{"CI / tests"}}
+	if origin == "merge" {
+		workflow.AutoMergeLowRisk = true
+		exec(`INSERT INTO provider_repository_inventory(installation_id,external_id,name) VALUES($1,'repo','team/repo')`, installation)
+	}
 	policyInput := domain.AgentTaskPolicyInput{Provider: provider, APIBaseURL: apiBase, Repository: "team/repo", Mode: "manual", DecisionBackend: "deterministic", Workflow: &workflow, MaxFeedbackCycles: 2}
 	policy, err := s.SaveAgentTaskPolicy(ctx, "owner", slug, policyInput)
 	if err != nil {
@@ -82,6 +87,9 @@ func agentWorkflowClosureFixture(t *testing.T, origin string, provider domain.Pr
 	t.Cleanup(func() {
 		_, _ = s.pool.Exec(context.Background(), `UPDATE agent_task_acceptances SET state='superseded' WHERE task_id=$1`, task.ID)
 	})
+	if origin == "merge" && !task.Workflow.AutoMergeLowRisk {
+		t.Fatal("opt-in was not frozen")
+	}
 	if !task.Workflow.Enabled {
 		t.Fatal("workflow was not frozen on admission")
 	}
@@ -273,6 +281,76 @@ func agentWorkflowClosureFixture(t *testing.T, origin string, provider domain.Pr
 	a = acceptance("owner")
 	if a.State != "awaiting_acceptance" || !a.CanDecide || acceptance("reviewer").CanDecide {
 		t.Fatalf("acceptance permissions/state: %+v", a)
+	}
+	if origin != "merge" {
+		if _, e := s.ClaimAgentMerge(ctx, "merge-worker"); !errors.Is(e, ErrNoQueuedAgentTask) {
+			t.Fatalf("non-opt-in task eligible: %v", e)
+		}
+	}
+	if origin == "merge" {
+		exec(`INSERT INTO review_execution_plans(run_id,mode,selected_paths,deferred_files,static_impact_signals,file_scopes) VALUES($1,'standard','["internal/logic.go"]',0,'[]','[{"path":"internal/logic.go","selected":true,"score":45,"change_type":"modified","stats_known":true,"additions":2}]')`, runID)
+		if _, err = s.ClaimAgentMerge(ctx, "merge-worker"); !errors.Is(err, ErrNoQueuedAgentTask) {
+			t.Fatalf("revoked policy eligible: %v", err)
+		}
+		exec(`UPDATE agent_merge_ledger SET state='ready' WHERE attempt_id=$1`, attempt.ID)
+		exec(`UPDATE agent_task_policies SET workflow=$2 WHERE id=$1`, policy.ID, workflow)
+		merge, e := s.ClaimAgentMerge(ctx, "merge-worker")
+		if e != nil {
+			t.Fatalf("claim: %v", e)
+		}
+		if !merge.RequireDraftOwnership || merge.Job.HeadSHA != event.HeadSHA || merge.Job.BaseSHA != snapshot.BaseSHA || merge.Job.ReviewNumber != 19 {
+			t.Fatalf("target: %+v", merge.Job)
+		}
+		if e = s.ValidateAgentMergeClaim(ctx, "merge-worker", *merge); e != nil {
+			t.Fatalf("validation: %v", e)
+		}
+		exec(`UPDATE agent_task_policies SET workflow=$2 WHERE id=$1`, policy.ID, disabled)
+		if e = s.ValidateAgentMergeClaim(ctx, "merge-worker", *merge); !errors.Is(e, ErrConflict) {
+			t.Fatalf("revocation did not fence claim: %v", e)
+		}
+		exec(`UPDATE agent_task_policies SET workflow=$2 WHERE id=$1`, policy.ID, workflow)
+		exec(`UPDATE review_requests SET review_number=20 WHERE id=(SELECT request_id FROM review_runs WHERE id=$1)`, runID)
+		if e = s.ValidateAgentMergeClaim(ctx, "merge-worker", *merge); !errors.Is(e, ErrConflict) {
+			t.Fatalf("same SHA on another PR allowed: %v", e)
+		}
+		exec(`UPDATE review_requests SET review_number=19 WHERE id=(SELECT request_id FROM review_runs WHERE id=$1)`, runID)
+		exec(`UPDATE agent_task_acceptances SET decision='changes_requested' WHERE task_id=$1`, task.ID)
+		if e = s.ValidateAgentMergeClaim(ctx, "merge-worker", *merge); !errors.Is(e, ErrConflict) {
+			t.Fatalf("returned work allowed: %v", e)
+		}
+		exec(`UPDATE agent_task_acceptances SET decision='' WHERE task_id=$1`, task.ID)
+		wrong := *merge
+		wrong.Job.ReviewNumber++
+		if e = s.ValidateAgentMergeClaim(ctx, "merge-worker", wrong); !errors.Is(e, ErrConflict) {
+			t.Fatalf("same SHA different PR allowed: %v", e)
+		}
+		exec(`UPDATE agent_task_acceptances SET provider_head_sha=$2 WHERE task_id=$1`, task.ID, strings.Repeat("c", 40))
+		if e = s.ValidateAgentMergeClaim(ctx, "merge-worker", *merge); !errors.Is(e, ErrConflict) {
+			t.Fatalf("changed head allowed: %v", e)
+		}
+		exec(`UPDATE agent_task_acceptances SET provider_head_sha=head_sha WHERE task_id=$1`, task.ID)
+		if e = s.FinishAgentMerge(ctx, "merge-worker", *merge, "retry", ""); e != nil {
+			t.Fatal(e)
+		}
+		if _, e = s.ClaimAgentMerge(ctx, "merge-worker"); !errors.Is(e, ErrNoQueuedAgentTask) {
+			t.Fatalf("retry lacked backoff: %v", e)
+		}
+		exec(`UPDATE agent_merge_ledger SET available_at=now()-interval '1 second' WHERE attempt_id=$1`, attempt.ID)
+		merge, e = s.ClaimAgentMerge(ctx, "merge-worker")
+		if e != nil {
+			t.Fatal(e)
+		}
+		if e = s.FinishAgentMerge(ctx, "merge-worker", *merge, "merged", strings.Repeat("f", 40)); !errors.Is(e, ErrConflict) {
+			t.Fatalf("wrong merge SHA accepted: %v", e)
+		}
+		exec(`UPDATE agent_task_acceptances SET provider_state='merged' WHERE task_id=$1`, task.ID)
+		if e = s.FinishAgentMerge(ctx, "merge-worker", *merge, "merged", event.HeadSHA); e != nil {
+			t.Fatal(e)
+		}
+		if got := acceptance("owner"); got.State != "accepted" || got.DecidedBy != "agent:low-risk-merge" {
+			t.Fatalf("merged acceptance: %+v", got)
+		}
+		return
 	}
 	decision := domain.AgentTaskAcceptanceInput{Revision: a.Revision, HeadSHA: a.HeadSHA, Decision: "accepted", Evidence: []string{"Retry test passed", "Failure visible in regression fixture"}, Reason: "Every criterion verified at this commit"}
 	reviewJob := target.Job

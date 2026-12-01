@@ -89,3 +89,23 @@ func TestAgentWorkflowBudgetsAndAcceptanceInput(t *testing.T) {
 		t.Fatal("empty evidence accepted")
 	}
 }
+
+func TestAutoMergeRequiresNamedCIAndCriterionEvidence(t *testing.T) {
+	p := AgentWorkflowPolicy{Enabled: true, AutoMergeLowRisk: true, MaxTaskAttempts: 1, RequireCriterionEvidence: true, RequiredChecks: []string{"CI"}}
+	if !p.Valid() {
+		t.Fatal("governed policy rejected")
+	}
+	p.RequiredChecks = nil
+	if p.Valid() {
+		t.Fatal("unnamed CI accepted")
+	}
+	p.RequiredChecks = []string{"CI"}
+	p.RequireCriterionEvidence = false
+	if p.Valid() {
+		t.Fatal("missing criterion evidence accepted")
+	}
+	p.Enabled = false
+	if p.Valid() {
+		t.Fatal("disabled workflow accepted")
+	}
+}

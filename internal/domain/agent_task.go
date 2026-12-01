@@ -750,7 +750,7 @@ type AgentTaskPolicyInput struct {
 }
 
 func (input AgentTaskPolicyInput) Valid() bool {
-	if input.Workflow != nil && !input.Workflow.Valid() {
+	if input.Workflow != nil && (!input.Workflow.Valid() || (input.Workflow.AutoMergeLowRisk && input.Mode != "manual")) {
 		return false
 	}
 	return input.Provider.Valid() && strings.TrimSpace(input.APIBaseURL) != "" &&

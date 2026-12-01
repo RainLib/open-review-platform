@@ -10,6 +10,7 @@ import (
 // AgentWorkflowPolicy is frozen on admission. Legacy tasks retain their
 // original execution contract; enabling a repository never expands them.
 type AgentWorkflowPolicy struct {
+	AutoMergeLowRisk         bool     `json:"auto_merge_low_risk,omitempty"`
 	RequireCriterionEvidence bool     `json:"require_criterion_evidence,omitempty"`
 	Enabled                  bool     `json:"enabled"`
 	MaxRepairCycles          int      `json:"max_repair_cycles"`
@@ -19,9 +20,12 @@ type AgentWorkflowPolicy struct {
 
 func (p AgentWorkflowPolicy) Valid() bool {
 	if !p.Enabled {
-		return !p.RequireCriterionEvidence && p.MaxRepairCycles == 0 && p.MaxTaskAttempts == 0 && len(p.RequiredChecks) == 0
+		return !p.AutoMergeLowRisk && !p.RequireCriterionEvidence && p.MaxRepairCycles == 0 && p.MaxTaskAttempts == 0 && len(p.RequiredChecks) == 0
 	}
 	if p.MaxRepairCycles < 0 || p.MaxRepairCycles > 3 || p.MaxTaskAttempts < 1 || p.MaxTaskAttempts > 5 || len(p.RequiredChecks) > 10 {
+		return false
+	}
+	if p.AutoMergeLowRisk && (!p.RequireCriterionEvidence || len(p.RequiredChecks) == 0) {
 		return false
 	}
 	seen := map[string]bool{}
