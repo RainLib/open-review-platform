@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { ExternalLink, Plus, RefreshCw } from "lucide-react";
+import { Bot, ExternalLink, GitPullRequest, Plus, RefreshCw, UserRound } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
 
 import type { ProviderInstallation } from "@/lib/control-api";
@@ -106,6 +106,21 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
   }, [endpoint]);
+
+  useEffect(() => {
+    function revealHash() {
+      const id = decodeURIComponent(window.location.hash.slice(1));
+      if (!id.startsWith("work-plan-item-")) return;
+      const target = document.getElementById(id);
+      if (target instanceof HTMLDetailsElement) {
+        target.open = true;
+        requestAnimationFrame(() => target.scrollIntoView());
+      }
+    }
+    revealHash();
+    window.addEventListener("hashchange", revealHash);
+    return () => window.removeEventListener("hashchange", revealHash);
+  }, [detail]);
 
   async function perform(action: () => Promise<void>) {
     setBusy(true);
@@ -239,23 +254,24 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
                   return <section key={column.key} className={styles.stage} aria-label={`${column.title} (${items.length})`}>
                     <h2 className="flex items-center justify-between gap-2 text-sm font-semibold">
                       <span className="flex items-center gap-2"><span aria-hidden="true" className="size-2 shrink-0 rounded-full" style={{ backgroundColor: column.color }} />{column.title}</span>
-                      <span className="text-[var(--ls-text-secondary)]" aria-label={zh ? `${items.length} 项` : `${items.length} items`}>{items.length}</span>
+                      <span className={styles.count} style={{ color: column.color, backgroundColor: `color-mix(in srgb, ${column.color} 14%, transparent)` }} aria-label={zh ? `${items.length} 项` : `${items.length} items`}>{items.length}</span>
                     </h2>
-                    <ul className="mt-4 space-y-3">{items.map(item => <li key={item.id} className={styles.card}>
-                      <h3 className="break-words text-sm font-semibold leading-5"><a className="luminous-focus rounded-sm" href={`#work-plan-item-${item.id}`}>{item.node.title}</a></h3>
+                    {items.length > 0 && <ul className="mt-4 space-y-3">{items.map(item => <li key={item.id} className={`${styles.card} ${item.draft_url || item.agent_task_id ? styles.hasActions : ""}`}>
+                      <h3 className="break-words text-sm font-semibold leading-5"><a className="luminous-focus rounded-sm" href={`#work-plan-item-${item.id}`} onClick={() => { const target = document.getElementById(`work-plan-item-${item.id}`); if (target instanceof HTMLDetailsElement) { target.open = true; requestAnimationFrame(() => target.scrollIntoView()); } }}>{item.node.title}</a></h3>
+                      <p className={styles.repository} title={`${item.provider} / ${item.node.repository}`}>{item.provider} / {item.node.repository}</p>
+                      {(item.agent_task_state || item.acceptance_state) && <p className="mt-2 break-words text-xs font-medium text-[var(--ls-text-secondary)]">{item.agent_task_state && workflowStatus(item.agent_task_state)}{item.agent_task_state && item.acceptance_state && " · "}{item.acceptance_state && (item.acceptance_state === "stale_acceptance" ? (zh ? "验收凭据需刷新" : "Acceptance evidence needs refresh") : workflowStatus(item.acceptance_state))}</p>}
                       <p className="mt-3 break-words text-sm leading-5 text-[var(--ls-text-secondary)]">{workPlanNextAction(item, detail.state, zh)}</p>
                       {item.blocked_by.length > 0 && !item.dependencies_ready && <p className="mt-2 break-words text-xs text-[var(--ls-warning)]">{zh ? "受阻于" : "Blocked by"} · {item.blocked_by.join(", ")}</p>}
                       {item.error_code && <p className="mt-2 break-words text-xs text-[var(--ls-warning)]">{issueError[item.error_code] ?? item.error_code}</p>}
                       <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--ls-text-secondary)]">
                         {item.issue_url ? <a className={link} href={item.issue_url} target="_blank" rel="noreferrer">Issue #{item.issue_number}<ExternalLink className="size-3" aria-hidden="true" /></a> : <span>{issueLabel[item.issue_state]}</span>}
-                        <span className="break-all">{item.node.assignee_id ? `${item.provider === "github" ? "GitHub" : "GitLab"} ID ${item.node.assignee_id}` : (zh ? "未指派" : "Unassigned")}</span>
+                        <span className={styles.assignee}><UserRound className="size-3.5 shrink-0" aria-hidden="true" /><span className="break-all">{item.node.assignee_id ? `${item.provider === "github" ? "GitHub" : "GitLab"} ID ${item.node.assignee_id}` : (zh ? "未指派" : "Unassigned")}</span></span>
                       </div>
-                      <div className={`${styles.actions} mt-3 flex flex-wrap gap-x-3 gap-y-1`}>
-                        <a className={link} href={`#work-plan-item-${item.id}`}>{zh ? "详情" : "Details"}</a>
-                        {item.draft_url && <a className={link} href={item.draft_url} target="_blank" rel="noreferrer">Draft<ExternalLink className="size-3" aria-hidden="true" /></a>}
-                        {item.agent_task_id && <Link className={link} href={`/${encodeURIComponent(org)}/agent-work?task=${encodeURIComponent(item.agent_task_id)}`}>{zh ? "Agent 任务" : "Agent work"}</Link>}
-                      </div>
-                    </li>)}</ul>
+                      {(item.draft_url || item.agent_task_id) && <div className={`${styles.actions} mt-2 flex gap-2`}>
+                        {item.draft_url && <a className={`luminous-focus ${styles.iconAction}`} href={item.draft_url} target="_blank" rel="noreferrer" aria-label={zh ? "查看 Draft PR/MR" : "Open Draft PR/MR"} title={zh ? "查看 Draft PR/MR" : "Open Draft PR/MR"}><GitPullRequest className="size-4" aria-hidden="true" /><span className={styles.touchLabel} aria-hidden="true">Draft</span></a>}
+                        {item.agent_task_id && <Link className={`luminous-focus ${styles.iconAction}`} href={`/${encodeURIComponent(org)}/agent-work?task=${encodeURIComponent(item.agent_task_id)}`} aria-label={zh ? "打开 Agent 任务" : "Open Agent work"} title={zh ? "打开 Agent 任务" : "Open Agent work"}><Bot className="size-4" aria-hidden="true" /><span className={styles.touchLabel} aria-hidden="true">{zh ? "Agent 任务" : "Agent work"}</span></Link>}
+                      </div>}
+                    </li>)}</ul>}
                   </section>;
                 })}
               </div>
@@ -341,11 +357,12 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
                 )}
               </div>
               {detail.items.map(item => (
-                <article id={`work-plan-item-${item.id}`} className={panel} key={item.id}>
+                <details id={`work-plan-item-${item.id}`} className={panel} key={item.id}>
+                  <summary className="cursor-pointer break-words font-semibold">{item.node.title}</summary>
+                  <div className="mt-3">
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="min-w-0">
                       <p className={`break-all ${secondary}`}>{item.provider} / {item.node.repository} · <code>{item.node.key}</code></p>
-                      <h3 className="mt-1 break-words font-semibold">{item.node.title}</h3>
                       {item.node.assignee_id && <p className={secondary}>{zh ? "计划负责人" : "Planned assignee"} · {item.provider === "github" ? "GitHub" : "GitLab"} ID {item.node.assignee_id}</p>}
                     </div>
                     <span className={secondary}>{issueLabel[item.issue_state]}</span>
@@ -371,7 +388,8 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
                     {detail.can_retry && !item.agent_task_id && item.error_code && <button className={button} disabled={busy} onClick={() => retry(item)}>{zh ? "重试此项" : "Retry this item"}</button>}
                   </div>
                   {item.error_code && <p className={`mt-2 ${secondary}`}>{issueError[item.error_code] ?? item.error_code}</p>}
-                </article>
+                  </div>
+                </details>
               ))}
             </section>
           )}
