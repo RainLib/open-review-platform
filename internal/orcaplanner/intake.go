@@ -47,6 +47,10 @@ type intakeActive struct {
 	Request Request                             `json:"request"`
 }
 
+var errPlannerLabelMissing = errors.New("provider Issue lacks the configured planner label")
+var errParentSuperseded = errors.New("the retained parent Issue has a newer revision")
+var errSupersededWorkerActive = errors.New("the Planner for a superseded revision has not finished")
+
 func validateSource(s IntakeSource) error {
 	if !s.Provider.Valid() || s.InstallationID == uuid.Nil || s.BatchSize < 1 || s.BatchSize > 100 || s.PlannerLabel == "" || len(s.PlannerLabel) > 100 || strings.TrimSpace(s.PlannerLabel) != s.PlannerLabel || strings.ContainsAny(s.PlannerLabel, "\r\n\x00") {
 		return errors.New("invalid intake source policy")
@@ -120,8 +124,8 @@ func sameLabels(a, b []string) bool {
 	}
 	return true
 }
-func sameIssue(a, b domain.ProviderIssueAnalysisSummary) bool {
-	return a.ID == b.ID && a.InstallationID == b.InstallationID && a.Provider == b.Provider && a.APIBaseURL == b.APIBaseURL && a.Repository == b.Repository && a.IssueNumber == b.IssueNumber && a.Revision == b.Revision && a.Title == b.Title && sameLabels(a.Labels, b.Labels)
+func sameIssueIdentity(a, b domain.ProviderIssueAnalysisSummary) bool {
+	return a.ID == b.ID && a.InstallationID == b.InstallationID && a.Provider == b.Provider && a.APIBaseURL == b.APIBaseURL && a.Repository == b.Repository && a.IssueNumber == b.IssueNumber
 }
 func boundedIssue(s string, n int) string {
 	v := []rune(strings.TrimSpace(s))
@@ -168,8 +172,8 @@ func checkGroup(ctx context.Context, route Route, src IntakeSource, token string
 }
 func checkSnapshot(ctx context.Context, route Route, src IntakeSource, summary domain.ProviderIssueAnalysisSummary, userToken, providerToken string) (domain.ProviderIssueAnalysisDetail, error) {
 	var d domain.ProviderIssueAnalysisDetail
-	if summary.ID == uuid.Nil || summary.InstallationID != src.InstallationID || summary.Provider != src.Provider || summary.APIBaseURL != src.APIBaseURL || summary.Repository != src.Repository || summary.IssueNumber < 1 || summary.Revision < 1 || !containsLabel(summary.Labels, src.PlannerLabel) {
-		return d, errors.New("Issue is outside configured aggregate source or lacks planner label")
+	if summary.ID == uuid.Nil || summary.InstallationID != src.InstallationID || summary.Provider != src.Provider || summary.APIBaseURL != src.APIBaseURL || summary.Repository != src.Repository || summary.IssueNumber < 1 || summary.Revision < 1 {
+		return d, errors.New("Issue is outside the configured aggregate source")
 	}
 	if err := checkGroup(ctx, route, src, userToken); err != nil {
 		return d, err
@@ -177,8 +181,14 @@ func checkSnapshot(ctx context.Context, route Route, src IntakeSource, summary d
 	if err := intakeHTTP(ctx, route.Origin+"/v1/tenants/"+route.Tenant+"/provider-issues/"+summary.ID.String(), userToken, &d); err != nil {
 		return d, err
 	}
-	if !sameIssue(summary, d.ProviderIssueAnalysisSummary) || d.Body == nil || !d.RetryReadiness.InstallationReady || !containsLabel(d.Labels, src.PlannerLabel) || marker(*d.Body) {
+	if !sameIssueIdentity(summary, d.ProviderIssueAnalysisSummary) || d.Body == nil || !d.RetryReadiness.InstallationReady || marker(*d.Body) {
 		return d, errors.New("retained Issue changed, is not authorized, or is a generated child")
+	}
+	if d.Revision > summary.Revision {
+		return d, errParentSuperseded
+	}
+	if d.Revision != summary.Revision || d.Title != summary.Title || !sameLabels(summary.Labels, d.Labels) {
+		return d, errors.New("retained Issue no longer matches the listed requirement")
 	}
 	var endpoint string
 	if src.Provider == domain.ProviderGitHub {
@@ -223,8 +233,13 @@ func checkSnapshot(ctx context.Context, route Route, src IntakeSource, summary d
 		}
 		live.Body = live.Description
 	}
-	if boundedIssue(live.Title, 500) != d.Title || boundedIssue(live.Body, 30000) != *d.Body || !sameLabels(labels, d.Labels) || !containsLabel(labels, src.PlannerLabel) || marker(live.Body) {
-		return d, errors.New("provider Issue snapshot is stale, unlabelled, or is a generated child")
+	// A GitHub label-only webhook never replaces the retained requirement text.
+	// Use the current provider label for routing and the retained revision for scope.
+	if !containsLabel(labels, src.PlannerLabel) {
+		return d, errPlannerLabelMissing
+	}
+	if boundedIssue(live.Title, 500) != d.Title || boundedIssue(live.Body, 30000) != *d.Body || marker(live.Body) {
+		return d, errors.New("provider Issue text is stale or it is a generated child")
 	}
 	return d, nil
 }
@@ -234,6 +249,32 @@ func requestFor(route Route, d domain.ProviderIssueAnalysisDetail) (Request, err
 		return Request{}, errors.New("retained Issue exceeds planner requirement limit")
 	}
 	return Request{IdempotencyKey: issueKey(route.Tenant, d.ProviderIssueAnalysisSummary), Requirement: requirement, Repositories: append([]Repository(nil), route.Catalog...), ParentIssue: &domain.WorkPlanAggregateInput{AnalysisID: d.ID, Revision: d.Revision}}, nil
+}
+
+// A newer requirement gets its own request key. Release this worktree only
+// after proving the old request never launched or its original worker finished.
+func supersededPlannerFinished(ctx context.Context, route Route, state, binary string, key uuid.UUID) (string, bool, error) {
+	dir := filepath.Join(state, key.String())
+	var rec receipt
+	if err := read(filepath.Join(dir, "receipt.json"), &rec); err != nil {
+		if !os.IsNotExist(err) {
+			return "", false, err
+		}
+		if _, claimErr := os.Stat(filepath.Join(dir, "launch")); os.IsNotExist(claimErr) {
+			return "", true, nil
+		}
+		return "", false, errors.New("superseded Planner has an unconfirmed launch; inspect the original Run")
+	}
+	obs, err := observePlanner(ctx, binary, route, rec)
+	if err != nil {
+		return rec.Dispatch, false, err
+	}
+	finished := obs.Dispatch.Status == "completed" && obs.Worker.State == "succeeded" && obs.Projection.Outcome == "succeeded"
+	failed := (obs.Dispatch.Status == "completed" || obs.Dispatch.Status == "failed") && obs.Worker.State == "failed" && obs.Projection.Outcome == "failed"
+	cancelled := (obs.Dispatch.Status == "cancelled" || obs.Dispatch.Status == "canceled") &&
+		(obs.Worker.State == "cancelled" || obs.Worker.State == "canceled") &&
+		(obs.Projection.Outcome == "cancelled" || obs.Projection.Outcome == "canceled")
+	return rec.Dispatch, finished || failed || cancelled, nil
 }
 
 func intakeLock(ctx context.Context, state string) (*os.File, error) {
@@ -379,6 +420,26 @@ func IntakeOnce(ctx context.Context, sourceFile, routeFile, state, binary, userT
 			return err
 		}
 		result, err := followValidated(ctx, requestPath, routeFile, state, binary, userToken, true, validate)
+		if errors.Is(err, errParentSuperseded) {
+			dispatch, finished, observeErr := supersededPlannerFinished(ctx, route, state, binary, a.Request.IdempotencyKey)
+			if observeErr != nil {
+				return observeErr
+			}
+			event := IntakeEvent{State: "superseded", AnalysisID: a.Summary.ID, Revision: a.Summary.Revision, Dispatch: dispatch}
+			if !finished {
+				event.State = "awaiting_superseded_worker"
+			}
+			if err := emit(event); err != nil {
+				return err
+			}
+			if !finished {
+				return errSupersededWorkerActive
+			}
+			if err := os.Remove(activePath); err != nil {
+				return err
+			}
+			return syncDir(state)
+		}
 		if err != nil {
 			return fmt.Errorf("active Issue %s revision %d: %w", a.Summary.ID, a.Summary.Revision, err)
 		}
@@ -404,14 +465,37 @@ func IntakeOnce(ctx context.Context, sourceFile, routeFile, state, binary, userT
 	}
 	var page domain.ProviderIssueAnalysisPage
 	query := url.Values{"q": {src.Repository}, "limit": {strconv.Itoa(src.BatchSize)}}
+	var scan struct {
+		Tenant string                        `json:"tenant"`
+		Origin string                        `json:"origin"`
+		Source IntakeSource                  `json:"source"`
+		Next   *domain.ProviderIssuePosition `json:"next,omitempty"`
+	}
+	positionFile := filepath.Join(state, "intake-scan.json")
+	if err := read(positionFile, &scan); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if scan.Next != nil && scan.Source == src && scan.Tenant == route.Tenant && scan.Origin == route.Origin {
+		query.Set("before_updated_at", scan.Next.UpdatedAt.UTC().Format(time.RFC3339Nano))
+		query.Set("before_id", scan.Next.ID.String())
+	}
 	if err = intakeHTTP(ctx, route.Origin+"/v1/tenants/"+route.Tenant+"/provider-issues?"+query.Encode(), userToken, &page); err != nil {
 		return err
 	}
 	if len(page.Items) > src.BatchSize {
 		return errors.New("intake response exceeded configured batch")
 	}
+	if page.Next != nil {
+		if len(page.Items) != src.BatchSize || page.Next.ID == uuid.Nil || page.Next.UpdatedAt.IsZero() {
+			return errors.New("invalid retained Issue page position")
+		}
+		last := page.Items[len(page.Items)-1]
+		if last.ID != page.Next.ID || !last.UpdatedAt.Equal(page.Next.UpdatedAt) {
+			return errors.New("retained Issue page position does not match its last item")
+		}
+	}
 	for _, s := range page.Items {
-		if s.InstallationID != src.InstallationID || s.Provider != src.Provider || s.APIBaseURL != src.APIBaseURL || s.Repository != src.Repository || !containsLabel(s.Labels, src.PlannerLabel) {
+		if s.InstallationID != src.InstallationID || s.Provider != src.Provider || s.APIBaseURL != src.APIBaseURL || s.Repository != src.Repository {
 			continue
 		}
 		key := issueKey(route.Tenant, s)
@@ -422,6 +506,9 @@ func IntakeOnce(ctx context.Context, sourceFile, routeFile, state, binary, userT
 		}
 		d, err := checkSnapshot(ctx, route, src, s, userToken, providerToken)
 		if err != nil {
+			if errors.Is(err, errPlannerLabelMissing) && !containsLabel(s.Labels, src.PlannerLabel) {
+				continue
+			}
 			if e := emit(IntakeEvent{State: "skipped", AnalysisID: s.ID, Revision: s.Revision, Reason: err.Error()}); e != nil {
 				return e
 			}
@@ -442,11 +529,12 @@ func IntakeOnce(ctx context.Context, sourceFile, routeFile, state, binary, userT
 			return err
 		}
 	}
-	return nil
+	scan.Tenant, scan.Origin, scan.Source, scan.Next = route.Tenant, route.Origin, src, page.Next
+	return put(positionFile, scan)
 }
 func IntakeLoop(ctx context.Context, source, route, state, binary, userToken, providerToken string, once bool, interval time.Duration, emit func(IntakeEvent) error) error {
 	for {
-		if err := IntakeOnce(ctx, source, route, state, binary, userToken, providerToken, emit); err != nil {
+		if err := IntakeOnce(ctx, source, route, state, binary, userToken, providerToken, emit); err != nil && !errors.Is(err, errSupersededWorkerActive) {
 			return err
 		}
 		if once {

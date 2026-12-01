@@ -22,14 +22,15 @@ flowchart TD
   I["员工在 GitHub / GitLab 提 Issue"] --> H["签名或密钥验证、匹配安装和仓库"]
   H --> T["留存 Issue 并排队分析"]
   T -->|单仓，启用准入策略| C["候选 Agent Task"]
-  T -->|父单，协调人发起拆解| P["Orca 原生 Run 里的 Planner 读取仓库 Skill"]
+  T -->|聚合仓父单带规划标签| P["可信 intake 在原生 Run 启动 Planner，读取项目 Skill"]
   P --> W["Open Review 保存 Work Plan 草稿"]
   W -->|Owner / Admin 批准版本与摘要| O["Outbox → Issue Publisher"]
-  O --> N["各交付仓的原生子 Issue，按项指派员工"]
-  N --> T{员工、机器人或退回}
-  T -->|机器人 · 受控准入、依赖就绪| C
-  T -->|员工| D
-  N --> D["Orca 桌面 · 我的任务"]
+  O --> N["各交付仓的原生子 Issue"]
+  N --> S{处理决定}
+  S -->|机器人 · 受控准入、依赖就绪| C
+  S -->|员工| D["Orca 桌面 · 我的任务"]
+  S -->|退回| B["记录原因，在原 Issue 澄清"]
+  B --> S
   C --> A["捕获来源和基线，批准该项代码方案"]
   A --> R["Runner / Adapter 签发受约束的尝试"]
   R -->|Orca 试点票据| F["可信 follow → Orca Task / Worker / worktree"]
@@ -47,7 +48,7 @@ flowchart TD
 | 官方 Orca | 执行端上的项目、Run、Task、Dispatch、工作区、Agent 会话和提问 | 桌面可连接本机或已配对的 Linux Server，在同一个会话内看进度、Diff 并回复 |
 | 可信桥接与 Adapter | 由批准尝试签发的票据、Orca 回执、候选摘要、独立验证结果和发布凭据 | 桌面和 Worker 都无需持有平台签名密钥；Draft 由既有发布器写入对应仓库 |
 
-单仓已有 Issue 可直接走候选流程。跨仓总单先由协调人或获授权的协调 Agent 启动 Planner，再由计划发布器发子单。子单回执直接进入受控准入，Bot 回送的 Webhook 由入口过滤。通用外部业务 Webhook 创建父 Issue 是另一个入口，仍需定义业务事件的身份、路由与幂等键。[现有准入](26-agentic-issue-to-pr-governance.md) · [计划与父单](37-aggregate-work-plans.md)
+单仓已有 Issue 可直接走候选流程。跨仓总单由常驻 `openreview-orca intake` 回读聚合仓中的规划标签和已保存的正文，启动原生 Planner。协调人也可发起一次限定范围的规划。批准草稿后发布各仓子单，再按项决定交给员工、机器人或退回。通用外部业务 Webhook 创建父 Issue 仍需定义来件身份、路由与幂等键。[现有准入](26-agentic-issue-to-pr-governance.md) · [聚合 Issue 消费服务](../../internal/orcaplanner/README.md)
 
 每项有一个可写交付仓和一个 Draft。修改 Proto 时为它建独立上游项；只读取外部 Proto 时把已批准的提交快照挂到 `../proto`，供编码和验证共用。父单用于协调，最终合并与发布由各仓决定。[固定同级依赖](40-sibling-workspace-dependencies.md)
 
@@ -64,10 +65,10 @@ flowchart TD
 | 转换 | 当前触发与完成条件 |
 | --- | --- |
 | Issue → 候选 | 仓库显式开启自动准入并命中配置标签。GitHub 支持在符合条件的 Issue 打开、编辑、重新打开时处理，也支持事后给已开放的真人 Issue 添加配置的准入标签。只加标签会保留原有正文分析。同一投递 ID 重放时复用回执；不同投递 ID 命中同一版本时分别记账，共用一项候选和一次回复。进入候选后仍需代码方案审批。 |
-| 父需求 → 拆解 → 各仓 Issue | 拆解 Skill 已有；从 Webhook 自动为父单启动 Planner、导入草稿仍需开发。批准计划可异步发单、关联父子回执并按项指派。 |
+| 父需求 → 拆解 → 各仓 Issue | 已保存的聚合 Issue 有规划标签时，可信 intake 可自动启动原生 Planner，一次需求版本生成一份草稿。Owner/Admin 批准计划后异步发单，保留父子链接，再按项分流。 |
 | 代码方案 → 执行 | 上游当前提交已验收、并发有余量、代码方案已批准，Runner 才能产生尝试。Orca 路径还需允许该仓、有效票据、已运行的 `follow` 和执行端账号。当前源码明确把 Orca Adapter 交接限定在开发试点。 |
 | Worktree → Draft | AI 可在独立 worktree 完成修改，按批准范围只读外部依赖。执行节点本机的可信路由可按原 Dispatch 自动收集候选，Adapter 独立验证并发布。远程桌面配对仍通过原生环境定位工作树。 |
-| Draft → 复审 → 验收 | 在原生 Orca 中单独派复审 Worker，平台另有 Review 和 CI 复核。新 head 使旧证据失效。员工或有权限的审批人处理退回和验收，仓库分支保护决定合并。 |
+| Draft → 复审 → 验收 | 平台按 PR/MR 当前提交自动执行仓库 Review 和 CI 复核，也可在原生 Orca 单独派复审 Worker。阻断发现进入返工。已启用的低风险仓库按送审 SHA 合并，要求人审的仓库等待原生批准。 |
 
 ## 按可验收的工程任务继续开发
 
@@ -77,7 +78,7 @@ flowchart TD
 | --- | --- | --- |
 | 1 · GitHub 真实入口 | 为两个试验仓安装试点 GitHub App，订阅 Issues，使用只转发 `/v1/webhooks/github` 的 HTTPS 入口；运行 Control API、数据库、Outbox Relay、相关队列消费者和来源读取服务。 | 在 GitHub 新建或按支持事件触发一个已标记的真人 Issue，记录 GitHub delivery ID、保留事件和唯一候选 ID。重投同一事件，原候选和回执保持唯一。批准之前编码尝试数为零。 |
 | 2 · 员工身份与执行资源 | 扩展现有 `memberships` 和 `provider_actor_mappings`，把企业 subject 与经验证的 `(tenant, provider, api_base_url, provider_user_id)` 绑定，分配该员工可用的运行时、仓库和额度。在 Work Plan 提供成员选择，在控制面提供基于当前登录人的待审批、执行中、等我回复、待验收视图。 | Alice/Bob 同时上线，只看到各自获授权的任务和环境；同名异人及不同 GitLab 实例同号互不串单。改派改变待办归属，停用成员时撤销新派发及环境访问，已运行尝试有明确接管记录。 |
-| 3 · 自动拆解与派发 | 增加受控的父单拆解触发；以保留的父 Issue 版本为幂等键，调用官方 Orca Planner，把 Skill 输出交给已有 Work Plan API。将每计划人工启动的 `follow` 纳入受信任服务管理。 | 重投只生成一份候审批草稿；修改父需求后显示新版本；服务重启复用原 Run/Dispatch。审批通过前无发单或编码副作用，依赖失效时下游保持等待。 |
+| 3 · 自动拆解与派发 | 试点已具备按父 Issue 版本启动 Planner 和保存草稿的入口。线上需按执行账号托管 `intake` 和各计划的 `follow`，并保留状态卷。 | 同一需求版本只生成一份候审批草稿。重启复用原 Run/Dispatch。批准后的发单、编码和下游等待均可追踪。 |
 | 4 · AI 完成到可评审的 Draft | 从可信执行端收集完成候选，绑定 attempt、原 Dispatch、基线和 patch digest；使用已有 Adapter 验证与发布，按 Draft 身份和当前 head 幂等创建独立 Orca Review。将等待人工、取消、超时、重启恢复投影到已有页面。 | 关闭员工桌面后，获批任务能从云端推进到 Draft 和复审；丢回执时能定位原尝试；旧 SHA、重复成功通知、过期租约均不能重复发布。AI 需要业务决定时通知对应员工并可在原会话恢复。 |
 | 5 · 生产与第二平台 | 把试点交接升级为经过鉴权的生产通道，完成私有配对管理、执行端凭据轮换、隔离和审计。GitHub 首验通过后用独立 GitLab 试点项目跑同样的闭环。 | 两平台各保留原生 Issue、分仓 Draft、独立 CI/Review、人工决定与审计证据。用一次撤权、一次节点中断、一次上游换 SHA 验证恢复和隔离。 |
 

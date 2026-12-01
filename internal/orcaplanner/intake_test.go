@@ -3,6 +3,7 @@ package orcaplanner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -17,7 +18,7 @@ import (
 )
 
 func TestRetainedIssueIntakeHTTP(t *testing.T) {
-	for _, scenario := range []string{"success", "unlabelled", "closed", "stale", "child", "revoked", "changed-during-follow"} {
+	for _, scenario := range []string{"success", "label-added-later", "older-page", "unlabelled", "closed", "stale", "child", "revoked", "changed-during-follow", "label-removed-during-follow", "superseded-during-follow"} {
 		t.Run(scenario, func(t *testing.T) {
 			root, _ := filepath.EvalSymlinks(t.TempDir())
 			home := filepath.Join(root, "home")
@@ -32,13 +33,18 @@ func TestRetainedIssueIntakeHTTP(t *testing.T) {
 			os.Mkdir(state, 0700)
 			os.Mkdir(tree, 0700)
 			install := uuid.New()
+			recent := domain.ProviderIssueAnalysisSummary{ID: uuid.New(), UpdatedAt: time.Now().UTC(), Repository: "org/aggregate"}
 			members := []Repository{{uuid.New(), "org/api"}, {uuid.New(), "org/web"}}
 			parent := domain.WorkPlanRepoRoute{InstallationID: install, Repository: "org/aggregate"}
 			body := "Acceptance criteria: retain evidence."
 			summary := domain.ProviderIssueAnalysisSummary{ID: uuid.New(), InstallationID: install, Provider: domain.ProviderGitHub, Repository: parent.Repository, IssueNumber: 42, Revision: 4, Title: "Build intake", Labels: []string{"planner"}, Action: "opened"}
+			if scenario == "label-added-later" {
+				summary.Labels = []string{"enhancement"}
+			}
 			wt := "repo::" + tree
 			posts, launches := 0, filepath.Join(root, "launches")
 			providerReads := 0
+			detailReads := 0
 			var endpoint string
 			var route Route
 			var expected domain.WorkPlanDraft
@@ -53,9 +59,20 @@ func TestRetainedIssueIntakeHTTP(t *testing.T) {
 				}
 				switch {
 				case r.URL.Path == "/v1/tenants/acme/provider-issues":
+					if scenario == "older-page" && r.URL.Query().Get("before_id") == "" {
+						json.NewEncoder(w).Encode(domain.ProviderIssueAnalysisPage{Items: []domain.ProviderIssueAnalysisSummary{recent}, Next: &domain.ProviderIssuePosition{ID: recent.ID, UpdatedAt: recent.UpdatedAt}})
+						return
+					}
+					if scenario == "older-page" && (r.URL.Query().Get("before_id") != recent.ID.String() || r.URL.Query().Get("before_updated_at") != recent.UpdatedAt.Format(time.RFC3339Nano)) {
+						t.Error("intake lost the saved position")
+					}
 					json.NewEncoder(w).Encode(domain.ProviderIssueAnalysisPage{Items: []domain.ProviderIssueAnalysisSummary{summary}})
 				case r.URL.Path == "/v1/tenants/acme/provider-issues/"+summary.ID.String():
+					detailReads++
 					d := domain.ProviderIssueAnalysisDetail{ProviderIssueAnalysisSummary: summary, Body: &body, RetryReadiness: domain.ProviderIssueRetryReadiness{InstallationReady: true}}
+					if scenario == "superseded-during-follow" && detailReads >= 3 {
+						d.Revision++
+					}
 					json.NewEncoder(w).Encode(d)
 				case r.URL.Path == "/v1/tenants/acme/work-plan-repository-groups":
 					group := domain.WorkPlanAggregateGroup{Parent: parent}
@@ -70,7 +87,7 @@ func TestRetainedIssueIntakeHTTP(t *testing.T) {
 					labels := []map[string]string{{"name": "planner"}}
 					liveBody := body
 					liveState := "open"
-					if scenario == "unlabelled" {
+					if scenario == "unlabelled" || scenario == "label-removed-during-follow" && providerReads >= 3 {
 						labels = nil
 					}
 					if scenario == "stale" || scenario == "changed-during-follow" && providerReads >= 3 {
@@ -99,6 +116,9 @@ func TestRetainedIssueIntakeHTTP(t *testing.T) {
 			endpoint = server.URL
 			summary.APIBaseURL = endpoint
 			src := IntakeSource{Provider: domain.ProviderGitHub, APIBaseURL: endpoint, InstallationID: install, Repository: parent.Repository, PlannerLabel: "planner", BatchSize: 50, AllowLoopback: true}
+			if scenario == "older-page" {
+				src.BatchSize = 1
+			}
 			route = Route{Origin: endpoint, Tenant: "acme", AllowLoopback: true, Run: "run_fixture", From: "term_fixture", Worktree: "id:" + wt, WorktreePath: tree, Agent: "codex", Catalog: members}
 			sourceFile, routeFile := filepath.Join(root, "source.json"), filepath.Join(root, "route.json")
 			put(sourceFile, src)
@@ -113,7 +133,11 @@ func TestRetainedIssueIntakeHTTP(t *testing.T) {
 			show := fmt.Sprintf(`{"ok":true,"result":{"dispatch":{"id":"ctx_fixture","taskId":"task_fixture","runId":"run_fixture","status":"completed","hostScope":{"kind":"local"}},"worker":{"dispatchId":"ctx_fixture","worktreeId":%q,"state":"succeeded"},"projection":{"outcome":"succeeded","evidence":{"durable":true}}}}`, wt)
 			binary := filepath.Join(root, "orca")
 			script := fmt.Sprintf("#!/bin/sh\nif [ -n \"$OPENREVIEW_PROVIDER_READ_TOKEN\" ] || [ -n \"$OPENREVIEW_USER_TOKEN\" ]; then exit 3; fi\nif [ \"$2\" = worker-start ]; then printf x >> '%s'; cp '%s' '%s'; printf '%%s' '%s'; else printf '%%s' '%s'; fi\n", launches, fixture, artifact, launch, show)
-			os.WriteFile(binary, []byte(script), 0700)
+			initialScript := script
+			if scenario == "superseded-during-follow" {
+				initialScript = strings.Replace(script, `"status":"completed"`, `"status":"running"`, 1)
+			}
+			os.WriteFile(binary, []byte(initialScript), 0700)
 			t.Setenv("OPENREVIEW_USER_TOKEN", "never-inherit")
 			t.Setenv("OPENREVIEW_PROVIDER_READ_TOKEN", "never-inherit")
 			var events []IntakeEvent
@@ -121,7 +145,13 @@ func TestRetainedIssueIntakeHTTP(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 			defer cancel()
 			err := IntakeOnce(ctx, sourceFile, routeFile, state, binary, "user-token", "provider-token", emit)
-			if scenario == "changed-during-follow" {
+			if scenario == "older-page" {
+				if err != nil || posts != 0 || len(events) != 0 {
+					t.Fatalf("first bounded page unexpectedly dispatched: posts=%d events=%v err=%v", posts, events, err)
+				}
+				err = IntakeOnce(ctx, sourceFile, routeFile, state, binary, "user-token", "provider-token", emit)
+			}
+			if scenario == "changed-during-follow" || scenario == "label-removed-during-follow" {
 				launched, _ := os.ReadFile(launches)
 				if err == nil || string(launched) != "x" || posts != 0 {
 					t.Fatalf("changed Issue was submitted: %q posts=%d err=%v", launched, posts, err)
@@ -131,11 +161,28 @@ func TestRetainedIssueIntakeHTTP(t *testing.T) {
 				}
 				return
 			}
+			if scenario == "superseded-during-follow" {
+				if !errors.Is(err, errSupersededWorkerActive) || posts != 0 || len(events) != 1 || events[0].State != "awaiting_superseded_worker" {
+					t.Fatalf("superseded but running worker: events=%+v posts=%d err=%v", events, posts, err)
+				}
+				if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
+					t.Fatal(err)
+				}
+				err = IntakeOnce(ctx, sourceFile, routeFile, state, binary, "user-token", "provider-token", emit)
+				launched, _ := os.ReadFile(launches)
+				if err != nil || posts != 0 || string(launched) != "x" || len(events) != 2 || events[1].State != "superseded" || events[1].Dispatch != events[0].Dispatch {
+					t.Fatalf("superseded worker completion: events=%+v launches=%q posts=%d err=%v", events, launched, posts, err)
+				}
+				if _, statErr := os.Stat(filepath.Join(state, "intake-active.json")); !os.IsNotExist(statErr) {
+					t.Fatalf("finished superseded worker retained the active claim: %v", statErr)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
 			launched, _ := os.ReadFile(launches)
-			if scenario == "success" {
+			if scenario == "success" || scenario == "older-page" || scenario == "label-added-later" {
 				if string(launched) != "x" || posts != 1 || len(events) != 1 || events[0].PlanID != id {
 					t.Fatalf("launch=%q posts=%d events=%+v", launched, posts, events)
 				}

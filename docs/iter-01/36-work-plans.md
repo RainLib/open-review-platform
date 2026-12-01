@@ -83,6 +83,6 @@ Replace both installation UUIDs and repository names with exact entries from the
 
 升级时先应用迁移 `000119_work_plans.sql`，然后更新控制面、Console、Outbox Relay / Issue Publisher 和 Provider Prober。Provider Prober 的既有调度循环会重新排队已满足依赖的计划项，Agent Source Admitter、Runner 和 Adapter 延续原有部署。混合版本环境不应批准新计划，旧版 Issue Publisher 不识别新主题。
 
-Publisher 将 Issue 回执写入计划所属的租户账本，然后直接调用受控 Agent 准入。GitHub/GitLab webhook 仍不接收 Bot 自己产生的 Issue 作为新的触发器。
+Publisher 将 Issue 回执写入计划所属的租户账本。选择发单后分流的项等待 Owner/Admin 指派员工、准入机器人或退回。已批准自动处理的项走既有 Agent 准入，依赖和策略仍逐项核对。[发单后的分流与复审](42-risk-routed-delivery.md)
 
 本地验收使用隔离 PostgreSQL 和模拟 Provider。生产 GitHub 首验选同一工作空间下两只试验仓库，先看到两张 Issue，再确认下游 Agent Task 只在上游人工验收之后出现。未部署到真实仓库时，不把本地闭环标注为线上验证。

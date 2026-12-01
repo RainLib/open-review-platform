@@ -435,6 +435,16 @@ func TestProviderIssueAnalysisAcknowledgesBeforeModelWorkAndSupersedesEdits(t *t
 	if err != nil || active.AnalysisAttempt != 2 || active.State != domain.ProviderIssueAnalysisQueued || active.Analysis != "" || active.LastError != "" {
 		t.Fatalf("stale attempt mutated job=%#v error=%v", active, err)
 	}
+	filter := domain.ProviderIssueAnalysisFilter{Limit: 1}
+	first, err := postgres.ListProviderIssueAnalyses(ctx, "owner", loaded.TenantSlug, filter)
+	if err != nil || len(first.Items) != 1 || first.Next == nil || first.Next.ID != first.Items[0].ID {
+		t.Fatalf("missing next position: %+v %v", first, err)
+	}
+	filter.Before = first.Next
+	second, err := postgres.ListProviderIssueAnalyses(ctx, "owner", loaded.TenantSlug, filter)
+	if err != nil || len(second.Items) != 1 || second.Items[0].ID == first.Items[0].ID {
+		t.Fatalf("older retained Issue was skipped or repeated: %+v %v", second, err)
+	}
 }
 
 func TestProviderIssueAnalysisRecoversOnlyTerminalCurrentDelivery(t *testing.T) {

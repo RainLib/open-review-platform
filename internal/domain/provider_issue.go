@@ -132,13 +132,19 @@ func (reaction ProviderIssueReaction) Valid() bool {
 // the Console. Provider Issue triage is intentionally separate from the
 // durable finding aggregates in review_issues.
 type ProviderIssueAnalysisFilter struct {
-	State ProviderIssueAnalysisState
-	Query string
-	Limit int
+	State  ProviderIssueAnalysisState
+	Query  string
+	Limit  int
+	Before *ProviderIssuePosition
+}
+
+type ProviderIssuePosition struct {
+	UpdatedAt time.Time `json:"updated_at"`
+	ID        uuid.UUID `json:"id"`
 }
 
 func (filter ProviderIssueAnalysisFilter) Valid() bool {
-	if filter.Limit < 1 || filter.Limit > 100 {
+	if filter.Limit < 1 || filter.Limit > 100 || filter.Before != nil && (filter.Before.UpdatedAt.IsZero() || filter.Before.ID == uuid.Nil) {
 		return false
 	}
 	switch filter.State {
@@ -221,6 +227,7 @@ type ProviderIssueAnalysisCounts struct {
 type ProviderIssueAnalysisPage struct {
 	Items  []ProviderIssueAnalysisSummary `json:"items"`
 	Counts ProviderIssueAnalysisCounts    `json:"counts"`
+	Next   *ProviderIssuePosition         `json:"next,omitempty"`
 }
 
 type ProviderIssueAnalysisReceipt struct {

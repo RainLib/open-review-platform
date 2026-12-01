@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/RainLib/open-review-platform/internal/domain"
 	"github.com/google/uuid"
@@ -106,6 +107,11 @@ func (s *PostgresStore) ListProviderIssueAnalyses(ctx context.Context, actor, te
 		&counts.DeliveryFailures, &counts.SkippedDeliveries, &counts.ConnectionBlocked, &counts.NeedsAttention); err != nil {
 		return domain.ProviderIssueAnalysisPage{}, fmt.Errorf("count provider issue attention conditions: %w", err)
 	}
+	var beforeTime *time.Time
+	var beforeID uuid.UUID
+	if filter.Before != nil {
+		beforeTime, beforeID = &filter.Before.UpdatedAt, filter.Before.ID
+	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT job.id,job.installation_id,job.provider,job.api_base_url,job.repository,
 		       job.issue_number,job.revision,job.analysis_attempt,job.action,job.title,job.author,job.labels,
@@ -142,9 +148,10 @@ func (s *PostgresStore) ListProviderIssueAnalyses(ctx context.Context, actor, te
 		WHERE job.tenant_id=$1
 		  AND ($2='' OR job.state=$2 OR ($2='needs_attention' AND (job.state='failed' OR delivery.exhausted OR skipped.completed OR connection.blocked)))
 		  AND ($3='' OR lower(concat_ws(' ',job.repository,job.title,job.author,job.issue_number::text)) LIKE '%%' || lower($3) || '%%')
+		  AND ($6::timestamptz IS NULL OR (job.updated_at,job.id)<($6::timestamptz,$7::uuid))
 		GROUP BY job.id,delivery.exhausted,skipped.completed,connection.blocked
 		ORDER BY job.updated_at DESC,job.id DESC
-		LIMIT $4`, tenantID, filter.State, strings.TrimSpace(filter.Query), filter.Limit, domain.QuorumQueueRedeliveryLimit+1)
+		LIMIT $4`, tenantID, filter.State, strings.TrimSpace(filter.Query), filter.Limit+1, domain.QuorumQueueRedeliveryLimit+1, beforeTime, beforeID)
 	if err != nil {
 		return domain.ProviderIssueAnalysisPage{}, fmt.Errorf("list provider issue analyses: %w", err)
 	}
@@ -164,7 +171,13 @@ func (s *PostgresStore) ListProviderIssueAnalyses(ctx context.Context, actor, te
 	if err := rows.Err(); err != nil {
 		return domain.ProviderIssueAnalysisPage{}, fmt.Errorf("iterate provider issue analyses: %w", err)
 	}
-	return domain.ProviderIssueAnalysisPage{Items: items, Counts: counts}, nil
+	page := domain.ProviderIssueAnalysisPage{Items: items, Counts: counts}
+	if len(items) > filter.Limit {
+		page.Items = items[:filter.Limit]
+		last := page.Items[filter.Limit-1]
+		page.Next = &domain.ProviderIssuePosition{UpdatedAt: last.UpdatedAt.UTC(), ID: last.ID}
+	}
+	return page, nil
 }
 
 func (s *PostgresStore) GetProviderIssueAnalysis(ctx context.Context, actor, tenantSlug string, analysisID uuid.UUID) (domain.ProviderIssueAnalysisDetail, error) {

@@ -207,54 +207,87 @@ func nativePlannerDraft(t *testing.T, ctx context.Context, run, coordinator, tre
 	if !ok || !filepath.IsAbs(treePath) {
 		t.Fatalf("unexpected native Planner worktree ID: %s", treeID)
 	}
-	request := orcaplanner.Request{
-		IdempotencyKey: uuid.New(), Requirement: "PILOT_PLAN. Document the GitHub API and GitLab web examples.",
-		ParentIssue: &domain.WorkPlanAggregateInput{AnalysisID: uuid.New(), Revision: 1},
-		Repositories: []orcaplanner.Repository{
-			{InstallationID: uuid.New(), Repository: "openreview-fixture/api"},
-			{InstallationID: uuid.New(), Repository: "openreview-fixture/web"},
-		},
+	catalog := []orcaplanner.Repository{
+		{InstallationID: uuid.New(), Repository: "openreview-fixture/api"},
+		{InstallationID: uuid.New(), Repository: "openreview-fixture/web"},
 	}
-	drafts := make(chan domain.WorkPlanDraft, 2)
-	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var draft domain.WorkPlanDraft
-		if r.Method != http.MethodPost || r.URL.Path != "/v1/tenants/fixture/work-plans" ||
-			r.Header.Get("Authorization") != "Bearer fixture-token" || json.NewDecoder(r.Body).Decode(&draft) != nil {
-			http.Error(w, "invalid fixture draft", http.StatusBadRequest)
+	parent := domain.ProviderIssueAnalysisSummary{ID: uuid.New(), InstallationID: uuid.New(), Provider: domain.ProviderGitHub,
+		Repository: "openreview-fixture/aggregate", IssueNumber: 7, Revision: 1, Action: "opened", Title: "PILOT_PLAN. Document the examples"}
+	body := "Document the GitHub API and GitLab web examples."
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/repos/openreview-fixture/aggregate/issues/7" || r.Header.Get("Authorization") != "Bearer fixture-read" {
+			http.Error(w, "unexpected provider read", http.StatusForbidden)
 			return
 		}
-		drafts <- draft
-		_ = json.NewEncoder(w).Encode(domain.WorkPlanDetail{WorkPlanSummary: domain.WorkPlanSummary{ID: plan, State: "draft"}, Draft: draft})
+		_ = json.NewEncoder(w).Encode(map[string]any{"number": 7, "state": "open", "title": parent.Title, "body": body, "labels": []map[string]string{{"name": "openreview:plan"}}})
+	}))
+	defer provider.Close()
+	parent.APIBaseURL = provider.URL
+	drafts := make(chan domain.WorkPlanDraft, 2)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer fixture-token" {
+			http.Error(w, "invalid control credential", http.StatusForbidden)
+			return
+		}
+		encoder := json.NewEncoder(w)
+		switch r.Method + " " + r.URL.Path {
+		case "GET /v1/tenants/fixture/provider-issues":
+			_ = encoder.Encode(domain.ProviderIssueAnalysisPage{Items: []domain.ProviderIssueAnalysisSummary{parent}})
+		case "GET /v1/tenants/fixture/provider-issues/" + parent.ID.String():
+			_ = encoder.Encode(domain.ProviderIssueAnalysisDetail{ProviderIssueAnalysisSummary: parent, Body: &body,
+				RetryReadiness: domain.ProviderIssueRetryReadiness{InstallationReady: true}})
+		case "GET /v1/tenants/fixture/work-plan-repository-groups":
+			group := domain.WorkPlanAggregateGroup{Parent: domain.WorkPlanRepoRoute{InstallationID: parent.InstallationID, Repository: parent.Repository}}
+			for _, repo := range catalog {
+				group.Members = append(group.Members, domain.WorkPlanRepoRoute{InstallationID: repo.InstallationID, Repository: repo.Repository})
+			}
+			_ = encoder.Encode(group)
+		case "POST /v1/tenants/fixture/work-plans":
+			var draft domain.WorkPlanDraft
+			if json.NewDecoder(r.Body).Decode(&draft) != nil {
+				http.Error(w, "invalid fixture draft", http.StatusBadRequest)
+				return
+			}
+			drafts <- draft
+			_ = encoder.Encode(domain.WorkPlanDetail{WorkPlanSummary: domain.WorkPlanSummary{ID: plan, State: "draft"}, Draft: draft})
+		default:
+			http.NotFound(w, r)
+		}
 	}))
 	defer api.Close()
 	route := orcaplanner.Route{Origin: api.URL, Tenant: "fixture", AllowLoopback: true, Run: run, From: coordinator,
-		Worktree: "id:" + treeID, WorktreePath: treePath, Agent: "codex", Catalog: request.Repositories}
+		Worktree: "id:" + treeID, WorktreePath: treePath, Agent: "codex", Catalog: catalog}
+	source := orcaplanner.IntakeSource{Provider: parent.Provider, APIBaseURL: provider.URL, InstallationID: parent.InstallationID,
+		Repository: parent.Repository, PlannerLabel: "openreview:plan", BatchSize: 5, AllowLoopback: true}
 	config, state := t.TempDir(), t.TempDir()
 	if err := os.Chmod(state, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := publish(config, "intake.json", request); err != nil {
+	if err := publish(config, "source.json", source); err != nil {
 		t.Fatal(err)
 	}
 	if err := publish(config, "route.json", route); err != nil {
 		t.Fatal(err)
 	}
-	submit := func() orcaplanner.Result {
-		t.Helper()
-		result, err := orcaplanner.PlanWithFollow(ctx, filepath.Join(config, "intake.json"), filepath.Join(config, "route.json"), state, "/opt/orca/bin/orca-ide", "fixture-token", true)
-		if err != nil || result.State != "draft" || result.PlanID != plan {
-			t.Fatalf("governed native Planner submission: %+v %v", result, err)
+	var events []orcaplanner.IntakeEvent
+	emit := func(e orcaplanner.IntakeEvent) error { events = append(events, e); return nil }
+	routeFile := filepath.Join(config, "route.json")
+	for range 2 {
+		if err := orcaplanner.IntakeOnce(ctx, filepath.Join(config, "source.json"), routeFile, state, "/opt/orca/bin/orca-ide", "fixture-token", "fixture-read", emit); err != nil {
+			t.Fatal(err)
 		}
-		return result
 	}
-	first := submit()
-	if replay := submit(); replay.Dispatch != first.Dispatch || len(drafts) != 1 {
-		t.Fatalf("replayed native request duplicated the dispatch or draft: %+v", replay)
+	if len(events) != 1 || events[0].State != "draft" || events[0].PlanID != plan || events[0].AnalysisID != parent.ID || len(drafts) != 1 {
+		t.Fatalf("native retained Issue intake: events=%+v draft count=%d", events, len(drafts))
 	}
 	draft := <-drafts
-	if draft.OrcaRunID != run || draft.ParentIssue == nil || *draft.ParentIssue != *request.ParentIssue || len(draft.Items) != 2 {
+	if draft.OrcaRunID != run || draft.ParentIssue == nil || draft.ParentIssue.AnalysisID != parent.ID || draft.ParentIssue.Revision != parent.Revision || len(draft.Items) != 2 {
 		t.Fatalf("wrong planner binding: %+v", draft)
 	}
-	t.Logf("Native Planner dispatch %s saved one reviewed-scope draft for parent revision %d; replay returned the same receipt", first.Dispatch, draft.ParentIssue.Revision)
+	replay, err := orcaplanner.PlanWithFollow(ctx, filepath.Join(state, "intake-request-"+draft.IdempotencyKey.String()+".json"), routeFile, state, "/opt/orca/bin/orca-ide", "fixture-token", true)
+	if err != nil || replay.PlanID != plan || replay.Dispatch != events[0].Dispatch || len(drafts) != 0 {
+		t.Fatalf("native Planner receipt replay: %+v err=%v", replay, err)
+	}
+	t.Logf("Retained Issue with a later planning label started native Planner %s and produced one draft for parent revision %d; rescan and receipt replay kept the same delivery", replay.Dispatch, parent.Revision)
 	return draft
 }

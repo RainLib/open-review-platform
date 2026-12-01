@@ -812,6 +812,20 @@ func TestProviderIssueAnalysisEndpointsExposeSafeTenantEvidence(t *testing.T) {
 	if backend.providerIssueFilter.State != domain.ProviderIssueAnalysisCompleted || backend.providerIssueFilter.Query != "webhook" || backend.providerIssueFilter.Limit != 25 {
 		t.Fatalf("unexpected provider issue filter: %#v", backend.providerIssueFilter)
 	}
+	pageTime := time.Date(2026, 12, 1, 0, 0, 0, 123000000, time.UTC)
+	request = httptest.NewRequest(http.MethodGet, "/v1/tenants/acme/provider-issues?before_updated_at="+pageTime.Format(time.RFC3339Nano)+"&before_id="+analysisID.String(), nil)
+	recorder = httptest.NewRecorder()
+	mux.ServeHTTP(recorder, request)
+	position := backend.providerIssueFilter.Before
+	if recorder.Code != http.StatusOK || position == nil || position.ID != analysisID || !position.UpdatedAt.Equal(pageTime) {
+		t.Fatalf("provider issue pagination status=%d position=%+v", recorder.Code, position)
+	}
+	request = httptest.NewRequest(http.MethodGet, "/v1/tenants/acme/provider-issues?before_id="+analysisID.String(), nil)
+	recorder = httptest.NewRecorder()
+	mux.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("partial provider issue page position accepted: %d", recorder.Code)
+	}
 	request = httptest.NewRequest(http.MethodGet, "/v1/tenants/acme/provider-issues?state=needs_attention", nil)
 	recorder = httptest.NewRecorder()
 	mux.ServeHTTP(recorder, request)

@@ -1819,6 +1819,16 @@ func (s *Server) listProviderIssueAnalyses(w http.ResponseWriter, r *http.Reques
 		Query: strings.TrimSpace(r.URL.Query().Get("q")),
 		Limit: 50,
 	}
+	beforeTime, beforeID := r.URL.Query().Get("before_updated_at"), r.URL.Query().Get("before_id")
+	if beforeTime != "" || beforeID != "" {
+		at, timeErr := time.Parse(time.RFC3339Nano, beforeTime)
+		id, idErr := uuid.Parse(beforeID)
+		if timeErr != nil || idErr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid provider issue page position"})
+			return
+		}
+		filter.Before = &domain.ProviderIssuePosition{UpdatedAt: at, ID: id}
+	}
 	if value := strings.TrimSpace(r.URL.Query().Get("limit")); value != "" {
 		filter.Limit, err = strconv.Atoi(value)
 		if err != nil {

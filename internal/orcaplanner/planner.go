@@ -279,6 +279,33 @@ func PlanWithFollow(ctx context.Context, requestFile, routeFile, state, binary, 
 	return followValidated(ctx, requestFile, routeFile, state, binary, token, follow, nil)
 }
 
+type plannerObservation struct {
+	Dispatch struct {
+		ID, TaskID, RunID, Status string
+		HostScope                 struct{ Kind string }
+	}
+	Worker     struct{ DispatchID, WorktreeID, State string }
+	Projection struct {
+		Outcome  string
+		Evidence struct{ Durable bool }
+	}
+	Observation struct{ AgentWait json.RawMessage }
+}
+
+func observePlanner(ctx context.Context, binary string, route Route, rec receipt) (plannerObservation, error) {
+	var obs plannerObservation
+	if rec.Run != route.Run || rec.Workspace != strings.TrimPrefix(route.Worktree, "id:") || !strings.HasPrefix(rec.Dispatch, "ctx_") || !strings.HasPrefix(rec.Task, "task_") {
+		return obs, errors.New("planner receipt belongs to a different Run or worktree")
+	}
+	if err := call(ctx, binary, "", []string{"orchestration", "worker-show", "--environment", "local", "--dispatch", rec.Dispatch, "--json", "--full"}, &obs); err != nil {
+		return obs, err
+	}
+	if obs.Dispatch.ID != rec.Dispatch || obs.Dispatch.TaskID != rec.Task || obs.Dispatch.RunID != route.Run || obs.Worker.DispatchID != rec.Dispatch || obs.Worker.WorktreeID != rec.Workspace || obs.Dispatch.HostScope.Kind != "local" || !obs.Projection.Evidence.Durable {
+		return obs, errors.New("dispatch identity or durable evidence mismatch")
+	}
+	return obs, nil
+}
+
 func followValidated(ctx context.Context, requestFile, routeFile, state, binary, token string, follow bool, validate func(context.Context) error) (Result, error) {
 	for {
 		if err := ctx.Err(); err != nil {
@@ -415,23 +442,9 @@ func Plan(ctx context.Context, requestFile, routeFile, state, binary, token stri
 	frozen := filepath.Join(dir, "draft.json")
 	var draft domain.WorkPlanDraft
 	if e = read(frozen, &draft); os.IsNotExist(e) {
-		var obs struct {
-			Dispatch struct {
-				ID, TaskID, RunID, Status string
-				HostScope                 struct{ Kind string }
-			}
-			Worker     struct{ DispatchID, WorktreeID, State string }
-			Projection struct {
-				Outcome  string
-				Evidence struct{ Durable bool }
-			}
-			Observation struct{ AgentWait json.RawMessage }
-		}
-		if e = call(ctx, binary, "", []string{"orchestration", "worker-show", "--environment", "local", "--dispatch", rec.Dispatch, "--json", "--full"}, &obs); e != nil {
-			return Result{}, e
-		}
-		if obs.Dispatch.ID != rec.Dispatch || obs.Dispatch.TaskID != rec.Task || obs.Dispatch.RunID != route.Run || obs.Worker.DispatchID != rec.Dispatch || obs.Worker.WorktreeID != rec.Workspace || obs.Dispatch.HostScope.Kind != "local" || !obs.Projection.Evidence.Durable {
-			return Result{}, errors.New("dispatch identity or durable evidence mismatch")
+		obs, err := observePlanner(ctx, binary, route, rec)
+		if err != nil {
+			return Result{}, err
 		}
 		for _, state := range []string{obs.Dispatch.Status, obs.Worker.State, obs.Projection.Outcome} {
 			switch state {
