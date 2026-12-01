@@ -29,9 +29,9 @@ flowchart TD
 
 | 阶段 | 决策与可核对的结果 |
 | --- | --- |
-| 需求拆解 | 规划请求限定租户、Orca Run、工作树和已登记的仓库。Planner 使用项目 Skill，按每项一个可写仓库给出范围、验收标准和依赖。草稿通过既有 Work Plan API 保存，由 Owner/Admin 审阅后发单。[规划入口](../../internal/orcaplanner/README.md) |
+| 需求拆解 | 可信执行节点运行 `openreview-orca plan --follow`。规划请求限定租户、Orca Run、工作树、父 Issue 版本和已登记的仓库。Planner 使用项目 Skill，按每项一个可写仓库给出范围、验收标准和依赖。草稿通过既有 Work Plan API 保存，由 Owner/Admin 审阅后发单。[规划入口](../../internal/orcaplanner/README.md) |
 | Issue 分流 | 新看板和规划 Skill 默认使用 `handling=triage`。原生 Issue 发布后可选员工、机器人或退回。每次决定记录原计划摘要、决策版本、操作者和原因。退回的 Issue 保留原编号，可以再次分流。更改已批准的交付范围须重新审阅计划。已有计划按原来批准的处理方式运行。[发单与决策](../../internal/store/work_plans.go) |
-| 人工交付 | 通过原生 Issue 的数字账号 ID 确认实际指派。员工打开「我的任务」，选择该 Issue，再选已配对执行环境。由员工提交的 PR/MR 走仓库的常规复审。自动合并账本只接受能关联到获批 Agent 尝试的交付。[桌面面板](../../deploy/orca/task-inbox) |
+| 人工交付 | 管理员可在发单后指定员工的平台数字账号 ID。Publisher 给原 Issue 增加该员工并回读账号 ID，保留协作者。员工打开「我的任务」，选择该 Issue，再选已配对执行环境。由员工提交的 PR/MR 走仓库的常规复审。自动合并账本只接受能关联到获批 Agent 尝试的交付。[桌面面板](../../deploy/orca/task-inbox) |
 | 机器人交付 | 仓库执行策略、该项代码方案、当前上游验收和并发门槛全部通过后，才签发 Lease。可信 `openreview-orca follow` 在原 Run 启动独立 Worker。Worker 成功后收集器校验 Task、Dispatch、工作树和活跃租约。Adapter 将候选重新应用到批准基线，运行固定验证器，再发布 Draft。[候选交回](39-orca-governed-work-plans.md) |
 | PR 复审与返工 | PR/MR webhook 触发现有 Review，交付监控也会为当前 head 请求复审。阻断发现、人工打回、独立 CI 失败分别留痕。允许返工时用原 Issue、最新提交、退回原因和未通过标准准备修复方案，遵守次数和审批策略。新的提交必须重新取得该 SHA 的证据。[交付监控](../../internal/agentworkflow/processor.go) |
 | 合并 | 每个仓库在「Agent 任务」的策略编辑器单独启用低风险自动合并，运维启用独立合并 Worker。它核对冻结策略与当前策略、当前 Review、逐项独立证据、CI、PR/MR 身份与目标分支，并遵守代码平台审批。每次写入前再校验租约。看板分开显示送审 SHA 与平台回读的合并提交。待核对或过期的证据走人工处理。[资格与账本](../../internal/store/agent_merge.go) · [Provider 执行器](../../internal/agentmerge) |
@@ -56,7 +56,8 @@ GitHub 首批合并支持能核实权限的受保护目标分支、严格的必�
 
 | 环境 | 实际观察 |
 | --- | --- |
-| 私有 GitHub 试验仓 | 员工 Issue #3 仍开放并指派给 RainLib。此前的独立 API Draft #2 可从 GitHub 回读，状态为开放 Draft。[Issue #3](https://github.com/RainLib/openreview-orca-pilot-20261128-202836-api/issues/3) · [PR #2](https://github.com/RainLib/openreview-orca-pilot-20261128-202836-api/pull/2) |
-| Docker Linux | 真实 Orca Server 和 Git，模型 CLI 与代码平台使用夹具。原 Worker 提问、收到回复并继续；同一 Run 的两个项目分别交回候选、复审固定 SHA。两个模拟员工身份隔离，重启后 Run 及工作树关联可恢复。[验收脚本](../../deploy/orca/smoke.sh) |
-| 隔离 PostgreSQL 和 HTTP | 覆盖发单后决策、退回及重新分流、重复派发、精确 SHA、独立 CI、合并回执和租约失效。代码平台写入使用 HTTP 契约夹具。[分流测试](../../internal/store/work_plan_triage_integration_test.go) · [合并测试](../../internal/agentmerge/processor_test.go) |
-| 团队线上 | Orca Adapter 当前限制在开发试点。真实 GitHub App 签名投递、获授权的云端模型账号、执行服务常驻，以及一次受保护试验仓的自动合并回读，仍是线上验收项。GitLab 需在获授权实例另行验收。[Linux 试点与模型预检](38-orca-linux-pilot.md) |
+| 私有 GitHub 试验仓 | 员工 Issue #3 仍开放并指派给 RainLib。此前的独立 API Draft #2 可从 GitHub 回读，状态为开放 Draft。试验仓的 `main` 当前未启用分支保护。[Issue #3](https://github.com/RainLib/openreview-orca-pilot-20261128-202836-api/issues/3) · [PR #2](https://github.com/RainLib/openreview-orca-pilot-20261128-202836-api/pull/2) |
+| Docker Linux | 真实 Orca Server 和 Git，模型 CLI 与代码平台使用夹具。真实原生 Planner 从一次请求生成绑定父需求的草稿，重放返回同一回执。编码 Worker 提问、收到回复并继续。同一 Run 的两个项目分别交回候选、复审固定 SHA。两个模拟员工身份隔离，重启后 Run 及工作树关联可恢复。[验收脚本](../../deploy/orca/smoke.sh) |
+| 隔离 PostgreSQL 和 HTTP | 覆盖发单后决策、退回及重新分流、重复派发、精确 SHA、独立 CI、合并回执和租约失效。GitHub 合并执行器用真实队列取得资格，传入已审 head，回读不同的合并 SHA，更新验收并拒绝重复执行。代码平台使用 HTTP 夹具。[分流测试](../../internal/store/work_plan_triage_integration_test.go) · [队列到合并回执测试](../../internal/store/agent_merge_writer_integration_test.go) · [Provider 合约测试](../../internal/agentmerge/processor_test.go) |
+| 浏览器与桌面 | 隔离 Chrome 中先退回一张已发布的 Issue，再选择一名员工。控制面记录了同一 Issue 的两次决定，编码尝试为零。桌面 Orca「我的任务」0.2.0 已安装并运行。 |
+| 团队线上 | 12 月 1 日复查公网健康入口返回 HTTP 530、Cloudflare 错误 1033。Orca Adapter 当前限制在开发试点。真实 GitHub App 签名投递、获授权的云端模型账号、执行服务常驻，以及一次受保护试验仓的自动合并回读，仍是线上验收项。GitLab 需在获授权实例另行验收。[Linux 试点与模型预检](38-orca-linux-pilot.md) |

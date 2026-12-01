@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 // Deterministic terminal peer. Only the disposable fixture repositories can be edited.
 import { execFileSync, spawnSync } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
 
 if (process.argv.includes('--version')) {
@@ -67,19 +66,21 @@ function finish(spec) {
       }
     }
     if (phase === 'plan') {
-      const run = spec.match(/planner-run=(run_[a-f0-9]+)\b/)?.[1]
-      if (!run) throw new Error('missing native planner Run')
+      const run = spec.match(/Use exactly orca_run_id (run_[a-f0-9]+)\b/)?.[1]
+      const input = JSON.parse(spec.match(/(\{"idempotency_key":[^\r\n]+\})/)?.[1] || 'null')
+      if (!run || !input || !readFileSync(cwd + '/.agents/skills/openreview-work-planner/SKILL.md', 'utf8').includes('Orca-governed Work Plan')) {
+        throw new Error('missing pinned intake, Run or tracked Planner skill')
+      }
       const draft = {
-        idempotency_key: randomUUID(), title: 'Document cross-repository fixtures', orca_run_id: run,
-        requirement: 'Document the GitHub API and GitLab web examples.', concurrency: 2,
-        items: ['api', 'web'].map((key, index) => ({
-          key, installation_id: `00000000-0000-4000-a000-00000000000${index + 1}`,
-          repository: `openreview-fixture/${key}`, title: `Document ${key}`,
+        idempotency_key: input.idempotency_key, title: 'Document cross-repository fixtures', orca_run_id: run,
+        requirement: input.requirement, parent_issue: input.parent_issue, concurrency: 2,
+        items: input.repositories.map(({ installation_id, repository }) => ({
+          key: repository.split('/').at(-1), installation_id, repository, title: `Document ${repository}`, handling: 'triage',
           description: 'Add a deterministic example.', scope: 'README.md only.',
-          acceptance_criteria: ['Verify the deterministic example.'], depends_on: []
+          context_paths: ['AGENTS.md'], acceptance_criteria: ['Verify the deterministic example.'], depends_on: []
         }))
       }
-      writeFileSync(`${evidence}/native-draft-${run}.json`, JSON.stringify(draft), { mode: 0o600 })
+      writeFileSync(`${cwd}/.openreview-planner-${input.idempotency_key}.json`, JSON.stringify(draft), { mode: 0o600 })
     }
     if (phase === 'code') {
       if (spec.includes('PILOT_ASK')) askCoordinator(task, dispatch)

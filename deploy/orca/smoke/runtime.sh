@@ -69,6 +69,8 @@ for repository in api web; do
   git -C "$checkout" remote add origin "$remote"
   printf '%s\n' "# $repository fixture" > "$checkout/README.md"
   printf '%s\n' 'Use the tracked pilot skill to validate this fixture.' > "$checkout/AGENTS.md"
+  mkdir -p "$checkout/.agents/skills/openreview-work-planner"
+  cp /tmp/orca-smoke/openreview-planner-skill.md "$checkout/.agents/skills/openreview-work-planner/SKILL.md"
   printf '%s\n' '---' 'name: pilot-check' 'description: Verify a disposable worktree.' '---' \
     'Read the exact commit SHA before reporting a review.' > "$checkout/.agents/skills/pilot-check/SKILL.md"
   git -C "$checkout" add .

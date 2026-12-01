@@ -43,6 +43,7 @@ image=$(docker inspect -f '{{.Image}}' "$first")
 docker exec --user 0:0 "$first" install -d -o orca -g orca \
   /home/orca/orca /home/orca/orca/workspaces /home/orca/orca/workspaces/api /home/orca/orca/workspaces/web
 docker cp "$root/smoke" "$first:/tmp/orca-smoke"
+docker cp "$root/../../.agents/skills/openreview-work-planner/SKILL.md" "$first:/tmp/orca-smoke/openreview-planner-skill.md"
 docker exec "$first" sh /tmp/orca-smoke/runtime.sh
 arch=$(docker image inspect "$image" --format '{{.Architecture}}')
 (cd "$root/../.." && CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go test -c -o "$fixtures/orca-work-plan.test" ./internal/orcaexec)

@@ -3,6 +3,8 @@ package orcaexec
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +13,7 @@ import (
 	"time"
 
 	"github.com/RainLib/open-review-platform/internal/domain"
+	"github.com/RainLib/open-review-platform/internal/orcaplanner"
 	"github.com/RainLib/open-review-platform/internal/workspacedeps"
 	"github.com/google/uuid"
 )
@@ -85,17 +88,12 @@ func TestNativeGovernedWorkPlanFollow(t *testing.T) {
 	}
 	apiDir := filepath.Join(home, "projects/api")
 	base := strings.TrimSpace(string(git(apiDir, "rev-parse", "HEAD")))
-	planner := start("PILOT_PLAN. Generate the draft only. planner-run="+run.RunID, "governed-planner", repoIDFor(apiDir), base)
-	waitWorker(planner)
-	var draft domain.WorkPlanDraft
-	if err = readJSON(filepath.Join(home, "pilot-evidence", "native-draft-"+run.RunID+".json"), maxTicketBytes, &draft); err != nil {
+	var plannerTree struct{ Worktree struct{ ID string } }
+	if err = client.call(ctx, "", []string{"worktree", "create", "--environment", "local", "--repo", "id:" + repoIDFor(apiDir), "--name", "governed-planner", "--base-branch", base, "--no-parent", "--setup", "skip", "--json"}, &plannerTree); err != nil {
 		t.Fatal(err)
 	}
-	draft, err = domain.NormalizeWorkPlan(draft)
-	if err != nil || draft.OrcaRunID != run.RunID || len(draft.Items) != 2 {
-		t.Fatalf("planner fixture returned an invalid governed draft: %+v %v", draft, err)
-	}
 	plan := uuid.New()
+	draft := nativePlannerDraft(t, ctx, run.RunID, terminal.Terminal.Handle, plannerTree.Worktree.ID, plan)
 	repos := []Repository{
 		{Provider: domain.ProviderGitHub, APIBase: "https://api.github.com", Name: "openreview-fixture/api"},
 		{Provider: domain.ProviderGitLab, APIBase: "https://gitlab.com/api/v4", Name: "openreview-fixture/web"},
@@ -201,4 +199,62 @@ func TestNativeGovernedWorkPlanFollow(t *testing.T) {
 		t.Fatalf("mismatched sibling should add no native Agent task: %d %v", len(tasks.Tasks), err)
 	}
 	t.Log("Both sibling proto snapshots were read-only and a mismatched commit launched no Agent")
+}
+
+func nativePlannerDraft(t *testing.T, ctx context.Context, run, coordinator, treeID string, plan uuid.UUID) domain.WorkPlanDraft {
+	t.Helper()
+	_, treePath, ok := strings.Cut(treeID, "::")
+	if !ok || !filepath.IsAbs(treePath) {
+		t.Fatalf("unexpected native Planner worktree ID: %s", treeID)
+	}
+	request := orcaplanner.Request{
+		IdempotencyKey: uuid.New(), Requirement: "PILOT_PLAN. Document the GitHub API and GitLab web examples.",
+		ParentIssue: &domain.WorkPlanAggregateInput{AnalysisID: uuid.New(), Revision: 1},
+		Repositories: []orcaplanner.Repository{
+			{InstallationID: uuid.New(), Repository: "openreview-fixture/api"},
+			{InstallationID: uuid.New(), Repository: "openreview-fixture/web"},
+		},
+	}
+	drafts := make(chan domain.WorkPlanDraft, 2)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var draft domain.WorkPlanDraft
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/tenants/fixture/work-plans" ||
+			r.Header.Get("Authorization") != "Bearer fixture-token" || json.NewDecoder(r.Body).Decode(&draft) != nil {
+			http.Error(w, "invalid fixture draft", http.StatusBadRequest)
+			return
+		}
+		drafts <- draft
+		_ = json.NewEncoder(w).Encode(domain.WorkPlanDetail{WorkPlanSummary: domain.WorkPlanSummary{ID: plan, State: "draft"}, Draft: draft})
+	}))
+	defer api.Close()
+	route := orcaplanner.Route{Origin: api.URL, Tenant: "fixture", AllowLoopback: true, Run: run, From: coordinator,
+		Worktree: "id:" + treeID, WorktreePath: treePath, Agent: "codex", Catalog: request.Repositories}
+	config, state := t.TempDir(), t.TempDir()
+	if err := os.Chmod(state, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := publish(config, "intake.json", request); err != nil {
+		t.Fatal(err)
+	}
+	if err := publish(config, "route.json", route); err != nil {
+		t.Fatal(err)
+	}
+	submit := func() orcaplanner.Result {
+		t.Helper()
+		result, err := orcaplanner.PlanWithFollow(ctx, filepath.Join(config, "intake.json"), filepath.Join(config, "route.json"), state, "/opt/orca/bin/orca-ide", "fixture-token", true)
+		if err != nil || result.State != "draft" || result.PlanID != plan {
+			t.Fatalf("governed native Planner submission: %+v %v", result, err)
+		}
+		return result
+	}
+	first := submit()
+	if replay := submit(); replay.Dispatch != first.Dispatch || len(drafts) != 1 {
+		t.Fatalf("replayed native request duplicated the dispatch or draft: %+v", replay)
+	}
+	draft := <-drafts
+	if draft.OrcaRunID != run || draft.ParentIssue == nil || *draft.ParentIssue != *request.ParentIssue || len(draft.Items) != 2 {
+		t.Fatalf("wrong planner binding: %+v", draft)
+	}
+	t.Logf("Native Planner dispatch %s saved one reviewed-scope draft for parent revision %d; replay returned the same receipt", first.Dispatch, draft.ParentIssue.Revision)
+	return draft
 }

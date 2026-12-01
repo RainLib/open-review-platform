@@ -17,14 +17,22 @@ import (
 
 func TestAgentWorkflowPlansDeliveryRereviewAndRequirementAcceptance(t *testing.T) {
 	for _, origin := range []string{"issue", "campaign"} {
-		t.Run("github/"+origin, func(t *testing.T) { agentWorkflowClosureFixture(t, origin, domain.ProviderGitHub) })
+		t.Run("github/"+origin, func(t *testing.T) { agentWorkflowClosureFixture(t, origin, domain.ProviderGitHub, nil) })
 	}
 	for _, mergeCase := range []string{"merge", "merge-revoked", "merge-human", "merge-expired", "merge-risk-hold"} {
-		t.Run("github/"+mergeCase, func(t *testing.T) { agentWorkflowClosureFixture(t, mergeCase, domain.ProviderGitHub) })
+		t.Run("github/"+mergeCase, func(t *testing.T) { agentWorkflowClosureFixture(t, mergeCase, domain.ProviderGitHub, nil) })
 	}
-	t.Run("gitlab/issue", func(t *testing.T) { agentWorkflowClosureFixture(t, "issue", domain.ProviderGitLab) })
+	t.Run("gitlab/issue", func(t *testing.T) { agentWorkflowClosureFixture(t, "issue", domain.ProviderGitLab, nil) })
 }
-func agentWorkflowClosureFixture(t *testing.T, origin string, provider domain.Provider) {
+
+// WithGovernedGitHubMerge exposes a fully delivered and reviewed task only to
+// external-package tests of the real provider writer and PostgreSQL queue.
+func WithGovernedGitHubMerge(t *testing.T, check func(*PostgresStore, string, domain.AgentTask, domain.InboundEvent)) {
+	t.Helper()
+	agentWorkflowClosureFixture(t, "merge-writer", domain.ProviderGitHub, check)
+}
+
+func agentWorkflowClosureFixture(t *testing.T, origin string, provider domain.Provider, check func(*PostgresStore, string, domain.AgentTask, domain.InboundEvent)) {
 	if os.Getenv("OPEN_REVIEW_TEST_DATABASE_URL") == "" || os.Getenv("OPEN_REVIEW_TEST_ISOLATED_DATABASE") != "true" {
 		t.Skip("requires an isolated PostgreSQL database")
 	}
@@ -48,7 +56,11 @@ func agentWorkflowClosureFixture(t *testing.T, origin string, provider domain.Pr
 	}
 	exec(`INSERT INTO tenants(id,slug,name) VALUES($1,$2,'Workflow fixture')`, tenant, slug)
 	exec(`INSERT INTO memberships(tenant_id,subject,role,active) VALUES($1,'owner','owner',true),($1,'reviewer','reviewer',true),($1,'campaign-author','admin',true)`, tenant)
-	exec(`INSERT INTO provider_installations(id,tenant_id,provider,external_id,repository_scope,api_base_url,credential_ref,verification_state) VALUES($1,$2,$3,$4,'team/repo',$5,'fixture','verified')`, installation, tenant, provider, installation.String(), apiBase)
+	externalID, credential := installation.String(), "fixture"
+	if check != nil {
+		externalID, credential = "12345", "github-app"
+	}
+	exec(`INSERT INTO provider_installations(id,tenant_id,provider,external_id,repository_scope,api_base_url,credential_ref,verification_state) VALUES($1,$2,$3,$4,'team/repo',$5,$6,'verified')`, installation, tenant, provider, externalID, apiBase, credential)
 	workflow := domain.AgentWorkflowPolicy{Enabled: true, RequireCriterionEvidence: true, MaxRepairCycles: 2, MaxTaskAttempts: 3, RequiredChecks: []string{"CI / tests"}}
 	if strings.HasPrefix(origin, "merge") {
 		workflow.AutoMergeLowRisk = true
@@ -212,7 +224,7 @@ func agentWorkflowClosureFixture(t *testing.T, origin string, provider domain.Pr
 	if err = s.FinishAgentWorkflowObservation(ctx, "wrong-monitor", *target, event.HeadSHA, "open"); !errors.Is(err, ErrAgentTaskClaimLost) {
 		t.Fatalf("foreign worker overwrote delivery: %v", err)
 	}
-	reviewEvent := domain.InboundEvent{Provider: task.Provider, APIBaseURL: task.APIBaseURL, InstallationExternalID: installation.String(), Repository: task.Repository, ReviewNumber: 19, CloneURL: cloneURL, HeadRef: task.ExecutionBranch, HeadSHA: event.HeadSHA, BaseRef: "main", BaseSHA: snapshot.BaseSHA, DeliveryID: "fixture-rereview-" + task.ID.String(), EventName: "agent_delivery", Payload: json.RawMessage(`{}`), ReceivedAt: time.Now(), TriggerKind: "manual", ActorKind: "system", ActorSubject: "reviewer", IsDraft: true}
+	reviewEvent := domain.InboundEvent{Provider: task.Provider, APIBaseURL: task.APIBaseURL, InstallationExternalID: externalID, Repository: task.Repository, ReviewNumber: 19, CloneURL: cloneURL, HeadRef: task.ExecutionBranch, HeadSHA: event.HeadSHA, BaseRef: "main", BaseSHA: snapshot.BaseSHA, DeliveryID: "fixture-rereview-" + task.ID.String(), EventName: "agent_delivery", Payload: json.RawMessage(`{}`), ReceivedAt: time.Now(), TriggerKind: "manual", ActorKind: "system", ActorSubject: "reviewer", IsDraft: true}
 	if err = s.EnsureAgentRereview(ctx, *target, reviewEvent); err != nil {
 		t.Fatal(err)
 	}
@@ -331,6 +343,10 @@ func agentWorkflowClosureFixture(t *testing.T, origin string, provider domain.Pr
 			if e != nil || current.Acceptance.ReviewRunID == nil || *current.Acceptance.ReviewRunID != runID {
 				t.Fatalf("same-head re-review did not replace an unleased prior decision: %v", e)
 			}
+			return
+		}
+		if check != nil {
+			check(s, slug, task, reviewEvent)
 			return
 		}
 		merge, e := s.ClaimAgentMerge(ctx, "merge-worker")
