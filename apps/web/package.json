@@ -13,7 +13,7 @@
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
     "i18n:check": "node scripts/check-workflow-i18n.mjs",
-    "test:workflow": "node --experimental-strip-types --import ./scripts/register-test-loader.mjs --test lib/workflow-copy.test.mjs lib/agent-task-data.test.mjs lib/review-overview.test.mjs"
+    "test:workflow": "node --experimental-strip-types --import ./scripts/register-test-loader.mjs --test lib/workflow-copy.test.mjs lib/agent-task-data.test.mjs lib/review-overview.test.mjs lib/work-plan-board.test.mjs"
   },
   "dependencies": {
     "class-variance-authority": "^0.7.1",
