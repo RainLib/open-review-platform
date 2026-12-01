@@ -457,7 +457,7 @@ function commandItemsFor(org: string, language: UiLanguage): CommandItem[] {
     { label: label("Pull requests", "合并请求"), description: label("Review decisions and revision-bound evidence", "审核结论和版本关联证据"), href: route("/reviews"), icon: GitPullRequest },
     { label: label("Work queue", "工作队列"), description: label("Running and needs-attention review runs", "执行中及需要人工处理的审核"), href: route("/tasks?tab=running"), icon: CircleGauge },
     { label: label("Agent work", "Agent 任务"), description: label("Issue-to-PR admission, classification, plans, and approvals", "Issue 到 PR 的准入、分类、计划与审批"), href: route("/agent-work"), icon: SquareTerminal },
-    { label: label("Work plans", "工作计划"), description: label("Plan and release work across repositories", "跨仓拆单、审批和依赖门禁"), href: route("/work-plans"), icon: ListTree },
+    { label: label("Plans & board", "计划与看板"), description: label("Work plans, delivery status and dependencies", "跨仓工作计划、交付状态与依赖"), href: route("/work-plans"), icon: ListTree },
     { label: label("CLI reviews", "CLI 审核"), description: label("Review admission and reproducible CLI evidence", "CLI 审核准入与可复现证据"), href: route("/cli-reviews"), icon: SquareTerminal },
     { label: label("Review commands", "审核命令"), description: label("Provider comment commands and Console shortcuts", "平台评论命令和控制台快捷操作"), href: route("/review-commands"), icon: SquareTerminal },
     { label: label("Review settings", "审核设置"), description: label("Scope, prompts, summaries, and lifecycle messages", "审核范围、提示词、摘要和状态消息"), href: route("/review-config/general"), icon: ShieldCheck },
