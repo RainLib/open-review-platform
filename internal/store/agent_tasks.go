@@ -714,6 +714,18 @@ func (s *PostgresStore) GetAgentTask(ctx context.Context, actor, tenantSlug stri
 		acceptance.RemediationTaskID = childID
 
 		detail.Acceptance = &acceptance
+		if acceptance.ReviewRunID != nil {
+			var merge domain.AgentTaskMergeReceipt
+			mergeErr := s.pool.QueryRow(ctx, `SELECT head_sha,review_run_id,state,provider_sha,updated_at
+				FROM agent_merge_ledger WHERE task_id=$1 AND attempt_id=$2 AND head_sha=$3 AND review_run_id=$4`,
+				taskID, acceptance.AttemptID, acceptance.HeadSHA, *acceptance.ReviewRunID).
+				Scan(&merge.HeadSHA, &merge.ReviewRunID, &merge.State, &merge.ProviderSHA, &merge.UpdatedAt)
+			if mergeErr == nil {
+				detail.Merge = &merge
+			} else if !errors.Is(mergeErr, pgx.ErrNoRows) {
+				return domain.AgentTaskDetail{}, fmt.Errorf("load agent merge receipt: %w", mergeErr)
+			}
+		}
 	} else if !errors.Is(acceptanceErr, pgx.ErrNoRows) {
 		return domain.AgentTaskDetail{}, acceptanceErr
 	}

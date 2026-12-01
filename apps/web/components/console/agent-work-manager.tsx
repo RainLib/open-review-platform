@@ -1720,6 +1720,15 @@ function AcceptanceControls({ detail, disabled, onChanged, org }: {
     <section className="space-y-3 rounded-xl border border-[var(--ls-line)] bg-[var(--ls-surface-muted)] p-4">
       <h3 className="text-sm font-semibold">{t("Requirement acceptance · ")}{status(acceptance.state)}</h3>
       <p className="break-all font-mono text-[11px] text-[var(--ls-text-tertiary)]">{t("Commit ")}{acceptance.head_sha}</p>
+      {detail.merge ? <div className="flex flex-wrap items-center gap-2 text-xs" aria-live="polite">
+        <span className="rounded-full bg-[var(--ls-surface)] px-2.5 py-1">{t({
+          ready: "Automatic merge queued",
+          retry: "Rechecking merge conditions",
+          needs_attention: "Automatic merge needs attention",
+          merged: "Provider confirmed merge",
+        }[detail.merge.state])}</span>
+        {detail.merge.provider_sha ? <code title={detail.merge.provider_sha}>{detail.merge.provider_sha.slice(0, 12)}</code> : null}
+      </div> : null}
       <p className="text-xs leading-5 text-[var(--ls-text-secondary)]">{acceptance.decision ? acceptance.reason : t(acceptance.reason ?? "")}</p>
       {acceptance.decision && acceptance.state!==acceptance.decision ? <p className="text-xs">{t("Recorded decision: ")}{status(acceptance.decision)} · {acceptance.decision_reason}{t(". Current checks must recover before it is effective.")}</p> : null}
       {acceptance.recovery_reason ? <p className="text-xs">{acceptance.recovery_reason}</p> : null}
@@ -1728,7 +1737,7 @@ function AcceptanceControls({ detail, disabled, onChanged, org }: {
         try {const response=await fetch(`/api/tenants/${encodeURIComponent(org)}/agent-tasks/${encodeURIComponent(detail.task.id)}/retry-checks`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({revision:acceptance.revision})});if(!response.ok){setError(await mutationError(response,t("Check observation is not retryable.")));return}onChanged(t("Independent CI refresh queued. No coding Agent was started."))}catch{setError(t("Check refresh could not be queued."))}
       })}>{t("Refresh independent CI")}</button> : null}
       <p className="text-xs leading-5 text-[var(--ls-text-secondary)]">
-        {t(" Draft delivery is separate from requirement completion. Verify each criterion at this commit; owner or administrator approval is required. ")}</p>
+        {detail.merge ? t("This merge decision uses the independent evidence for the commit shown above.") : t("Verify each requirement against the evidence for this commit.")}</p>
       <p className="text-xs text-[var(--ls-text-secondary)]">{t("Independent CI must match this PR or MR and commit. Workspace acceptance does not replace GitHub or GitLab approvals or merge rules.")}</p>
       {acceptance.criteria.map((criterion, index) => {
         const row = originalReview.get(criterion);

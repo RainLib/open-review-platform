@@ -7,17 +7,40 @@ import (
 )
 
 func TestAgentMergeRiskFailsClosed(t *testing.T) {
-	classification := AgentTaskClassification{TaskID: uuid.New(), Decision: "requires_human", RiskLevel: "low"}
+	classification := AgentTaskClassification{TaskID: uuid.New(), Decision: "requires_human", RiskLevel: "low", Evaluation: []AgentTaskEvaluation{
+		{Stage: "judge", Outcome: "passed"}, {Stage: "evaluate", Outcome: "passed"}, {Stage: "verify", Outcome: "passed"},
+	}}
 	criteria := []string{"Behavior remains correct"}
 	proof := []AgentCriterionResult{{Criterion: criteria[0], Status: "passed", Evidence: "Independent verifier passed"}}
 	plan := ReviewExecutionPlan{Mode: "standard", SelectedPaths: []string{"internal/logic.go"}, FileScopes: []ReviewFileScope{{Path: "internal/logic.go", Selected: true, Score: 45, ChangeType: "modified", StatsKnown: true, Additions: 2}}}
 	if !AgentMergeRiskEligible(classification, criteria, proof, plan) {
 		t.Fatal("bounded complete low-risk evidence rejected")
 	}
+	documentation := ReviewExecutionPlan{Mode: "standard", SelectedPaths: []string{"docs/usage.md"}, StaticImpactSignals: []string{"documentation-only change"}, FileScopes: []ReviewFileScope{{Path: "docs/usage.md", Selected: true, Score: 10, ChangeType: "modified", StatsKnown: true, Additions: 2}}}
+	if !AgentMergeRiskEligible(classification, criteria, proof, documentation) {
+		t.Fatal("ordinary documentation with an explicit low-risk signal was held")
+	}
+	for _, path := range []string{"CODEOWNERS", "docs/CODEOWNERS", ".github/workflows/ci.yml", ".agents/skills/review/SKILL.md", "services/web/package.json", "internal/auth/roles.go"} {
+		t.Run("move from "+path, func(t *testing.T) {
+			renamed := documentation
+			renamed.FileScopes = append([]ReviewFileScope(nil), documentation.FileScopes...)
+			renamed.FileScopes[0].ChangeType = "renamed"
+			renamed.FileScopes[0].PreviousPath = path
+			if AgentMergeRiskEligible(classification, criteria, proof, renamed) {
+				t.Fatal("governed source path was lost during a rename")
+			}
+		})
+	}
 	tests := []struct {
 		name   string
 		change func(*AgentTaskClassification, *[]string, *[]AgentCriterionResult, *ReviewExecutionPlan)
 	}{
+		{"missing verification", func(c *AgentTaskClassification, _ *[]string, _ *[]AgentCriterionResult, _ *ReviewExecutionPlan) {
+			c.Evaluation = c.Evaluation[:2]
+		}},
+		{"file type changed", func(_ *AgentTaskClassification, _ *[]string, _ *[]AgentCriterionResult, p *ReviewExecutionPlan) {
+			p.FileScopes[0].ChangeType = "type_changed"
+		}},
 		{"unknown classification", func(c *AgentTaskClassification, _ *[]string, _ *[]AgentCriterionResult, _ *ReviewExecutionPlan) {
 			c.RiskLevel = "unknown"
 		}},

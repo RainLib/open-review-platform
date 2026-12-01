@@ -135,6 +135,7 @@ type AgentTaskDetail struct {
 	ExecutionBlock  *AgentTaskExecutionBlock  `json:"execution_block,omitempty"`
 	ExecutionBudget *AgentTaskExecutionBudget `json:"execution_budget,omitempty"`
 	Acceptance      *AgentTaskAcceptance      `json:"acceptance,omitempty"`
+	Merge           *AgentTaskMergeReceipt    `json:"merge,omitempty"`
 	Task            AgentTask                 `json:"task"`
 	// The review target is the Issue's frozen base branch. For feedback tasks,
 	// source_base_ref is the Draft head instead and must never be used as target.
@@ -146,6 +147,14 @@ type AgentTaskDetail struct {
 	LinkedReviews          []AgentTaskLinkedReview          `json:"linked_reviews"`
 	Feedback               *AgentTaskFeedbackReference      `json:"feedback,omitempty"`
 	PlanPermissions        AgentTaskPlanPermissions         `json:"plan_permissions"`
+}
+
+type AgentTaskMergeReceipt struct {
+	HeadSHA     string    `json:"head_sha"`
+	ReviewRunID uuid.UUID `json:"review_run_id"`
+	State       string    `json:"state"`
+	ProviderSHA string    `json:"provider_sha,omitempty"`
+	UpdatedAt   time.Time `json:"updated_at"`
 }
 
 // A preflight block is recorded before leasing an attempt. It belongs only to

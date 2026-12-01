@@ -1642,6 +1642,13 @@ export type AgentTaskDetail = {
 	execution_block?: { code: string; message: string; recorded_at: string };
 	execution_budget?: { used: number; limit: number; successful_deliveries: number; attention_attempts: number };
   acceptance?: AgentTaskAcceptance;
+  merge?: {
+    head_sha: string;
+    review_run_id: string;
+    state: "ready" | "retry" | "needs_attention" | "merged";
+    provider_sha?: string;
+    updated_at: string;
+  };
   task: AgentTask;
   target_branch?: string;
   plans: AgentTaskPlan[];
