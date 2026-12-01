@@ -39,11 +39,19 @@ func run(ctx context.Context, args []string) error {
 		request := flags.String("request", "", "Structured intake JSON")
 		route := flags.String("route", "", "Operator-owned planner route JSON")
 		state := flags.String("state-dir", "", "Private operator-owned state directory")
-		orca := flags.String("orca", "orca", "Installed Orca CLI")
+		binary := os.Getenv("ORCA_CLI_COMMAND")
+		if binary == "" {
+			binary = "orca"
+			if runtime.GOOS == "linux" {
+				binary = "orca-ide"
+			}
+		}
+		orca := flags.String("orca", binary, "Installed Orca CLI")
+		follow := flags.Bool("follow", false, "Wait for this Planner and save its draft")
 		if err := flags.Parse(args[1:]); err != nil || flags.NArg() != 0 {
 			return fmt.Errorf("invalid plan arguments")
 		}
-		result, err := orcaplanner.Plan(ctx, *request, *route, *state, *orca, os.Getenv("OPENREVIEW_USER_TOKEN"))
+		result, err := orcaplanner.PlanWithFollow(ctx, *request, *route, *state, *orca, os.Getenv("OPENREVIEW_USER_TOKEN"), *follow)
 		if err != nil {
 			return err
 		}
