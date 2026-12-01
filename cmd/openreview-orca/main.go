@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/RainLib/open-review-platform/internal/orcaexec"
+	"github.com/RainLib/open-review-platform/internal/orcaplanner"
 	"github.com/RainLib/open-review-platform/internal/workspacedeps"
 	"github.com/google/uuid"
 )
@@ -30,9 +31,24 @@ func main() {
 
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: openreview-orca follow|start|status|recover|import|snapshot-dependency [options]")
+		return fmt.Errorf("usage: openreview-orca plan|follow|start|status|recover|import|snapshot-dependency [options]")
 	}
 	action := args[0]
+	if action == "plan" {
+		flags := flag.NewFlagSet(action, flag.ContinueOnError)
+		request := flags.String("request", "", "Structured intake JSON")
+		route := flags.String("route", "", "Operator-owned planner route JSON")
+		state := flags.String("state-dir", "", "Private operator-owned state directory")
+		orca := flags.String("orca", "orca", "Installed Orca CLI")
+		if err := flags.Parse(args[1:]); err != nil || flags.NArg() != 0 {
+			return fmt.Errorf("invalid plan arguments")
+		}
+		result, err := orcaplanner.Plan(ctx, *request, *route, *state, *orca, os.Getenv("OPENREVIEW_USER_TOKEN"))
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(result)
+	}
 	if action == "snapshot-dependency" {
 		flags := flag.NewFlagSet(action, flag.ContinueOnError)
 		source := flags.String("source", "", "Authorized HTTPS/SSH source or absolute local Git mirror")
