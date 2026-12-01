@@ -10,8 +10,8 @@ import (
 )
 
 // ProviderIssueEvent is the bounded, provider-neutral input accepted from an
-// Issue webhook. Raw payloads remain in the webhook ledger; workers receive
-// only the fields required to triage one user-authored Issue.
+// Issue webhook for triage and repository-policy admission. Admitted webhook
+// payloads are retained in the instance-scoped delivery ledger.
 type ProviderIssueEvent struct {
 	Provider               Provider
 	APIBaseURL             string
@@ -26,8 +26,13 @@ type ProviderIssueEvent struct {
 	Author                 string
 	AuthorType             string
 	Labels                 []string
+	AddedLabel             string // The specific label in a GitHub issues.labeled delivery.
 	Payload                json.RawMessage
 	ReceivedAt             time.Time
+}
+
+func (event ProviderIssueEvent) IsGitHubLabelAddition() bool {
+	return event.Provider == ProviderGitHub && event.Action == "labeled"
 }
 
 func (event ProviderIssueEvent) Valid() bool {

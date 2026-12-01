@@ -270,7 +270,9 @@ func (s *PostgresStore) createAgentTask(ctx context.Context, actor, tenantSlug s
 	}
 	if automaticRevision != "" {
 		var existingTaskID uuid.UUID
-		err = tx.QueryRow(ctx, `SELECT id FROM agent_tasks WHERE tenant_id=$1 AND installation_id=$2 AND repository=$3 AND origin_kind='issue' AND origin_number=$4 AND origin_revision=$5 AND intent='implement' LIMIT 1`, tenantID, installationID, input.Repository, input.OriginNumber, automaticRevision).Scan(&existingTaskID)
+		err = tx.QueryRow(ctx, `SELECT id FROM agent_tasks WHERE tenant_id=$1 AND installation_id=$2 AND repository=$3 AND origin_kind='issue' AND origin_number=$4 AND intent='implement'
+			AND (origin_revision=$5 OR EXISTS (SELECT 1 FROM agent_task_interactions i WHERE i.task_id=agent_tasks.id AND i.label_event_text_revision=$6))
+			LIMIT 1`, tenantID, installationID, input.Repository, input.OriginNumber, automaticRevision, input.OriginRevision).Scan(&existingTaskID)
 		if err == nil {
 			return domain.AgentTask{}, ErrConflict
 		}
@@ -356,14 +358,14 @@ func (s *PostgresStore) ProcessAutomaticAgentTask(ctx context.Context, event dom
 	var policyRevision, maxAttempts, maxExecutionSeconds, maxFeedbackCycles int
 	var enabled bool
 	err = tx.QueryRow(ctx, `SELECT mode,revision,max_attempts,max_execution_seconds,max_feedback_cycles,executor_profile,decision_backend,auto_admission_enabled,auto_admission_label FROM agent_task_policies WHERE tenant_id=$1 AND provider=$2 AND api_base_url=$3 AND repository=$4 FOR UPDATE`, installation.TenantID, installation.Provider, installation.APIBaseURL, event.Repository).Scan(&mode, &policyRevision, &maxAttempts, &maxExecutionSeconds, &maxFeedbackCycles, &profile, &decisionBackend, &enabled, &label)
-	if errors.Is(err, pgx.ErrNoRows) || mode != "manual" || !enabled || !agentTaskLabelMatches(event.Labels, label) {
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return domain.AgentTaskCommandOutcome{}, fmt.Errorf("load automatic agent task policy: %w", err)
+	}
+	if mode != "manual" || !enabled || !agentTaskLabelMatches(event, label) {
 		if err := tx.Commit(ctx); err != nil {
 			return domain.AgentTaskCommandOutcome{}, fmt.Errorf("commit ignored automatic agent task: %w", err)
 		}
 		return domain.AgentTaskCommandOutcome{Reason: "automatic Agent admission is not enabled for this Issue"}, nil
-	}
-	if err != nil {
-		return domain.AgentTaskCommandOutcome{}, fmt.Errorf("load automatic agent task policy: %w", err)
 	}
 	revision := automaticAgentTaskIssueRevision(event)
 	source := identity.IssueSource{RepositoryIdentity: scope, Number: event.IssueNumber, Revision: revision}
@@ -372,10 +374,30 @@ func (s *PostgresStore) ProcessAutomaticAgentTask(ctx context.Context, event dom
 	}
 	interactionID, err := recordIssueAgentTaskInteractionTx(ctx, tx, installation.TenantID, source, event.DeliveryID, "provider-issue:"+strings.TrimSpace(event.Author), "webhook:"+event.DeliveryID, "auto", "automatic label:"+strings.TrimSpace(label))
 	if errors.Is(err, pgx.ErrNoRows) {
-		return domain.AgentTaskCommandOutcome{Duplicate: true}, nil
+		outcome := domain.AgentTaskCommandOutcome{Duplicate: true}
+		if event.IsGitHubLabelAddition() {
+			// Recover the original receipt if the response was lost, within
+			// the same installation and exact signed Issue snapshot.
+			err = tx.QueryRow(ctx, `SELECT i.task_id FROM agent_task_interactions i JOIN agent_tasks t ON t.id=i.task_id
+				WHERE i.provider=$1 AND i.provider_delivery_id=$2 AND i.tenant_id=$3 AND t.installation_id=$4
+				  AND i.issue_revision=$5 AND i.command='auto' AND i.result='accepted'`,
+				event.Provider, providerIssueDeliveryKey(event.APIBaseURL, event.DeliveryID), installation.TenantID, installation.ID, revision).Scan(&outcome.TaskID)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return domain.AgentTaskCommandOutcome{}, fmt.Errorf("load automatic label delivery receipt: %w", err)
+			}
+			outcome.Accepted = outcome.TaskID != nil
+		}
+		return outcome, nil
 	}
 	if err != nil {
 		return domain.AgentTaskCommandOutcome{}, fmt.Errorf("record automatic agent task interaction: %w", err)
+	}
+	if event.IsGitHubLabelAddition() && len(event.Payload) > 0 {
+		if _, err := recordProviderIssueDeliveryTx(ctx, tx, event); errors.Is(err, pgx.ErrNoRows) {
+			return domain.AgentTaskCommandOutcome{Duplicate: true}, nil
+		} else if err != nil {
+			return domain.AgentTaskCommandOutcome{}, fmt.Errorf("record automatic label delivery: %w", err)
+		}
 	}
 	var task domain.AgentTask
 	created := false
@@ -393,7 +415,11 @@ func (s *PostgresStore) ProcessAutomaticAgentTask(ctx context.Context, event dom
 	if err != nil {
 		return domain.AgentTaskCommandOutcome{}, fmt.Errorf("create or load automatic agent task: %w", err)
 	}
-	if _, err := tx.Exec(ctx, `UPDATE agent_task_interactions SET result='accepted',task_id=$2 WHERE id=$1`, interactionID, task.ID); err != nil {
+	var labelEventTextRevision *string
+	if event.IsGitHubLabelAddition() {
+		labelEventTextRevision = &plainRevision
+	}
+	if _, err := tx.Exec(ctx, `UPDATE agent_task_interactions SET result='accepted',task_id=$2,label_event_text_revision=$3 WHERE id=$1`, interactionID, task.ID, labelEventTextRevision); err != nil {
 		return domain.AgentTaskCommandOutcome{}, err
 	}
 	classification := agentdecision.Classify(task, event.Title, event.Body, event.Labels)
@@ -428,9 +454,21 @@ func (s *PostgresStore) ProcessAutomaticAgentTask(ctx context.Context, event dom
 	return domain.AgentTaskCommandOutcome{Accepted: true, TaskID: &task.ID, Reason: "automatic Agent candidate recorded"}, nil
 }
 
-func agentTaskLabelMatches(labels []string, wanted string) bool {
-	for _, label := range labels {
-		if strings.EqualFold(strings.TrimSpace(label), strings.TrimSpace(wanted)) {
+func agentTaskLabelMatches(event domain.ProviderIssueEvent, wanted string) bool {
+	wanted = strings.TrimSpace(wanted)
+	if event.Provider == domain.ProviderGitHub {
+		switch event.Action {
+		case "opened", "edited", "reopened":
+		case "labeled":
+			if !strings.EqualFold(strings.TrimSpace(event.AddedLabel), wanted) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	for _, label := range event.Labels {
+		if strings.EqualFold(strings.TrimSpace(label), wanted) {
 			return true
 		}
 	}

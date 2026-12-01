@@ -212,18 +212,17 @@ func (s *PostgresStore) GetProviderIssueAnalysis(ctx context.Context, actor, ten
 	), 'disabled')`, tenantID, detail.Provider, detail.APIBaseURL, detail.Repository).Scan(&detail.AgentAdmission.PolicyMode); err != nil {
 		return domain.ProviderIssueAnalysisDetail{}, fmt.Errorf("load provider Issue Agent policy: %w", err)
 	}
-	issueRevisions := []string{
-		domain.AgentIssueRevision(detail.Provider, detail.APIBaseURL, detail.Repository, detail.IssueNumber, detail.Title, retainedBody),
-		domain.AgentAutomaticIssueRevision(detail.Provider, detail.APIBaseURL, detail.Repository, detail.IssueNumber, detail.Title, retainedBody, detail.Labels),
-	}
+	textRevision := domain.AgentIssueRevision(detail.Provider, detail.APIBaseURL, detail.Repository, detail.IssueNumber, detail.Title, retainedBody)
+	automaticRevision := domain.AgentAutomaticIssueRevision(detail.Provider, detail.APIBaseURL, detail.Repository, detail.IssueNumber, detail.Title, retainedBody, detail.Labels)
 	taskRows, err := s.pool.Query(ctx, `
 		SELECT id,state FROM agent_tasks
 		WHERE tenant_id=$1 AND installation_id=$2 AND provider=$3 AND api_base_url=$4
 		  AND repository=$5 AND origin_kind='issue' AND origin_number=$6
-		  AND origin_revision=ANY($7::text[]) AND intent='implement'
+		  AND intent='implement' AND (origin_revision IN ($7,$8) OR EXISTS (
+			SELECT 1 FROM agent_task_interactions i WHERE i.task_id=agent_tasks.id AND i.label_event_text_revision=$7))
 		ORDER BY created_at DESC,id DESC LIMIT 2`, tenantID, detail.InstallationID,
 		detail.Provider, detail.APIBaseURL, detail.Repository, detail.IssueNumber,
-		issueRevisions)
+		textRevision, automaticRevision)
 	if err != nil {
 		return domain.ProviderIssueAnalysisDetail{}, fmt.Errorf("load provider Issue Agent task: %w", err)
 	}
@@ -520,22 +519,7 @@ func (s *PostgresStore) EnqueueProviderIssueAnalysis(ctx context.Context, event 
 	if err != nil {
 		return domain.ProviderIssueAnalysisEnqueue{}, err
 	}
-	var deliveryID uuid.UUID
-	// Only Issue deliveries use the instance-qualified key here. Keep the
-	// existing review admission ledger, and recognize old raw Issue receipts
-	// by their recorded instance (or identical payload for skipped events).
-	err = tx.QueryRow(ctx, `
-		INSERT INTO webhook_deliveries (provider, delivery_id, event_name, payload, received_at)
-		SELECT $1,$2,$3,$4::jsonb,$5
-		WHERE NOT EXISTS (
-			SELECT 1 FROM webhook_deliveries d
-			LEFT JOIN provider_issue_analysis_receipts receipt ON receipt.delivery_id=d.id
-			LEFT JOIN provider_issue_analysis_jobs job ON job.id=receipt.job_id
-			WHERE d.provider=$1 AND d.delivery_id=$6 AND d.event_name=$3
-			  AND (job.api_base_url=$7 OR (job.id IS NULL AND d.payload=$4::jsonb))
-		)
-		ON CONFLICT (provider,delivery_id) DO NOTHING
-		RETURNING id`, event.Provider, providerIssueDeliveryKey(event.APIBaseURL, event.DeliveryID), event.EventName, string(event.Payload), event.ReceivedAt, event.DeliveryID, event.APIBaseURL).Scan(&deliveryID)
+	deliveryID, err := recordProviderIssueDeliveryTx(ctx, tx, event)
 	if errors.Is(err, pgx.ErrNoRows) {
 		if err := tx.Commit(ctx); err != nil {
 			return domain.ProviderIssueAnalysisEnqueue{}, fmt.Errorf("commit duplicate provider issue delivery: %w", err)

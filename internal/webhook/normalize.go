@@ -231,12 +231,14 @@ func NormalizeGitHubAgentTaskPullRequestComment(deliveryID string, body []byte) 
 	return domain.AgentTaskFeedbackEvent{Provider: domain.ProviderGitHub, APIBaseURL: githubAPIBaseURL(payload.Repository.CloneURL), DeliveryID: deliveryID, InstallationExternalID: payload.Installation.ID.String(), Repository: payload.Repository.FullName, PullRequestNumber: payload.Issue.Number, CommentExternalID: payload.Comment.ID.String(), ActorExternalID: payload.Comment.User.ID.String(), Instruction: payload.Comment.Body}, true, nil
 }
 
-// NormalizeGitHubIssue accepts user-authored Issue lifecycle events only. Pull
-// requests arrive on a different GitHub event, while bot-authored Issues and
-// Open Review markers are rejected here to prevent analysis loops.
+// NormalizeGitHubIssue accepts lifecycle events for triage and label additions
+// on open, user-authored Issues for automatic Agent admission.
 func NormalizeGitHubIssue(deliveryID string, body []byte, now time.Time) (domain.ProviderIssueEvent, bool, error) {
 	var payload struct {
-		Action       string `json:"action"`
+		Action string `json:"action"`
+		Label  struct {
+			Name string `json:"name"`
+		} `json:"label"`
 		Installation struct {
 			ID json.Number `json:"id"`
 		} `json:"installation"`
@@ -246,6 +248,7 @@ func NormalizeGitHubIssue(deliveryID string, body []byte, now time.Time) (domain
 		} `json:"repository"`
 		Issue struct {
 			Number int    `json:"number"`
+			State  string `json:"state"`
 			Title  string `json:"title"`
 			Body   string `json:"body"`
 			User   struct {
@@ -263,7 +266,16 @@ func NormalizeGitHubIssue(deliveryID string, body []byte, now time.Time) (domain
 	if err := decoder.Decode(&payload); err != nil {
 		return domain.ProviderIssueEvent{}, false, fmt.Errorf("decode GitHub issues payload: %w", err)
 	}
-	if payload.Action != "opened" && payload.Action != "edited" && payload.Action != "reopened" {
+	var addedLabel string
+	switch payload.Action {
+	case "opened", "edited", "reopened":
+	case "labeled":
+		addedLabel = strings.TrimSpace(payload.Label.Name)
+		if payload.Issue.State != "open" || addedLabel == "" ||
+			!strings.EqualFold(payload.Issue.User.Type, "User") || strings.TrimSpace(payload.Issue.User.Login) == "" {
+			return domain.ProviderIssueEvent{}, false, nil
+		}
+	default:
 		return domain.ProviderIssueEvent{}, false, nil
 	}
 	if payload.Issue.PullRequest != nil || strings.EqualFold(payload.Issue.User.Type, "Bot") || openReviewIssueMarker(payload.Issue.Body) {
@@ -285,7 +297,7 @@ func NormalizeGitHubIssue(deliveryID string, body []byte, now time.Time) (domain
 		EventName: "issues", InstallationExternalID: installationID, Repository: payload.Repository.FullName,
 		IssueNumber: payload.Issue.Number, Action: payload.Action, Title: boundedRunes(payload.Issue.Title, 500),
 		Body: boundedRunes(payload.Issue.Body, 30000), Author: boundedRunes(payload.Issue.User.Login, 255), AuthorType: payload.Issue.User.Type,
-		Labels: labels, Payload: append(json.RawMessage(nil), body...), ReceivedAt: now.UTC(),
+		Labels: labels, AddedLabel: addedLabel, Payload: append(json.RawMessage(nil), body...), ReceivedAt: now.UTC(),
 	}, true, nil
 }
 

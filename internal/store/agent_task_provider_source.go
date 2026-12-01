@@ -23,6 +23,25 @@ func providerIssueDeliveryKey(apiBaseURL, deliveryID string) string {
 	return "issue-delivery-sha256:" + hex.EncodeToString(digest[:])
 }
 
+func recordProviderIssueDeliveryTx(ctx context.Context, tx pgx.Tx, event domain.ProviderIssueEvent) (uuid.UUID, error) {
+	var deliveryID uuid.UUID
+	// Recognize old raw Issue receipts by their recorded instance or, for a
+	// skipped event, its identical payload.
+	err := tx.QueryRow(ctx, `
+		INSERT INTO webhook_deliveries (provider, delivery_id, event_name, payload, received_at)
+		SELECT $1,$2,$3,$4::jsonb,$5
+		WHERE NOT EXISTS (
+			SELECT 1 FROM webhook_deliveries d
+			LEFT JOIN provider_issue_analysis_receipts receipt ON receipt.delivery_id=d.id
+			LEFT JOIN provider_issue_analysis_jobs job ON job.id=receipt.job_id
+			WHERE d.provider=$1 AND d.delivery_id=$6 AND d.event_name=$3
+			  AND (job.api_base_url=$7 OR (job.id IS NULL AND d.payload=$4::jsonb))
+		)
+		ON CONFLICT (provider,delivery_id) DO NOTHING
+		RETURNING id`, event.Provider, providerIssueDeliveryKey(event.APIBaseURL, event.DeliveryID), event.EventName, string(event.Payload), event.ReceivedAt, event.DeliveryID, event.APIBaseURL).Scan(&deliveryID)
+	return deliveryID, err
+}
+
 func recordIssueAgentTaskInteractionTx(ctx context.Context, tx pgx.Tx, tenantID uuid.UUID, source identity.IssueSource, deliveryID, actorID, commentID, command, normalized string) (uuid.UUID, error) {
 	var id uuid.UUID
 	// Older ledgers stored raw delivery IDs. A receipt from before this

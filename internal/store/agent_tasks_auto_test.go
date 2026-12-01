@@ -11,13 +11,13 @@ import (
 func TestAutomaticAgentTaskAdmissionRequiresExactLabelAndStableIssueEvidence(t *testing.T) {
 	event := domain.ProviderIssueEvent{
 		Provider: domain.ProviderGitHub, APIBaseURL: "https://api.github.com", DeliveryID: "delivery-1", EventName: "issues",
-		InstallationExternalID: "42", Repository: "RainLib/open-review-platform", IssueNumber: 7,
+		InstallationExternalID: "42", Repository: "RainLib/open-review-platform", IssueNumber: 7, Action: "opened",
 		Title: "Retry state is lost", Body: "Observed behavior and acceptance criteria are present.", Labels: []string{"Team:Backend", "OpenReview:Implement"}, ReceivedAt: time.Now().UTC(),
 	}
-	if !agentTaskLabelMatches(event.Labels, "openreview:implement") {
+	if !agentTaskLabelMatches(event, "openreview:implement") {
 		t.Fatal("exact label matching must be case-insensitive")
 	}
-	if agentTaskLabelMatches(event.Labels, "openreview:other") {
+	if agentTaskLabelMatches(event, "openreview:other") {
 		t.Fatal("a different label must not create an automatic candidate")
 	}
 	first := automaticAgentTaskIssueRevision(event)
@@ -29,6 +29,24 @@ func TestAutomaticAgentTaskAdmissionRequiresExactLabelAndStableIssueEvidence(t *
 	event.Body += " Updated acceptance detail."
 	if changed := automaticAgentTaskIssueRevision(event); changed == first {
 		t.Fatal("a changed Issue body must produce a new candidate revision")
+	}
+}
+
+func TestAutomaticAgentTaskMatchesSpecificAddedLabel(t *testing.T) {
+	const wanted = "Team:Implement"
+	event := domain.ProviderIssueEvent{Provider: domain.ProviderGitHub, Action: "labeled", Labels: []string{"urgent", wanted}}
+	for _, test := range []struct {
+		added string
+		want  bool
+	}{{"urgent", false}, {"team", false}, {"", false}, {"TEAM:IMPLEMENT", true}} {
+		event.AddedLabel = test.added
+		if accepted := agentTaskLabelMatches(event, wanted); accepted != test.want {
+			t.Errorf("added %q: matches=%t want=%t", test.added, accepted, test.want)
+		}
+	}
+	event.AddedLabel, event.Labels = wanted, []string{"urgent"}
+	if agentTaskLabelMatches(event, wanted) {
+		t.Fatal("matching added label missing from Issue snapshot")
 	}
 }
 

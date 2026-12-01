@@ -5641,6 +5641,20 @@ func (s *Server) providerIssue(ctx context.Context, w http.ResponseWriter, norma
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+	if event.IsGitHubLabelAddition() {
+		// A delayed label delivery can carry older Issue text. Only lifecycle
+		// events may replace the retained triage analysis.
+		outcome, ok := s.admitAutomaticAgentTask(ctx, w, event)
+		if !ok {
+			return
+		}
+		if !outcome.Accepted && !outcome.Duplicate {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, outcome)
+		return
+	}
 	outcome, err := s.store.EnqueueProviderIssueAnalysis(ctx, event)
 	if errors.Is(err, store.ErrUnknownInstallation) {
 		w.WriteHeader(http.StatusNoContent)
@@ -5655,24 +5669,34 @@ func (s *Server) providerIssue(ctx context.Context, w http.ResponseWriter, norma
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not enqueue issue analysis"})
 		return
 	}
-	// A repository can opt in to label-driven Agent candidates. This is a
-	// separate, strict gate from Issue triage: it never starts a coding agent,
-	// and absence of the optional capability preserves normal Issue handling.
-	if autoStore, ok := s.store.(agentTaskAutomaticAdmissionStore); ok {
-		if _, err := autoStore.ProcessAutomaticAgentTask(ctx, event); err != nil {
-			if errors.Is(err, store.ErrUnknownInstallation) {
-				w.WriteHeader(http.StatusNoContent)
-				return
-			}
-			slog.Error("automatic Agent candidate admission failed", "provider", event.Provider, "repository", event.Repository, "issue_number", event.IssueNumber, "error", err)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not admit automatic Agent candidate"})
-			return
-		}
+	// A retry can recover an admission failure after triage committed.
+	if _, ok := s.admitAutomaticAgentTask(ctx, w, event); !ok {
+		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"accepted": !outcome.Skipped, "duplicate": outcome.Duplicate, "skipped": outcome.Skipped,
 		"reason": outcome.Reason, "job_id": outcome.Job.ID,
 	})
+}
+
+func (s *Server) admitAutomaticAgentTask(ctx context.Context, w http.ResponseWriter, event domain.ProviderIssueEvent) (domain.AgentTaskCommandOutcome, bool) {
+	autoStore, ok := s.store.(agentTaskAutomaticAdmissionStore)
+	if !ok {
+		return domain.AgentTaskCommandOutcome{}, true
+	}
+	outcome, err := autoStore.ProcessAutomaticAgentTask(ctx, event)
+	switch {
+	case err == nil:
+		return outcome, true
+	case errors.Is(err, store.ErrUnknownInstallation):
+		w.WriteHeader(http.StatusNoContent)
+	case errors.Is(err, store.ErrAmbiguousInstallation):
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "provider installation routing is ambiguous"})
+	default:
+		slog.Error("automatic Agent candidate admission failed", "provider", event.Provider, "repository", event.Repository, "issue_number", event.IssueNumber, "error", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not admit automatic Agent candidate"})
+	}
+	return domain.AgentTaskCommandOutcome{}, false
 }
 
 func (s *Server) providerComment(ctx context.Context, w http.ResponseWriter, normalize commentNormalizer, deliveryID string, body []byte) {
