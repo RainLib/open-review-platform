@@ -105,7 +105,11 @@ func (s *PostgresStore) DeliverWorkPlanItem(ctx context.Context, id uuid.UUID, g
 	if err != nil {
 		return err
 	}
-	repo, err := resolveWorkPlanRepoTx(ctx, tx, d.TenantID, d.Node, true)
+	routeNode := d.Node
+	if routeNode.Handling == "triage" && d.automationAllowed() {
+		routeNode.Handling = "automation"
+	}
+	repo, err := resolveWorkPlanRepoTx(ctx, tx, d.TenantID, routeNode, true)
 	if err != nil {
 		if errors.Is(err, ErrForbidden) || errors.Is(err, ErrNotFound) || errors.Is(err, ErrConflict) || errors.Is(err, ErrAgentTaskDisabled) {
 			return mark("repository_unavailable")

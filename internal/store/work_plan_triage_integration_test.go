@@ -32,9 +32,6 @@ func TestWorkPlanTriageReturnRetryAndAdmission(t *testing.T) {
 	exec(`INSERT INTO provider_installations(id,tenant_id,provider,external_id,repository_scope,api_base_url,credential_ref,verification_state) VALUES($1,$2,'github','fixture','team/repo','https://api.github.com','fixture','verified')`, install, tenant)
 	exec(`INSERT INTO provider_repository_inventory(installation_id,external_id,name) VALUES($1,'repo','team/repo')`, install)
 	workflow := domain.AgentWorkflowPolicy{Enabled: true, RequireCriterionEvidence: true, MaxRepairCycles: 1, MaxTaskAttempts: 2, RequiredChecks: []string{"CI"}}
-	if _, err = s.SaveAgentTaskPolicy(ctx, "owner", "triage-test", domain.AgentTaskPolicyInput{Provider: domain.ProviderGitHub, APIBaseURL: "https://api.github.com", Repository: "team/repo", Mode: "manual", DecisionBackend: "deterministic", Workflow: &workflow, MaxFeedbackCycles: 1}); err != nil {
-		t.Fatal(err)
-	}
 	node := domain.WorkPlanItemInput{Key: "item", Handling: "triage", AssigneeID: "123", InstallationID: install, Repository: "team/repo", Title: "Deliver item", Description: "Complete deliverable", Scope: "Implementation and tests", AcceptanceCriteria: []string{"Evidence is reviewed"}}
 	draft, err := s.CreateWorkPlan(ctx, "owner", "triage-test", domain.WorkPlanDraft{IdempotencyKey: uuid.New(), Title: "Triage", Requirement: "Complete item", Concurrency: 1, Items: []domain.WorkPlanItemInput{node}})
 	if err != nil {
@@ -52,6 +49,13 @@ func TestWorkPlanTriageReturnRetryAndAdmission(t *testing.T) {
 		return "11", "https://github.com/team/repo/issues/11", nil
 	}
 	if err = s.DeliverWorkPlanItem(ctx, id, 1, writer); err != nil {
+		t.Fatal(err)
+	}
+	unconfigured := domain.WorkPlanDecision{RequestID: uuid.New(), Revision: 0, PlanSHA: plan.PlanSHA, Handling: "automation"}
+	if err = s.DecideWorkPlanItem(ctx, "owner", "triage-test", plan.ID, id, unconfigured); !errors.Is(err, ErrAgentTaskDisabled) {
+		t.Fatalf("automation must require a coding policy after publication: %v", err)
+	}
+	if _, err = s.SaveAgentTaskPolicy(ctx, "owner", "triage-test", domain.AgentTaskPolicyInput{Provider: domain.ProviderGitHub, APIBaseURL: "https://api.github.com", Repository: "team/repo", Mode: "manual", DecisionBackend: "deterministic", Workflow: &workflow, MaxFeedbackCycles: 1}); err != nil {
 		t.Fatal(err)
 	}
 	if err = s.scheduleWorkPlanAdmissions(ctx); err != nil {

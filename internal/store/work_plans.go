@@ -68,6 +68,7 @@ func (s *PostgresStore) DecideWorkPlanItem(ctx context.Context, actor, slug stri
 		return ErrConflict
 	}
 	if in.Handling == "automation" {
+		node.Handling = in.Handling
 		if _, err = resolveWorkPlanRepoTx(ctx, tx, tenant, node, true); err != nil {
 			return err
 		}
@@ -147,8 +148,8 @@ func resolveWorkPlanRepoTx(ctx context.Context, tx pgx.Tx, tenant uuid.UUID, inp
 		if routes != 1 {
 			return r, ErrConflict
 		}
-		if input.HumanHandled() {
-			// Human delivery only needs an authorized, unambiguous Issue route.
+		if input.HumanHandled() || input.Handling == "triage" {
+			// Publishing an undecided Issue only needs an authorized, unambiguous Issue route.
 			return r, nil
 		}
 		var mode string

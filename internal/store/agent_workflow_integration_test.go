@@ -424,6 +424,10 @@ func agentWorkflowClosureFixture(t *testing.T, origin string, provider domain.Pr
 		if got := acceptance("owner"); got.State != "accepted" || got.DecidedBy != "agent:low-risk-merge" {
 			t.Fatalf("merged acceptance: %+v", got)
 		}
+		view, err := s.GetAgentTask(ctx, "reviewer", slug, task.ID)
+		if err != nil || view.Merge == nil || view.Merge.State != "merged" || view.Merge.HeadSHA != source || view.Merge.ProviderSHA != providerCommit || view.Merge.ReviewRunID != runID {
+			t.Fatalf("reviewer cannot see the current revision's provider receipt: %+v %v", view.Merge, err)
+		}
 		return
 	}
 	decision := domain.AgentTaskAcceptanceInput{Revision: a.Revision, HeadSHA: a.HeadSHA, Decision: "accepted", Evidence: []string{"Retry test passed", "Failure visible in regression fixture"}, Reason: "Every criterion verified at this commit"}
