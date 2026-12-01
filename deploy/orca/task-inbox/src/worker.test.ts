@@ -61,7 +61,15 @@ function fixture(id = 101) {
         if (args[0] === 'status') result = { runtime: { state: 'ready', reachable: true } }
         else if (args[0] === 'project') result = { setups: [{ displayName: 'Admin only', path: '/other/repository', hostId: 'local' }] }
         else if (args[1] === 'ps') result = { worktrees: [{ name: 'Other work', agents: [{ kind: 'codex', state: 'running' }] }] }
-        else if (args[0] === 'reference') {
+        else if (args[0] === 'agent') {
+          assert.deepEqual(args.slice(0, 3), ['agent', 'list', '--worktree'])
+          const tree = trees.find((t) => 'identity:' + identity(t.name) === args[3])!
+          result = {
+            hostScope: { hostIds: [tree.hostId] }, truncated: false,
+            agents: [{ agent: 'codex', state: 'blocked', hostId: tree.hostId, worktreeId: tree.id,
+              lastAssistantMessage: 'private question', orcaSessionId: 'private-address' }]
+          }
+        } else if (args[0] === 'reference') {
           const url = args[2], p = url.startsWith('https://github.com/') ? 'github' : 'gitlab'
           const n = Number(url.split('/').pop())
           assert.ok(url === urls(p, n) || (p === 'gitlab' && url === urls(p, n).replace('/-/issues/', '/-/work_items/')))
@@ -98,6 +106,34 @@ function choices(result: Lookup) {
   assert.ok(result.status === 'ready')
   return result.worktrees
 }
+
+test('reads only the selected assigned workspace and returns native session states without messages or addresses', async () => {
+  const f = fixture()
+  const inbox = await f.inbox.refresh(options)
+  const tree = choices(await f.inbox.lookup(inbox.sources[0].issues[0].key))[0]
+  assert.ok(!f.calls.some((call) => call[1] === 'agent'))
+  assert.deepEqual(await f.inbox.sessions('unknown'), { status: 'stale' })
+  assert.deepEqual(await f.inbox.sessions(tree.key), {
+    status: 'ready', sessions: [{ agent: 'codex', state: 'blocked' }], truncated: false
+  })
+  assert.deepEqual(f.calls.filter((call) => call[1] === 'agent'), [
+    ['orca', 'agent', 'list', '--worktree', 'identity:' + identity('code'), '--environment', 'env-pilot', '--json']
+  ])
+  f.state.edit = (args, reply) => {
+    if (args[1] === 'agent') {
+      const agents = object(object(reply).result).agents as unknown[]
+      object(agents[0]).worktreeId = trees[1].id
+    }
+    return reply
+  }
+  assert.deepEqual(await f.inbox.sessions(tree.key), { status: 'stale' })
+  f.state.edit = (args, reply) => {
+    if (args[1] === 'agent') f.state.id = 202
+    return reply
+  }
+  assert.deepEqual(await f.inbox.sessions(tree.key), { status: 'stale' })
+  assert.ok(!f.calls.some((call) => call[2] === 'activate'))
+})
 
 test('two local accounts see only their own validated open issues, with zero background reference or overview requests', async () => {
   for (const id of [101, 202]) {

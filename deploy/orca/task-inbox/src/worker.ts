@@ -38,6 +38,8 @@ export function activateWith(orca: OrcaWorkerApi, run: RunCLI): void {
     panels.get(panelKey(panel))?.lookup(handle(input, 'issue'), signal) ?? { status: 'stale' as const })
   orca.panels.handle('inbox.open', (input, { panel, signal }) =>
     panels.get(panelKey(panel))?.open(handle(input, 'choice'), signal) ?? { status: 'stale' as const })
+  orca.panels.handle('inbox.sessions', (input, { panel, signal }) =>
+    panels.get(panelKey(panel))?.sessions(handle(input, 'choice'), signal) ?? { status: 'stale' as const })
   orca.panels.handle('inbox.overview', (input, { panel, signal }) => {
     const inbox = panels.get(panelKey(panel))
     if (!inbox) throw new Error('Refresh the inbox')

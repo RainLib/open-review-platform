@@ -1,5 +1,5 @@
 import { atom, Badge, Button, Card, Collapsible, Heading, Input, Link, plugin, read, Row, Separator, set, Stack, Text, type PanelContext } from 'orca'
-import type { CloudView, Inbox, InboxOptions, Lookup, OpenResult, PersonalSource, WorktreeChoice } from './protocol'
+import type { CloudView, Inbox, InboxOptions, Lookup, OpenResult, PersonalSource, SessionResult, WorktreeChoice } from './protocol'
 
 const github = atom('github-host', 'github.com', { persist: 'plugin' })
 const gitlab = atom('gitlab-host', 'gitlab.com', { persist: 'plugin' })
@@ -8,7 +8,13 @@ const inbox = atom<{ data: Inbox; settings: string } | null>(null)
 const loading = atom(false)
 const error = atom(false)
 const expired = atom(false)
-type Detail = { issue: string; result?: Lookup; opening?: boolean; receipt?: { tree: WorktreeChoice; status: OpenResult['status'] } }
+type Detail = {
+  issue: string
+  result?: Lookup
+  sessions?: { choice: string; result?: SessionResult }
+  opening?: boolean
+  receipt?: { tree: WorktreeChoice; status: OpenResult['status'] }
+}
 const detail = atom<Detail | null>(null)
 const overview = atom<CloudView | 'loading' | 'unavailable' | null>(null)
 let inboxRequest: AbortController | undefined
@@ -67,6 +73,23 @@ async function lookup(snapshot: string, issue: string) {
   }
 }
 
+async function inspectSessions(snapshot: string, issue: string, choice: string) {
+  const selected = read(detail)
+  if (snapshot !== displayed()?.key || selected?.issue !== issue || selected.opening || selected.receipt ||
+      selected.result?.status !== 'ready' || !selected.result.worktrees.some((tree) => tree.key === choice)) return
+  detailRequest?.abort()
+  const request = detailRequest = new AbortController()
+  set(detail, { ...selected, sessions: { choice } })
+  try {
+    const result = await plugin.request('inbox.sessions', { choice }, { signal: request.signal, timeoutMs: 90000 })
+    if (request.signal.aborted) return
+    if (result.status === 'stale') expireView()
+    else set(detail, { ...selected, sessions: { choice, result } })
+  } catch {
+    if (!request.signal.aborted) set(detail, { ...selected, sessions: { choice, result: { status: 'unavailable' } } })
+  }
+}
+
 async function open(snapshot: string, issue: string, tree: WorktreeChoice) {
   const selected = read(detail)
   if (snapshot !== displayed()?.key || selected?.issue !== issue || selected.opening || selected.receipt ||
@@ -111,7 +134,7 @@ export function setup(ctx: PanelContext): () => void {
   void refresh()
   const timer = setInterval(() => {
     const selected = read(detail)
-    const waiting = selected && (selected.opening || (!selected.result && !selected.receipt))
+    const waiting = selected && (selected.opening || (!selected.result && !selected.receipt) || (selected.sessions && !selected.sessions.result))
     if (read(ctx.visible) && !read(loading) && !waiting && read(overview) !== 'loading') void refresh()
   }, 60000)
   return () => {
@@ -132,10 +155,28 @@ const receiptText: Record<OpenResult['status'], string> = {
   unavailable: '无法验证当前指派或访问该环境的工作树，请检查个人登录和 Orca 连接。'
 }
 
+const sessionLabel = { waiting: '等待人工', blocked: '需要人工处理', working: '执行中', done: '已结束' }
+
+function SessionStatus(result?: SessionResult) {
+  if (!result) return <Text muted>正在读取会话状态…</Text>
+  if (result.status !== 'ready') return <Text muted>暂时无法确认会话状态。</Text>
+  return <Stack gap="xs">
+    {result.sessions.map((s, i) => <Row key={i}>
+      <Text>{s.agent}</Text><Badge>{sessionLabel[s.state]}</Badge>
+    </Row>)}
+    {!result.sessions.length && !result.truncated ? <Text muted>当前工作树没有可见的 Agent 会话。</Text> : null}
+    {result.truncated ? <Text muted>仅显示 Orca 已返回的会话。</Text> : null}
+    {result.sessions.some((s) => s.state === 'waiting' || s.state === 'blocked') ?
+      <Text muted>打开此工作树，在原会话查看问题并处理。</Text> : null}
+  </Stack>
+}
+
 function Worktrees(snapshot: string, selected: Detail) {
   if (selected.receipt) return <Stack gap="xs">
     <Text>{selected.receipt.tree.repo + ' / ' + selected.receipt.tree.name}</Text>
     <Text>{receiptText[selected.receipt.status]}</Text>
+    {displayed()?.environment !== 'local' && ['accepted', 'no-window', 'window-unavailable', 'unconfirmed'].includes(selected.receipt.status) ?
+      <Text muted>在桌面的 Remote Orca Servers 选择已配对环境，再进入上面的工作树和原会话。</Text> : null}
   </Stack>
   const result = selected.result
   if (!result) return <Text muted>正在核对当前指派并查询工作树…</Text>
@@ -147,7 +188,11 @@ function Worktrees(snapshot: string, selected: Detail) {
     {result.worktrees.map((tree) => <Stack key={tree.key} gap="xs">
       <Text>{tree.repo + ' / ' + tree.name}</Text>
       <Text muted size="xs">{tree.host + ' · ' + tree.path}</Text>
-      <Button disabled={selected.opening} onPress={() => open(snapshot, selected.issue, tree)}>{'打开 ' + tree.name}</Button>
+      <Row>
+        <Button disabled={selected.opening} onPress={() => open(snapshot, selected.issue, tree)}>{'打开 ' + tree.name}</Button>
+        <Button variant="outline" size="sm" disabled={selected.opening} onPress={() => inspectSessions(snapshot, selected.issue, tree.key)}>{'查看 ' + tree.name + ' 会话'}</Button>
+      </Row>
+      {selected.sessions?.choice === tree.key ? SessionStatus(selected.sessions.result) : null}
     </Stack>)}
     {selected.opening ? <Text muted>正在核对关联并请求打开…</Text> : null}
   </Stack>

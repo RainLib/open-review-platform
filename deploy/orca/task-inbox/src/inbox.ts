@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import type { RunCLI } from './cli.ts'
-import { activateTree, checkRoute, findTrees, resolveRoute, treeAddress, type NativeTree, type Route } from './native.ts'
+import { activateTree, checkRoute, findTrees, resolveRoute, treeAddress, treeSessions, type NativeTree, type Route } from './native.ts'
 import { cloudView } from './overview.ts'
-import type { Inbox, InboxOptions, Lookup, OpenResult } from './protocol'
+import type { Inbox, InboxOptions, Lookup, OpenResult, SessionResult } from './protocol'
 import { personal, StaleSelection, whileAssigned, type AssignedIssue } from './snapshot.ts'
 
 type Selection = { issue: AssignedIssue; choices: Map<string, NativeTree> }
@@ -77,6 +77,35 @@ export class EmployeeInbox {
     }
   }
 
+  private async verifyReference(route: Route, issue: AssignedIssue, tree: NativeTree, selector: string) {
+    const found = await findTrees(this.run, route, issue, selector)
+    if (found.truncated || found.trees.length !== 1 || found.trees[0].id !== tree.id || found.trees[0].host !== tree.host) throw new StaleSelection()
+  }
+
+  async sessions(key: string, signal?: AbortSignal): Promise<SessionResult> {
+    const state = this.snapshot
+    const selection = state?.selection
+    const tree = selection?.choices.get(key)
+    const route = state?.route
+    if (!state || !selection || !tree || !route) return { status: 'stale' }
+    try {
+      const result = await whileAssigned(this.run, selection.issue, async () => {
+        this.current(state, selection, signal)
+        await checkRoute(this.run, route)
+        const address = await treeAddress(this.run, route, selection.issue, tree)
+        const result = await treeSessions(this.run, route, tree, address.selector)
+        await this.verifyReference(route, selection.issue, tree, address.selector)
+        return result
+      })
+      await checkRoute(this.run, route)
+      this.current(state, selection, signal)
+      if (selection.choices.get(key) !== tree) throw new StaleSelection()
+      return { status: 'ready', ...result }
+    } catch (error) {
+      return failure(error)
+    }
+  }
+
   async open(key: string, signal?: AbortSignal): Promise<OpenResult> {
     const state = this.snapshot
     const selection = state?.selection
@@ -89,8 +118,7 @@ export class EmployeeInbox {
         this.current(state, selection, signal)
         await checkRoute(this.run, route)
         const address = await treeAddress(this.run, route, selection.issue, tree)
-        const found = await findTrees(this.run, route, selection.issue, address.selector)
-        if (found.truncated || found.trees.length !== 1 || found.trees[0].id !== tree.id || found.trees[0].host !== tree.host) throw new StaleSelection()
+        await this.verifyReference(route, selection.issue, tree, address.selector)
         return address
       })
       await checkRoute(this.run, route)

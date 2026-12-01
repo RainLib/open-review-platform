@@ -1,5 +1,5 @@
 import { exactText, label, object, type RunCLI } from './cli.ts'
-import type { OpenResult } from './protocol'
+import type { OpenResult, WorktreeSession } from './protocol'
 import { StaleSelection, type AssignedIssue } from './snapshot.ts'
 
 export type Route = { setting: string; id: string; revision: number | null; runtimeId: string }
@@ -118,6 +118,24 @@ export async function treeAddress(run: RunCLI, route: Route, issue: AssignedIssu
     if (!exactText(identity.key, 8192) || identity.executionHostId !== chosen.host || selector !== 'identity:' + identity.key) return unavailable()
   } else if (selector !== byId) return unavailable()
   return { selector, repoId: tree.repoId }
+}
+
+export async function treeSessions(run: RunCLI, route: Route, tree: NativeTree, selector: string) {
+  const result = await nativeResult(run, route, ['agent', 'list', '--worktree', selector])
+  const scope = object(result.hostScope)
+  if (!Array.isArray(scope.hostIds) || !scope.hostIds.includes(tree.host) ||
+      !Array.isArray(result.agents) || typeof result.truncated !== 'boolean') return unavailable()
+  const sessions: WorktreeSession[] = []
+  for (const entry of result.agents) {
+    const row = object(entry)
+    if (row.worktreeId !== tree.id || row.hostId !== tree.host) throw new StaleSelection()
+    if (!exactText(row.agent, 128) || (row.state !== 'working' && row.state !== 'waiting' &&
+        row.state !== 'blocked' && row.state !== 'done')) return unavailable()
+    // Agent list may include the last message and session address. The personal
+    // inbox displays only the native state; the conversation stays in Orca.
+    sessions.push({ agent: row.agent, state: row.state })
+  }
+  return { sessions, truncated: result.truncated }
 }
 
 export async function activateTree(run: RunCLI, route: Route, tree: NativeTree, address: { selector: string; repoId: string }): Promise<OpenResult> {

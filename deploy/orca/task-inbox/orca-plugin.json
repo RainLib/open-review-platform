@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "openreview-task-inbox",
   "name": "Open Review · 我的任务",
-  "version": "0.1.0",
-  "description": "Find and open Orca worktrees linked to your assigned GitHub and GitLab issues.",
+  "version": "0.2.0",
+  "description": "Find the Orca worktrees for your assigned issues and see which agent sessions need your input.",
   "engines": {
     "orca": ">=1.4.278"
   },

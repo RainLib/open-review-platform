@@ -46,6 +46,28 @@ test('selects an issue, shows all its matches, opens only the chosen one, and fe
   } finally { await screen.unmount() }
 })
 
+test('shows the waiting cloud session on demand and keeps intervention in the original workspace', async () => {
+  const screen = await mount(panel, { host: mockHost({ requests: {
+    'inbox.refresh': () => ({ ...sample, environment: 'Pilot' }), 'inbox.dismiss': () => null,
+    'inbox.lookup': () => matches,
+    'inbox.sessions': (input) => {
+      assert.equal(input.choice, 'choice-code')
+      return { status: 'ready', sessions: [{ agent: 'codex', state: 'waiting' }], truncated: false }
+    },
+    'inbox.open': () => ({ status: 'accepted' })
+  } }) })
+  try {
+    await screen.press({ text: '查看关联工作树' })
+    assert.equal(screen.find({ text: '等待人工' }), null)
+    await screen.press({ text: '查看 code 会话' })
+    assert.ok(screen.find({ text: '等待人工' }))
+    assert.ok(screen.find({ text: '打开此工作树，在原会话查看问题并处理。' }))
+    await screen.press({ text: '打开 code' })
+    assert.ok(screen.find({ text: '在桌面的 Remote Orca Servers 选择已配对环境，再进入上面的工作树和原会话。' }))
+    assert.deepEqual(screen.errors, [])
+  } finally { await screen.unmount() }
+})
+
 test('distinguishes a complete empty lookup, truncated results, failed access and an expired assignment', async () => {
   let result: Lookup = { status: 'ready', truncated: false, worktrees: [] }
   const host = mockHost({ requests: {

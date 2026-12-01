@@ -40,12 +40,17 @@ export type Lookup =
   | { status: 'ready'; worktrees: WorktreeChoice[]; truncated: boolean }
   | { status: 'stale' | 'unavailable' }
 export type OpenResult = { status: 'requested' | 'accepted' | 'no-window' | 'window-unavailable' | 'unconfirmed' | 'stale' | 'unavailable' }
+export type WorktreeSession = { agent: string; state: 'working' | 'waiting' | 'blocked' | 'done' }
+export type SessionResult =
+  | { status: 'ready'; sessions: WorktreeSession[]; truncated: boolean }
+  | { status: 'stale' | 'unavailable' }
 
 declare module 'orca' {
   interface PluginRequests {
     'inbox.refresh': { input: InboxOptions; output: Inbox }
     'inbox.dismiss': { input: { snapshot: string }; output: null }
     'inbox.lookup': { input: { issue: string }; output: Lookup }
+    'inbox.sessions': { input: { choice: string }; output: SessionResult }
     'inbox.open': { input: { choice: string }; output: OpenResult }
     'inbox.overview': { input: { snapshot: string }; output: CloudView }
   }
