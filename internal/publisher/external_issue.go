@@ -25,14 +25,19 @@ type ExternalIssueResult struct {
 }
 
 type providerExternalIssue struct {
-	ID          int64  `json:"id"`
-	Number      int64  `json:"number"`
-	IID         int64  `json:"iid"`
-	HTMLURL     string `json:"html_url"`
-	WebURL      string `json:"web_url"`
-	Title       string `json:"title"`
-	Body        string `json:"body"`
-	Description string `json:"description"`
+	ID          int64     `json:"id"`
+	Number      int64     `json:"number"`
+	IID         int64     `json:"iid"`
+	HTMLURL     string    `json:"html_url"`
+	WebURL      string    `json:"web_url"`
+	Title       string    `json:"title"`
+	Body        string    `json:"body"`
+	Description string    `json:"description"`
+	State       string    `json:"state"`
+	PullRequest *struct{} `json:"pull_request"`
+	Assignees   []struct {
+		ID int64 `json:"id"`
+	} `json:"assignees"`
 }
 
 func (p *HTTPPublisher) PublishExternalIssue(ctx context.Context, publication domain.ExternalIssuePublication) (ExternalIssueResult, error) {
@@ -108,6 +113,9 @@ func (p *HTTPPublisher) CloseExternalIssue(ctx context.Context, publication doma
 func (p *HTTPPublisher) publishGitHubExternalIssue(ctx context.Context, publication domain.ExternalIssuePublication, token string) (ExternalIssueResult, error) {
 	base := githubAPIBase(publication.APIBaseURL)
 	endpoint := fmt.Sprintf("%s/repos/%s/issues", base, publication.Repository)
+	if publication.RequiredAssigneeID > 0 && publication.ExternalID != "" {
+		return p.readAssignedWorkPlanIssue(ctx, endpoint, token, publication)
+	}
 	issues, err := p.githubExternalIssues(ctx, endpoint+"?state=all", token)
 	if err != nil {
 		return ExternalIssueResult{}, fmt.Errorf("list GitHub external issues: %w", err)
@@ -119,14 +127,29 @@ func (p *HTTPPublisher) publishGitHubExternalIssue(ctx context.Context, publicat
 	if len(publication.Labels) > 0 {
 		payload["labels"] = publication.Labels
 	}
-	if assignee := strings.TrimSpace(publication.AssigneeExternalID); assignee != "" {
+	assignee := strings.TrimSpace(publication.AssigneeExternalID)
+	if id := publication.RequiredAssigneeID; id > 0 {
+		var user struct {
+			ID    int64  `json:"id"`
+			Login string `json:"login"`
+			Type  string `json:"type"`
+		}
+		if err := p.requestJSON(ctx, http.MethodGet, fmt.Sprintf("%s/user/%d", base, id), token, nil, &user); err != nil {
+			return ExternalIssueResult{}, fmt.Errorf("resolve approved GitHub assignee: %w", err)
+		}
+		if user.ID != id || user.Type != "User" || strings.TrimSpace(user.Login) == "" {
+			return ExternalIssueResult{}, domain.ErrWorkPlanAssigneeUnconfirmed
+		}
+		assignee = user.Login
+	}
+	if assignee != "" {
 		payload["assignees"] = []string{assignee}
 	}
 	var created providerExternalIssue
 	if err := p.requestJSON(ctx, http.MethodPost, endpoint, token, payload, &created); err != nil {
 		return ExternalIssueResult{}, fmt.Errorf("create GitHub external issue: %w", err)
 	}
-	return externalIssueResult(created, "github")
+	return publicationIssueResult(created, publication, domain.ProviderGitHub)
 }
 
 func (p *HTTPPublisher) publishGitLabExternalIssue(ctx context.Context, publication domain.ExternalIssuePublication, token string) (ExternalIssueResult, error) {
@@ -135,6 +158,9 @@ func (p *HTTPPublisher) publishGitLabExternalIssue(ctx context.Context, publicat
 		base = "https://gitlab.com/api/v4"
 	}
 	endpoint := fmt.Sprintf("%s/projects/%s/issues", base, url.PathEscape(publication.Repository))
+	if publication.RequiredAssigneeID > 0 && publication.ExternalID != "" {
+		return p.readAssignedWorkPlanIssue(ctx, endpoint, token, publication)
+	}
 	issues, err := p.gitLabExternalIssues(ctx, endpoint+"?state=all", token)
 	if err != nil {
 		return ExternalIssueResult{}, fmt.Errorf("list GitLab external issues: %w", err)
@@ -149,14 +175,32 @@ func (p *HTTPPublisher) publishGitLabExternalIssue(ctx context.Context, publicat
 	// GitLab accepts numeric assignee IDs. A cross-provider policy may carry a
 	// GitHub login instead, so omit a non-numeric value instead of turning a
 	// valid repository publication into an endlessly retried configuration bug.
-	if assigneeID, err := strconv.ParseInt(strings.TrimSpace(publication.AssigneeExternalID), 10, 64); err == nil && assigneeID > 0 {
+	assigneeID, _ := strconv.ParseInt(strings.TrimSpace(publication.AssigneeExternalID), 10, 64)
+	if publication.RequiredAssigneeID > 0 {
+		assigneeID = publication.RequiredAssigneeID
+	}
+	if assigneeID > 0 {
 		payload["assignee_ids"] = []int64{assigneeID}
 	}
 	var created providerExternalIssue
 	if err := p.requestJSON(ctx, http.MethodPost, endpoint, token, payload, &created); err != nil {
 		return ExternalIssueResult{}, fmt.Errorf("create GitLab external issue: %w", err)
 	}
-	return externalIssueResult(created, "gitlab")
+	return publicationIssueResult(created, publication, domain.ProviderGitLab)
+}
+
+// A previous create can succeed while the provider drops its assignee.
+// Re-read that exact receipt. An absent or changed Issue cannot authorize another POST.
+func (p *HTTPPublisher) readAssignedWorkPlanIssue(ctx context.Context, endpoint, token string, publication domain.ExternalIssuePublication) (ExternalIssueResult, error) {
+	var issue providerExternalIssue
+	if err := p.requestJSON(ctx, http.MethodGet, endpoint+"/"+url.PathEscape(publication.ExternalID), token, nil, &issue); err != nil {
+		return ExternalIssueResult{}, fmt.Errorf("read recorded work plan Issue: %w", err)
+	}
+	result, found, err := recoverExternalIssue([]providerExternalIssue{issue}, publication, publication.Provider)
+	if !found || result.ExternalID != publication.ExternalID || result.ExternalURL != publication.ExternalURL {
+		return ExternalIssueResult{}, fmt.Errorf("recorded work plan Issue no longer matches its receipt")
+	}
+	return result, err
 }
 
 func (p *HTTPPublisher) githubExternalIssues(ctx context.Context, endpoint, token string) ([]providerExternalIssue, error) {
@@ -213,8 +257,27 @@ func recoverExternalIssue(issues []providerExternalIssue, p domain.ExternalIssue
 	if matched == nil {
 		return ExternalIssueResult{}, false, nil
 	}
-	result, err := externalIssueResult(*matched, string(provider))
+	result, err := publicationIssueResult(*matched, p, provider)
 	return result, true, err
+}
+
+func publicationIssueResult(issue providerExternalIssue, p domain.ExternalIssuePublication, provider domain.Provider) (ExternalIssueResult, error) {
+	result, err := externalIssueResult(issue, string(provider))
+	if err != nil || p.RequiredAssigneeID == 0 {
+		return result, err
+	}
+	if issue.PullRequest != nil || (provider == domain.ProviderGitHub && issue.Number <= 0) || (provider == domain.ProviderGitLab && issue.IID <= 0) {
+		return ExternalIssueResult{}, fmt.Errorf("expected a native provider Issue")
+	}
+	open := provider == domain.ProviderGitHub && issue.State == "open" || provider == domain.ProviderGitLab && issue.State == "opened"
+	if open {
+		for _, user := range issue.Assignees {
+			if user.ID == p.RequiredAssigneeID {
+				return result, nil
+			}
+		}
+	}
+	return result, domain.ErrWorkPlanAssigneeUnconfirmed
 }
 
 func externalIssueResult(issue providerExternalIssue, provider string) (ExternalIssueResult, error) {

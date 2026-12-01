@@ -15,16 +15,16 @@ import (
 )
 
 type workPlanDelivery struct {
-	ID, PlanID, TenantID              uuid.UUID
-	Node                              domain.WorkPlanItemInput
-	Provider                          domain.Provider
-	APIBase, Actor, Slug, IssueState  string
-	RequestedBy, ProviderRepositoryID string
-	ParentIssueURL                    string
-	Number                            int
-	Generation                        int
-	AgentTaskID                       *uuid.UUID
-	AdmittedAt                        *time.Time
+	ID, PlanID, TenantID                uuid.UUID
+	Node                                domain.WorkPlanItemInput
+	Provider                            domain.Provider
+	APIBase, Actor, Slug, IssueState    string
+	RequestedBy, ProviderRepositoryID   string
+	ParentIssueURL, IssueURL, ErrorCode string
+	Number                              int
+	Generation                          int
+	AgentTaskID                         *uuid.UUID
+	AdmittedAt                          *time.Time
 }
 
 // The item lock serializes broker redeliveries and operator retries. A fresh
@@ -33,11 +33,11 @@ type workPlanDelivery struct {
 func loadWorkPlanDeliveryTx(ctx context.Context, tx pgx.Tx, id uuid.UUID) (workPlanDelivery, error) {
 	var d workPlanDelivery
 	err := tx.QueryRow(ctx, `SELECT i.id,i.plan_id,p.tenant_id,i.node,i.provider,i.api_base_url,i.provider_repository_id,
-		COALESCE(NULLIF(i.dispatch_by,''),p.approved_by),p.requested_by,t.slug,i.issue_state,COALESCE(i.issue_number,0),i.generation,i.agent_task_id,i.admitted_at,COALESCE(a.source->>'issue_url','')
+		COALESCE(NULLIF(i.dispatch_by,''),p.approved_by),p.requested_by,t.slug,i.issue_state,COALESCE(i.issue_number,0),i.issue_url,i.error_code,i.generation,i.agent_task_id,i.admitted_at,COALESCE(a.source->>'issue_url','')
 		FROM work_plan_items i JOIN work_plans p ON p.id=i.plan_id JOIN tenants t ON t.id=p.tenant_id
 		LEFT JOIN work_plan_aggregates a ON a.plan_id=p.id
 		WHERE i.id=$1 AND p.state='approved' AND NOT (p.draft ? 'aggregate') FOR UPDATE OF i`, id).
-		Scan(&d.ID, &d.PlanID, &d.TenantID, &d.Node, &d.Provider, &d.APIBase, &d.ProviderRepositoryID, &d.Actor, &d.RequestedBy, &d.Slug, &d.IssueState, &d.Number, &d.Generation, &d.AgentTaskID, &d.AdmittedAt, &d.ParentIssueURL)
+		Scan(&d.ID, &d.PlanID, &d.TenantID, &d.Node, &d.Provider, &d.APIBase, &d.ProviderRepositoryID, &d.Actor, &d.RequestedBy, &d.Slug, &d.IssueState, &d.Number, &d.IssueURL, &d.ErrorCode, &d.Generation, &d.AgentTaskID, &d.AdmittedAt, &d.ParentIssueURL)
 	return d, err
 }
 
@@ -107,18 +107,30 @@ func (s *PostgresStore) DeliverWorkPlanItem(ctx context.Context, id uuid.UUID, g
 	if repo.Provider != d.Provider || repo.APIBase != d.APIBase || repo.RepositoryID != d.ProviderRepositoryID {
 		return mark("repository_changed")
 	}
-	if d.Number == 0 {
+	assigneeID, err := d.Node.ProviderAssigneeID()
+	if err != nil {
+		return err
+	}
+	if d.Number == 0 || assigneeID != 0 {
 		publication := domain.ExternalIssuePublication{
 			ExternalIssueReceipt: domain.ExternalIssueReceipt{ID: d.ID, IssueID: d.ID, Provider: d.Provider, Repository: d.Node.Repository},
 			TenantID:             d.TenantID, APIBaseURL: d.APIBase,
 			InstallationExternalID: repo.ExternalID, CredentialRef: repo.CredentialRef,
 			Title: d.Node.Title, Body: d.issueBody(), Marker: domain.WorkPlanIssueMarker(d.ID),
+			RequiredAssigneeID: assigneeID,
+		}
+		if d.Number != 0 {
+			publication.ExternalID, publication.ExternalURL = strconv.Itoa(d.Number), d.IssueURL
 		}
 		providerCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
 		number, link, writeErr := write(providerCtx, publication)
 		cancel()
 		n, validURL := workPlanProviderReceipt(d.Provider, d.APIBase, d.Node.Repository, number, link)
-		if writeErr != nil || !validURL {
+		assignmentPending := assigneeID != 0 && errors.Is(writeErr, domain.ErrWorkPlanAssigneeUnconfirmed)
+		if assignmentPending && number == "" && link == "" {
+			return mark("provider_assignee_unconfirmed")
+		}
+		if !validURL || (writeErr != nil && !assignmentPending) || (d.Number != 0 && (n != d.Number || link != d.IssueURL)) {
 			if err := mark("provider_issue_unconfirmed"); err != nil {
 				return err
 			}
@@ -127,13 +139,18 @@ func (s *PostgresStore) DeliverWorkPlanItem(ctx context.Context, id uuid.UUID, g
 		if _, err = tx.Exec(ctx, `UPDATE work_plan_items SET issue_state='published',issue_number=$2,issue_url=$3,error_code='' WHERE id=$1`, id, n, link); err != nil {
 			return err
 		}
-		if err = auditWorkPlan(ctx, tx, d.TenantID, d.Actor, d.PlanID, "issue_published", id.String()); err != nil {
-			return err
-		}
-		if err = queueWorkPlanAggregateStatus(ctx, tx, d.PlanID, fmt.Sprintf("issue:%s:%d:published", id, generation)); err != nil {
-			return err
+		if d.Number == 0 {
+			if err = auditWorkPlan(ctx, tx, d.TenantID, d.Actor, d.PlanID, "issue_published", id.String()); err != nil {
+				return err
+			}
+			if err = queueWorkPlanAggregateStatus(ctx, tx, d.PlanID, fmt.Sprintf("issue:%s:%d:published", id, generation)); err != nil {
+				return err
+			}
 		}
 		d.Number = n
+		if assignmentPending {
+			return mark("provider_assignee_unconfirmed")
+		}
 	}
 	var ready bool
 	if err = tx.QueryRow(ctx, `SELECT work_plan_item_ready($1)`, d.ID).Scan(&ready); err != nil {
@@ -147,7 +164,7 @@ func (s *PostgresStore) DeliverWorkPlanItem(ctx context.Context, id uuid.UUID, g
 		return nil
 	}
 	_, markErr := s.pool.Exec(ctx, `UPDATE work_plan_items SET error_code='agent_admission_blocked'
-		WHERE id=$1 AND generation=$2 AND issue_state='published' AND admitted_at IS NULL`, d.ID, generation)
+		WHERE id=$1 AND generation=$2 AND issue_state='published' AND admitted_at IS NULL AND error_code=''`, d.ID, generation)
 	if markErr != nil {
 		return markErr
 	}

@@ -4,10 +4,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,6 +18,9 @@ import (
 
 const WorkPlanIssueTopic = "work.plan.issue.create"
 const WorkPlanMarkerPrefix = "<!-- open-review-work-plan-item:"
+
+// The native Issue can already exist when its approved assignment is missing.
+var ErrWorkPlanAssigneeUnconfirmed = errors.New("approved assignee was not confirmed on an open provider Issue")
 
 var workPlanKey = regexp.MustCompile("^[a-z][a-z0-9-]{0,39}$")
 var orcaRunID = regexp.MustCompile(`^run_[A-Za-z0-9_-]{1,128}$`)
@@ -60,11 +65,25 @@ type WorkPlanItemInput struct {
 	Key                string    `json:"key"`
 	InstallationID     uuid.UUID `json:"installation_id"`
 	Repository         string    `json:"repository"`
+	AssigneeID         string    `json:"assignee_id,omitempty"`
 	Title              string    `json:"title"`
 	Description        string    `json:"description"`
 	Scope              string    `json:"scope"`
 	AcceptanceCriteria []string  `json:"acceptance_criteria"`
 	DependsOn          []string  `json:"depends_on"`
+}
+
+// The plan binds the account on this item's provider instance. A decimal
+// string survives a round trip through the JSON editor without losing digits.
+func (n WorkPlanItemInput) ProviderAssigneeID() (int64, error) {
+	if n.AssigneeID == "" {
+		return 0, nil
+	}
+	id, err := strconv.ParseInt(n.AssigneeID, 10, 64)
+	if err != nil || id <= 0 || strconv.FormatInt(id, 10) != n.AssigneeID {
+		return 0, fmt.Errorf("item %s needs a positive decimal provider user ID in assignee_id", n.Key)
+	}
+	return id, nil
 }
 
 type WorkPlanSummary struct {
@@ -143,6 +162,9 @@ func NormalizeWorkPlan(input WorkPlanDraft) (WorkPlanDraft, error) {
 	nodes := make(map[string][]string, len(input.Items))
 	for i := range input.Items {
 		n := &input.Items[i]
+		if _, err := n.ProviderAssigneeID(); err != nil {
+			return WorkPlanDraft{}, err
+		}
 		n.Repository, n.Title, n.Description, n.Scope = strings.TrimSpace(n.Repository), strings.TrimSpace(n.Title), workPlanProse(n.Description), workPlanProse(n.Scope)
 		if !workPlanKey.MatchString(n.Key) || n.InstallationID == uuid.Nil || !workPlanText(n.Repository, 3, 512, true) ||
 			!workPlanText(n.Title, 3, 180, true) || !workPlanText(n.Description, 3, 4500, false) || !workPlanText(n.Scope, 3, 1800, false) ||

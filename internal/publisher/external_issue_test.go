@@ -3,9 +3,11 @@ package publisher
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/RainLib/open-review-platform/internal/domain"
@@ -214,5 +216,78 @@ func TestWorkPlanIssueMarkerRecoveryRequiresExactText(t *testing.T) {
 		if _, _, err := recoverExternalIssue(match, input, domain.ProviderGitHub); err == nil {
 			t.Fatalf("resolved a copied or ambiguous marker: %+v", match)
 		}
+	}
+}
+
+func TestWorkPlanVerifiesAssignedIssueOnCreateRecoveryAndRetry(t *testing.T) {
+	for _, provider := range []domain.Provider{domain.ProviderGitHub, domain.ProviderGitLab} {
+		t.Run(string(provider), func(t *testing.T) {
+			p := testExternalIssuePublication(provider)
+			p.Marker = domain.WorkPlanIssueMarker(p.ID)
+			p.Body = "Approved scope\n" + p.Marker
+			p.RequiredAssigneeID = 82
+			issueURL := "https://example.org/RainLib/demo/issues/7"
+			path, state := "/repos/RainLib/demo/issues", "open"
+			if provider == domain.ProviderGitLab {
+				issueURL = "https://example.org/RainLib/demo/-/issues/7"
+				path, state = "/projects/RainLib%2Fdemo/issues", "opened"
+			}
+			var creates atomic.Int32
+			var activeOwner atomic.Int64
+			activeOwner.Store(81)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				issue := map[string]any{"title": p.Title, "body": p.Body, "description": p.Body, "html_url": issueURL, "web_url": issueURL,
+					"number": 7, "iid": 7, "state": state, "assignees": []map[string]int64{{"id": activeOwner.Load()}}}
+				switch {
+				case provider == domain.ProviderGitHub && r.Method == http.MethodGet && r.URL.Path == "/user/82":
+					_ = json.NewEncoder(w).Encode(map[string]any{"id": 82, "login": "renamed-employee", "type": "User"})
+				case r.Method == http.MethodGet && r.URL.EscapedPath() == path:
+					if creates.Load() == 0 {
+						_, _ = w.Write([]byte("[]"))
+					} else {
+						_ = json.NewEncoder(w).Encode([]any{issue})
+					}
+				case r.Method == http.MethodGet && r.URL.EscapedPath() == path+"/7":
+					_ = json.NewEncoder(w).Encode(issue)
+				case r.Method == http.MethodPost && r.URL.EscapedPath() == path:
+					var sent struct {
+						Logins []string `json:"assignees"`
+						IDs    []int64  `json:"assignee_ids"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&sent); err != nil ||
+						(provider == domain.ProviderGitHub && (len(sent.Logins) != 1 || sent.Logins[0] != "renamed-employee")) ||
+						(provider == domain.ProviderGitLab && (len(sent.IDs) != 1 || sent.IDs[0] != 82)) {
+						t.Errorf("wrong provider assignment: %+v, %v", sent, err)
+					}
+					creates.Add(1)
+					w.WriteHeader(http.StatusCreated)
+					_ = json.NewEncoder(w).Encode(issue)
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL)
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			p.APIBaseURL = server.URL
+			client := NewHTTPWithResolver(tokenResolver{})
+			client.client = server.Client()
+			check := func(want error) {
+				t.Helper()
+				result, err := client.PublishExternalIssue(context.Background(), p)
+				if !errors.Is(err, want) || result.ExternalID != "7" || result.ExternalURL != issueURL || creates.Load() != 1 {
+					t.Fatalf("receipt=%+v err=%v want=%v creates=%d", result, err, want, creates.Load())
+				}
+			}
+			check(domain.ErrWorkPlanAssigneeUnconfirmed) // Provider created it with another assignee.
+			check(domain.ErrWorkPlanAssigneeUnconfirmed) // Lost local receipt, recover by marker.
+			p.ExternalID, p.ExternalURL = "7", issueURL
+			check(domain.ErrWorkPlanAssigneeUnconfirmed) // Stored receipt, re-read the exact Issue.
+			activeOwner.Store(82)
+			check(nil)
+			p.ExternalURL += "-changed"
+			if _, err := client.PublishExternalIssue(context.Background(), p); err == nil || creates.Load() != 1 {
+				t.Fatal("a changed receipt was accepted or triggered a second create")
+			}
+		})
 	}
 }

@@ -66,6 +66,7 @@ func testWorkPlanCoordinatesNativeIssues(t *testing.T, orcaRun string) {
 	}
 	input := domain.WorkPlanDraft{IdempotencyKey: uuid.New(), Title: "Document API response", Requirement: "Agree on a response and document how the client consumes it.", Concurrency: 1, OrcaRunID: orcaRun,
 		Items: []domain.WorkPlanItemInput{node("contract", "team/contracts", left), node("consumer", "team/client", right, "contract"), node("docs", "group/documentation", third)}}
+	input.Items[2].AssigneeID = "7002"
 	other := input
 	other.Items = []domain.WorkPlanItemInput{node("private", "other/private", foreign)}
 	if _, err = s.CreateWorkPlan(ctx, "planner", slug, other); !errors.Is(err, ErrNotFound) {
@@ -135,6 +136,15 @@ func testWorkPlanCoordinatesNativeIssues(t *testing.T, orcaRun string) {
 			return "", "", errors.New("simulated provider response lost after opening Issue")
 		}
 		if p.Repository == "group/documentation" {
+			if p.RequiredAssigneeID != 7002 {
+				t.Fatal("provider writer lost the approved assignee")
+			}
+			if !exists {
+				return "41", "https://gitlab.example/group/documentation/-/issues/41", domain.ErrWorkPlanAssigneeUnconfirmed
+			}
+			if p.ExternalID != "41" || p.ExternalURL != "https://gitlab.example/group/documentation/-/issues/41" {
+				t.Fatalf("assignment retry did not use the existing receipt: %+v", p)
+			}
 			return "41", "https://gitlab.example/group/documentation/-/issues/41", nil
 		}
 		return "41", "https://github.com/" + p.Repository + "/issues/41", nil
@@ -170,6 +180,20 @@ func testWorkPlanCoordinatesNativeIssues(t *testing.T, orcaRun string) {
 		}
 	}
 	if err = s.DeliverWorkPlanItem(ctx, contract.ID, 2, neverWrite); err != nil {
+		t.Fatal(err)
+	}
+	pending := read().Items[2]
+	if pending.IssueNumber != 41 || pending.IssueURL == "" || pending.ErrorCode != "provider_assignee_unconfirmed" || pending.AgentTaskID != nil {
+		t.Fatalf("an unassigned Issue must keep its link and hold admission: %+v", pending)
+	}
+	pendingInput := workPlanDelivery{ID: docs.ID, PlanID: approved.ID, Node: docs.Node, Number: 41, Provider: domain.ProviderGitLab, APIBase: gitlabBase}.input()
+	if _, err := s.createAgentTask(ctx, "operator", slug, pendingInput, &agentIssueSelection{workPlanItemID: docs.ID, workPlanGeneration: 1}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("an unconfirmed assignment reached admission: %v", err)
+	}
+	if err := s.RetryWorkPlanItem(ctx, "operator", slug, approved.ID, docs.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeliverWorkPlanItem(ctx, docs.ID, 2, write); err != nil {
 		t.Fatal(err)
 	}
 	state := read()

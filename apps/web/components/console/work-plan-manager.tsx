@@ -15,7 +15,7 @@ export type ParentDraftOrigin = {
   members: { installation_id: string; repository: string }[];
 };
 type Node = {
-  key: string; repository: string; title: string; description: string; scope: string;
+  key: string; repository: string; assignee_id?: string; title: string; description: string; scope: string;
   acceptance_criteria: string[]; depends_on: string[];
 };
 type Item = {
@@ -54,7 +54,7 @@ function draftTemplate() {
     requirement: "",
     concurrency: 2,
     items: [{
-      key: "first-deliverable", installation_id: "", repository: "", title: "",
+      key: "first-deliverable", installation_id: "", repository: "", assignee_id: "", title: "",
       description: "", scope: "", acceptance_criteria: [""], depends_on: [],
     }],
   }, null, 2);
@@ -67,7 +67,7 @@ function parentTemplate(origin: ParentDraftOrigin) {
     items: Array.from({ length: 2 }, (_, i) => ({
       key: "", installation_id: origin.members.length === 2 ? origin.members[i].installation_id : "",
       repository: origin.members.length === 2 ? origin.members[i].repository : "",
-      title: "", description: "", scope: "", acceptance_criteria: [""], depends_on: [],
+      assignee_id: "", title: "", description: "", scope: "", acceptance_criteria: [""], depends_on: [],
     })),
   }, null, 2);
 }
@@ -160,12 +160,14 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
     repository_unavailable: "仓库连接、范围或 Agent 策略不可用。恢复配置后重试。",
     repository_changed: "仓库连接目标已变化。核对原计划后重试。",
     provider_issue_unconfirmed: "未确认 Issue 回执。重试会先查已创建的 Issue。",
+    provider_assignee_unconfirmed: "尚未确认负责人。请核对平台账号。如已发单，请在原 Issue 上确认开放状态及人员指派，再重试此项。",
     agent_admission_blocked: "Issue 已保留，Agent 任务尚未接收。重试不会重复建单。",
   } : {
     publication_actor_unavailable: "The approving operator no longer has permission. A current admin can retry.",
     repository_unavailable: "Restore the repository connection, scope or Agent policy, then retry.",
     repository_changed: "The provider route changed. Verify the original target before retrying.",
     provider_issue_unconfirmed: "The Issue receipt is unconfirmed. A retry checks for an existing Issue first.",
+    provider_assignee_unconfirmed: "Check the provider account. If the Issue exists, confirm it is open and assigned to the approved account, then retry this item.",
     agent_admission_blocked: "The Issue is retained, but Agent intake is blocked. A retry does not create another Issue.",
   };
 
@@ -220,7 +222,7 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
             <form className={`${panel} space-y-3`} onSubmit={save}>
               <div className="space-y-1">
                 <label htmlFor="work-plan-draft" className="block font-semibold">{detail ? zh ? "编辑工作计划" : "Edit draft" : zh ? "粘贴 Bot 输出的 JSON" : "Paste the planner's JSON"}</label>
-                <p className={secondary}>{zh ? "使用仓库内的 openreview-work-planner 技能生成草稿。保存草稿不会发单。" : "Use the repository's openreview-work-planner skill. Saving a draft does not create Issues."}</p>
+                <p className={secondary}>{zh ? "用 openreview-work-planner 生成草稿。需要指派员工时，在对应项的 assignee_id 填入目标平台的数字用户 ID（字符串）。保存后可预览，批准后发单。" : "Draft with openreview-work-planner. To assign an item, set assignee_id to the provider’s numeric user ID as a string. Save to preview and approve to publish."}</p>
               </div>
               <textarea id="work-plan-draft" spellCheck={false} rows={detail ? 8 : 14} value={raw} onChange={event => setRaw(event.target.value)}
                 className="luminous-focus w-full rounded-lg border border-[var(--ls-line)] bg-[var(--ls-surface-muted)] p-3 font-mono text-xs" disabled={busy} />
@@ -296,6 +298,7 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
                     <div className="min-w-0">
                       <p className={`break-all ${secondary}`}>{item.provider} / {item.node.repository} · <code>{item.node.key}</code></p>
                       <h3 className="mt-1 break-words font-semibold">{item.node.title}</h3>
+                      {item.node.assignee_id && <p className={secondary}>{zh ? "计划负责人" : "Planned assignee"} · {item.provider === "github" ? "GitHub" : "GitLab"} ID {item.node.assignee_id}</p>}
                     </div>
                     <span className={secondary}>{issueLabel[item.issue_state]}</span>
                   </div>

@@ -21,6 +21,19 @@ func TestWorkPlanDAGAndFrozenIssueCriteria(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	assigned := normal
+	assigned.Items = slices.Clone(normal.Items)
+	assigned.Items[0].AssigneeID = "9007199254740993"
+	withAssignee, err := domain.NormalizeWorkPlan(assigned)
+	if err != nil || withAssignee.SHA256() == normal.SHA256() {
+		t.Fatal("the employee's provider ID must survive JSON and change the approved digest")
+	}
+	for _, invalid := range []string{"0", "-4", "001", "+1", " 1", "octocat", "9223372036854775808"} {
+		assigned.Items[0].AssigneeID = invalid
+		if _, err := domain.NormalizeWorkPlan(assigned); err == nil {
+			t.Fatalf("accepted invalid assignee ID %q", invalid)
+		}
+	}
 	orca := d
 	orca.OrcaRunID = "run_approved"
 	bound, err := domain.NormalizeWorkPlan(orca)

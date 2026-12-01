@@ -13,6 +13,8 @@ Produce a **draft**, with one item per independently reviewable deliverable. If 
 4. Add a `depends_on` edge only when a downstream item must wait for verified acceptance of an upstream change. Allow independent items to run in parallel and keep overlap in the same files to a minimum. Acceptance can refer to a reviewed Draft PR or MR; it does not imply merge, artifact publication or deployment. If an item needs one of those, surface that as an unresolved prerequisite and do not imply this gate can verify it. Split such phases into separately approved plans when appropriate.
 5. Check for cycles, missing or duplicate item keys, and criteria the downstream tests can actually verify. Generate a single UUID for the draft's `idempotency_key` and retain it on resend and edits. Return strict JSON for the **Work plans** editor or the authenticated draft API. Unless the operator has directly authorized a draft save, return the artifact for review. Never post provider Issues, approve a plan, launch a coding agent or claim that CI passed.
 
+When assigning an item to an employee, use `assignee_id` as a decimal string verified for that account on the item's provider instance. Omit it for an unassigned item. If ownership was requested but the account is ambiguous, surface that gap before approval. Assignment routes the native Issue to the employee's inbox; approval and execution still follow the Work Plan.
+
 Use the [schema and example](../../../docs/iter-01/36-work-plans.md). A draft supports 1–12 items and a concurrency limit of 1–8. Preserve the user's language in the plan body unless asked otherwise.
 
 ## Orca-governed Work Plan
