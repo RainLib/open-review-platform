@@ -32,10 +32,6 @@ func main() {
 		log.Fatal(err)
 	}
 	defer db.Close()
-	backend, ok := any(db).(agentmerge.Store)
-	if !ok {
-		log.Fatal("agent merge store contract is unavailable")
-	}
 	resolver, err := credentials.New(cfg, db)
 	if err != nil {
 		log.Fatal(err)
@@ -54,7 +50,7 @@ func main() {
 	id := health.EnvironmentWorkerID("AGENT_MERGE_WORKER_ID", "agent-merge-worker")
 	reporter := &health.Reporter{Store: db, WorkerID: id, Kind: "agent-merge-worker", Version: health.EnvironmentBuildVersion(), Capacity: 1}
 	go reporter.Run(ctx)
-	processor := agentmerge.Processor{Store: backend, Resolver: resolver, WorkerID: id, AllowPrivateNetworks: enabled("AGENT_MERGE_ALLOW_PRIVATE_NETWORKS")}
+	processor := agentmerge.Processor{Store: db, Resolver: resolver, WorkerID: id, AllowPrivateNetworks: enabled("AGENT_MERGE_ALLOW_PRIVATE_NETWORKS")}
 	if githubEnabled {
 		processor.TrustedAPIBase = cfg.GitHub.APIURL
 	}

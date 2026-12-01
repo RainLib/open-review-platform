@@ -129,8 +129,19 @@ func mergeTargetTx(ctx context.Context, tx pgx.Tx, taskID, attemptID, runID uuid
 	return t, nil
 }
 
-func (s *PostgresStore) ClaimAgentMerge(ctx context.Context, worker string) (*AgentWorkflowTarget, error) {
-	if strings.TrimSpace(worker) == "" || len(worker) > 200 {
+type AgentMergeScope struct {
+	GitHubAPIBase      string
+	GitLabAPIBase      string
+	GitLabRepositories []string
+}
+
+// Match the writer that can act on this origin and, on GitLab, this project.
+// A GitHub-only process must leave GitLab's queue and leases untouched.
+const agentMergeScopeSQL = `((t.provider='github' AND t.api_base_url=$1 AND $1<>'')
+ OR (t.provider='gitlab' AND t.api_base_url=$2 AND $2<>'' AND t.repository=ANY($3::text[])))`
+
+func (s *PostgresStore) ClaimAgentMerge(ctx context.Context, worker string, scope AgentMergeScope) (*AgentWorkflowTarget, error) {
+	if strings.TrimSpace(worker) == "" || len(worker) > 200 || scope.GitHubAPIBase == "" && (scope.GitLabAPIBase == "" || len(scope.GitLabRepositories) == 0) {
 		return nil, ErrInvalidAgentTask
 	}
 	tx, err := s.pool.Begin(ctx)
@@ -142,22 +153,26 @@ func (s *PostgresStore) ClaimAgentMerge(ctx context.Context, worker string) (*Ag
  SELECT a.attempt_id,a.task_id,a.review_run_id,a.head_sha FROM agent_task_acceptances a JOIN agent_tasks t ON t.id=a.task_id
  LEFT JOIN agent_merge_ledger l ON l.attempt_id=a.attempt_id
  WHERE a.state='awaiting_acceptance' AND a.decision='' AND a.review_run_id IS NOT NULL AND t.workflow->>'auto_merge_low_risk'='true'
- AND (l.attempt_id IS NULL OR l.review_run_id<>a.review_run_id)
+ AND (l.attempt_id IS NULL OR l.review_run_id<>a.review_run_id) AND `+agentMergeScopeSQL+`
  ON CONFLICT (attempt_id) DO UPDATE SET review_run_id=EXCLUDED.review_run_id,state='ready',authorized_target=NULL,available_at=now(),updated_at=now()
  WHERE agent_merge_ledger.task_id=EXCLUDED.task_id AND agent_merge_ledger.head_sha=EXCLUDED.head_sha
  AND agent_merge_ledger.review_run_id<>EXCLUDED.review_run_id AND agent_merge_ledger.worker_id IS NULL
  AND agent_merge_ledger.attempts=0 AND agent_merge_ledger.provider_sha=''
- AND (agent_merge_ledger.state='ready' OR (agent_merge_ledger.state='needs_attention' AND agent_merge_ledger.authorized_target IS NULL))`)
+ AND (agent_merge_ledger.state='ready' OR (agent_merge_ledger.state='needs_attention' AND agent_merge_ledger.authorized_target IS NULL))`, scope.GitHubAPIBase, scope.GitLabAPIBase, scope.GitLabRepositories)
 	if err != nil {
 		return nil, err
 	}
-	_, err = tx.Exec(ctx, `UPDATE agent_merge_ledger SET state='needs_attention',updated_at=now() WHERE state IN ('ready','retry') AND ((worker_id IS NOT NULL AND locked_until<now()) OR (attempts>=5 AND worker_id IS NULL))`)
+	_, err = tx.Exec(ctx, `UPDATE agent_merge_ledger l SET state='needs_attention',updated_at=now() FROM agent_tasks t
+ WHERE t.id=l.task_id AND l.state IN ('ready','retry') AND ((l.worker_id IS NOT NULL AND l.locked_until<now()) OR (l.attempts>=5 AND l.worker_id IS NULL))
+ AND `+agentMergeScopeSQL, scope.GitHubAPIBase, scope.GitLabAPIBase, scope.GitLabRepositories)
 	if err != nil {
 		return nil, err
 	}
 	for {
 		var taskID, attemptID, runID uuid.UUID
-		err = tx.QueryRow(ctx, `SELECT task_id,attempt_id,review_run_id FROM agent_merge_ledger WHERE state IN ('ready','retry') AND available_at<=now() AND (locked_until IS NULL OR locked_until<now()) ORDER BY available_at,attempt_id FOR UPDATE SKIP LOCKED LIMIT 1`).Scan(&taskID, &attemptID, &runID)
+		err = tx.QueryRow(ctx, `SELECT l.task_id,l.attempt_id,l.review_run_id FROM agent_merge_ledger l JOIN agent_tasks t ON t.id=l.task_id
+ WHERE l.state IN ('ready','retry') AND l.available_at<=now() AND (l.locked_until IS NULL OR l.locked_until<now()) AND `+agentMergeScopeSQL+`
+ ORDER BY l.available_at,l.attempt_id FOR UPDATE OF l SKIP LOCKED LIMIT 1`, scope.GitHubAPIBase, scope.GitLabAPIBase, scope.GitLabRepositories).Scan(&taskID, &attemptID, &runID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			if err = tx.Commit(ctx); err != nil {
 				return nil, err

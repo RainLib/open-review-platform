@@ -302,14 +302,15 @@ func agentWorkflowClosureFixture(t *testing.T, origin string, provider domain.Pr
 	if a.State != "awaiting_acceptance" || !a.CanDecide || acceptance("reviewer").CanDecide {
 		t.Fatalf("acceptance permissions/state: %+v", a)
 	}
+	mergeScope := AgentMergeScope{GitHubAPIBase: "https://api.github.com", GitLabAPIBase: "https://gitlab.example/api/v4", GitLabRepositories: []string{"team/repo"}}
 	if !strings.HasPrefix(origin, "merge") {
-		if _, e := s.ClaimAgentMerge(ctx, "merge-worker"); !errors.Is(e, ErrNoQueuedAgentTask) {
+		if _, e := s.ClaimAgentMerge(ctx, "merge-worker", mergeScope); !errors.Is(e, ErrNoQueuedAgentTask) {
 			t.Fatalf("non-opt-in task eligible: %v", e)
 		}
 	}
 	if strings.HasPrefix(origin, "merge") {
 		exec(`INSERT INTO review_execution_plans(run_id,mode,selected_paths,deferred_files,static_impact_signals,file_scopes) VALUES($1,'standard','["internal/logic.go"]',0,'[]','[{"path":"internal/logic.go","selected":true,"score":45,"change_type":"modified","stats_known":true,"additions":2}]')`, runID)
-		if _, err = s.ClaimAgentMerge(ctx, "merge-worker"); !errors.Is(err, ErrNoQueuedAgentTask) {
+		if _, err = s.ClaimAgentMerge(ctx, "merge-worker", mergeScope); !errors.Is(err, ErrNoQueuedAgentTask) {
 			t.Fatalf("revoked policy eligible: %v", err)
 		}
 		exec(`UPDATE agent_merge_ledger SET state='ready',available_at=now()-interval '1 second' WHERE attempt_id=$1`, attempt.ID)
@@ -317,7 +318,7 @@ func agentWorkflowClosureFixture(t *testing.T, origin string, provider domain.Pr
 		lease()
 		observe(event.HeadSHA, "ready")
 		exec(`UPDATE agent_task_acceptances SET provider_observed_at=now()-interval '3 minutes' WHERE task_id=$1`, task.ID)
-		if _, e := s.ClaimAgentMerge(ctx, "merge-worker"); !errors.Is(e, ErrNoQueuedAgentTask) {
+		if _, e := s.ClaimAgentMerge(ctx, "merge-worker", mergeScope); !errors.Is(e, ErrNoQueuedAgentTask) {
 			t.Fatalf("stale observation claimed: %v", e)
 		}
 		lease()
@@ -325,7 +326,7 @@ func agentWorkflowClosureFixture(t *testing.T, origin string, provider domain.Pr
 		exec(`UPDATE agent_merge_ledger SET available_at=now()-interval '1 second' WHERE attempt_id=$1`, attempt.ID)
 		if origin == "merge-risk-hold" {
 			exec(`UPDATE review_execution_plans SET file_scopes=jsonb_set(file_scopes,'{0,score}','90') WHERE run_id=$1`, runID)
-			if _, e := s.ClaimAgentMerge(ctx, "merge-worker"); !errors.Is(e, ErrNoQueuedAgentTask) {
+			if _, e := s.ClaimAgentMerge(ctx, "merge-worker", mergeScope); !errors.Is(e, ErrNoQueuedAgentTask) {
 				t.Fatalf("high-risk diff was leased: %v", e)
 			}
 			view, e := s.GetAgentTask(ctx, "reviewer", slug, task.ID)
@@ -339,7 +340,7 @@ func agentWorkflowClosureFixture(t *testing.T, origin string, provider domain.Pr
 				SELECT $2,request_id,'superseded',trigger_kind,head_sha,base_sha,created_at-interval '1 hour' FROM review_runs WHERE id=$1`, runID, previousRun)
 			exec(`UPDATE agent_merge_ledger SET review_run_id=$2 WHERE attempt_id=$1`, attempt.ID, previousRun)
 			exec(`UPDATE review_execution_plans SET file_scopes=jsonb_set(file_scopes,'{0,score}','45') WHERE run_id=$1`, runID)
-			current, e := s.ClaimAgentMerge(ctx, "merge-worker")
+			current, e := s.ClaimAgentMerge(ctx, "merge-worker", mergeScope)
 			if e != nil || current.Acceptance.ReviewRunID == nil || *current.Acceptance.ReviewRunID != runID {
 				t.Fatalf("same-head re-review did not replace an unleased prior decision: %v", e)
 			}
@@ -349,7 +350,7 @@ func agentWorkflowClosureFixture(t *testing.T, origin string, provider domain.Pr
 			check(s, slug, task, reviewEvent)
 			return
 		}
-		merge, e := s.ClaimAgentMerge(ctx, "merge-worker")
+		merge, e := s.ClaimAgentMerge(ctx, "merge-worker", mergeScope)
 		if e != nil {
 			t.Fatalf("claim: %v", e)
 		}
@@ -366,11 +367,11 @@ func agentWorkflowClosureFixture(t *testing.T, origin string, provider domain.Pr
 		if e = s.pool.QueryRow(ctx, `SELECT attempts FROM agent_merge_ledger WHERE attempt_id=$1`, attempt.ID).Scan(&attempts); e != nil || attempts != 0 {
 			t.Fatalf("pre-write lease not refunded: %d %v", attempts, e)
 		}
-		if _, e = s.ClaimAgentMerge(ctx, "merge-worker"); !errors.Is(e, ErrNoQueuedAgentTask) {
+		if _, e = s.ClaimAgentMerge(ctx, "merge-worker", mergeScope); !errors.Is(e, ErrNoQueuedAgentTask) {
 			t.Fatalf("ready lacked backoff: %v", e)
 		}
 		exec(`UPDATE agent_merge_ledger SET available_at=now()-interval '1 second' WHERE attempt_id=$1`, attempt.ID)
-		merge, e = s.ClaimAgentMerge(ctx, "merge-worker")
+		merge, e = s.ClaimAgentMerge(ctx, "merge-worker", mergeScope)
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -403,7 +404,7 @@ func agentWorkflowClosureFixture(t *testing.T, origin string, provider domain.Pr
 				exec(`UPDATE agent_task_acceptances SET decision='changes_requested',state='changes_requested' WHERE task_id=$1`, task.ID)
 			} else {
 				exec(`UPDATE agent_merge_ledger SET locked_until=now()-interval '1 second' WHERE attempt_id=$1`, attempt.ID)
-				if _, e = s.ClaimAgentMerge(ctx, "other-worker"); !errors.Is(e, ErrNoQueuedAgentTask) {
+				if _, e = s.ClaimAgentMerge(ctx, "other-worker", mergeScope); !errors.Is(e, ErrNoQueuedAgentTask) {
 					t.Fatalf("expired lease reissued: %v", e)
 				}
 				exec(`UPDATE agent_task_policies SET workflow=$2 WHERE id=$1`, policy.ID, disabled)
@@ -419,7 +420,7 @@ func agentWorkflowClosureFixture(t *testing.T, origin string, provider domain.Pr
 			if got := acceptance("owner"); got.Decision == "accepted" || got.State == "accepted" {
 				t.Fatalf("ineligible acceptance promoted: %+v", got)
 			}
-			if _, e = s.ClaimAgentMerge(ctx, "merge-worker"); !errors.Is(e, ErrNoQueuedAgentTask) {
+			if _, e = s.ClaimAgentMerge(ctx, "merge-worker", mergeScope); !errors.Is(e, ErrNoQueuedAgentTask) {
 				t.Fatalf("confirmed merge replayed: %v", e)
 			}
 			return
@@ -440,11 +441,11 @@ func agentWorkflowClosureFixture(t *testing.T, origin string, provider domain.Pr
 		if e = s.FinishAgentMerge(ctx, "merge-worker", *merge, "retry", ""); e != nil {
 			t.Fatal(e)
 		}
-		if _, e = s.ClaimAgentMerge(ctx, "merge-worker"); !errors.Is(e, ErrNoQueuedAgentTask) {
+		if _, e = s.ClaimAgentMerge(ctx, "merge-worker", mergeScope); !errors.Is(e, ErrNoQueuedAgentTask) {
 			t.Fatalf("retry lacked backoff: %v", e)
 		}
 		exec(`UPDATE agent_merge_ledger SET available_at=now()-interval '1 second' WHERE attempt_id=$1`, attempt.ID)
-		merge, e = s.ClaimAgentMerge(ctx, "merge-worker")
+		merge, e = s.ClaimAgentMerge(ctx, "merge-worker", mergeScope)
 		if e != nil {
 			t.Fatal(e)
 		}

@@ -38,6 +38,15 @@ flowchart TD
 
 GitHub 首批合并支持能核实权限的受保护目标分支、严格的必需 CI 及可检查的原生审批规则。明确配置零人工审批的试点仓可走机器人放行；仓库要求人审时等待原生批准。当前遇到无法核实的规则集或绕过权限会转人工。GitHub 的 merge 接口接受预期 head SHA，目标分支变化还依靠服务器的严格分支保护拒绝落后的变更。[GitHub 合并接口](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request)
 
+GitLab 使用单独启用的合并 Worker 配置，固定 TLS 实例、项目路径、项目数字 ID 和项目绑定的 OAuth 连接。它核对快进合并设置、保护分支、当前 CI、原生审批及未解决的修改请求。执行身份、成员角色或实例返回的门禁不足以核实时，MR 保留给人工处理。普通实例可能不向当前身份返回管理员身份或自定义成员角色字段。两平台可单独部署合并 Worker，各自只领取已配置实例和项目的任务。[GitLab 合并接口](https://docs.gitlab.com/api/merge_requests/#merge-a-merge-request) · [合并服务配置](../../docker-compose.agent-merge.yml) · [GitHub App 配置](../../docker-compose.agent-merge-github.yml)
+
+在已配置 GitHub App 的试验部署中，运维设置 `GITHUB_APP_ID` 与只读 PEM 路径 `GITHUB_APP_PRIVATE_KEY_HOST_PATH`，即可按下列方式启动合并服务。Owner/Admin 在「Agent 任务 → 仓库策略」启用「自动合并已验证的低风险变更」，并指定必须通过的独立 CI。迁移由 Compose 中的 `migrate` 服务执行。
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.agent-merge.yml \
+  -f docker-compose.agent-merge-github.yml --profile agent-merge up -d agent-merge-worker
+```
+
 ## 怎样传上下文
 
 - **计划 → Issue → Worker**。共享父需求链接、Item ID、交付范围、逐项验收标准和批准的 `context_paths`。例如指定 `AGENTS.md`、项目 Skill 或契约文档。Worker 从该仓冻结的提交读取这些文件。

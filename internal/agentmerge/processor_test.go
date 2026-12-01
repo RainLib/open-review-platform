@@ -24,7 +24,7 @@ type fixtureStore struct {
 	idle        bool
 }
 
-func (s *fixtureStore) ClaimAgentMerge(context.Context, string) (*store.AgentWorkflowTarget, error) {
+func (s *fixtureStore) ClaimAgentMerge(context.Context, string, store.AgentMergeScope) (*store.AgentWorkflowTarget, error) {
 	if s.idle {
 		return nil, store.ErrNoQueuedAgentTask
 	}

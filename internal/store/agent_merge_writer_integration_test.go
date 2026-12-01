@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -32,6 +33,14 @@ func (mergeFixtureCredential) Resolve(_ context.Context, job domain.ReviewJob) (
 func TestGovernedGitHubMergeWriterWithPostgres(t *testing.T) {
 	store.WithGovernedGitHubMerge(t, func(db *store.PostgresStore, tenant string, task domain.AgentTask, review domain.InboundEvent) {
 		ctx := t.Context()
+		for _, unrelated := range []store.AgentMergeScope{
+			{GitHubAPIBase: "https://another.github.example/api/v3"},
+			{GitLabAPIBase: "https://gitlab.example/api/v4", GitLabRepositories: []string{task.Repository}},
+		} {
+			if _, err := db.ClaimAgentMerge(ctx, "unrelated-worker", unrelated); !errors.Is(err, store.ErrNoQueuedAgentTask) {
+				t.Fatalf("another origin consumed the GitHub task: %v", err)
+			}
+		}
 		repo := "/repos/" + task.Repository
 		pull := repo + "/pulls/" + strconv.Itoa(review.ReviewNumber)
 		providerCommit := strings.Repeat("f", 40)

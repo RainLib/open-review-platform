@@ -10,8 +10,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -25,7 +27,7 @@ import (
 )
 
 type Store interface {
-	ClaimAgentMerge(context.Context, string) (*store.AgentWorkflowTarget, error)
+	ClaimAgentMerge(context.Context, string, store.AgentMergeScope) (*store.AgentWorkflowTarget, error)
 	ValidateAgentMergeClaim(context.Context, string, store.AgentWorkflowTarget) error
 	FinishAgentMerge(context.Context, string, store.AgentWorkflowTarget, string, string) error
 }
@@ -43,7 +45,10 @@ type Processor struct {
 }
 
 func (p Processor) RunOnce(ctx context.Context) (bool, error) {
-	target, err := p.Store.ClaimAgentMerge(ctx, p.WorkerID)
+	target, err := p.Store.ClaimAgentMerge(ctx, p.WorkerID, store.AgentMergeScope{
+		GitHubAPIBase: p.TrustedAPIBase, GitLabAPIBase: p.TrustedGitLabAPIBase,
+		GitLabRepositories: slices.Collect(maps.Keys(p.TrustedGitLabProjectIDs)),
+	})
 	if errors.Is(err, store.ErrNoQueuedAgentTask) {
 		return false, nil
 	}
