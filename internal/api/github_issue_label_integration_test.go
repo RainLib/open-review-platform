@@ -2,25 +2,25 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
 
 	"github.com/RainLib/open-review-platform/internal/domain"
+	"github.com/RainLib/open-review-platform/internal/migrate"
 	"github.com/RainLib/open-review-platform/internal/store"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
 
 func TestSignedGitHubIssueLabelAdmission(t *testing.T) {
-	dsn := os.Getenv("OPEN_REVIEW_TEST_DATABASE_URL")
-	if dsn == "" || os.Getenv("OPEN_REVIEW_TEST_ISOLATED_DATABASE") != "true" {
-		t.Skip("signed label admission requires an isolated database")
-	}
+	dsn := isolatedIssueLabelDatabase(t)
 	ctx := t.Context()
 	db, err := pgx.Connect(ctx, dsn)
 	if err != nil {
@@ -195,4 +195,46 @@ func TestSignedGitHubIssueLabelAdmission(t *testing.T) {
 	if err := db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM provider_issue_analysis_jobs WHERE tenant_id=$1 AND issue_number=18)`, tenant).Scan(&triaged); err != nil || triaged {
 		t.Fatalf("triage for label-only Issue=%t err=%v", triaged, err)
 	}
+}
+
+// Completing analysis queues a globally claimable feedback poll. Give the
+// webhook fixture its own database for the entire lifetime of that work.
+func isolatedIssueLabelDatabase(t *testing.T) string {
+	t.Helper()
+	base := os.Getenv("OPEN_REVIEW_TEST_DATABASE_URL")
+	if base == "" || os.Getenv("OPEN_REVIEW_TEST_ISOLATED_DATABASE") != "true" {
+		t.Skip("signed label admission requires a disposable PostgreSQL server")
+	}
+	target, err := url.Parse(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	admin, err := pgx.Connect(ctx, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := "openreview_label_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	quoted := pgx.Identifier{name}.Sanitize()
+	if _, err := admin.Exec(ctx, "CREATE DATABASE "+quoted); err != nil {
+		admin.Close(ctx)
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx := context.Background()
+		if _, err := admin.Exec(ctx, "DROP DATABASE "+quoted+" WITH (FORCE)"); err != nil {
+			t.Errorf("drop label fixture database: %v", err)
+		}
+		admin.Close(ctx)
+	})
+	target.Path = "/" + name
+	query := target.Query()
+	query.Del("dbname")
+	query.Del("database")
+	target.RawQuery = query.Encode()
+	dsn := target.String()
+	if err := migrate.Apply(ctx, dsn, "../../migrations"); err != nil {
+		t.Fatal(err)
+	}
+	return dsn
 }
