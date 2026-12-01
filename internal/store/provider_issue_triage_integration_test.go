@@ -197,6 +197,9 @@ func TestProviderIssueAnalysisAcknowledgesBeforeModelWorkAndSupersedesEdits(t *t
 	if err != nil || detail.Analysis == "" || len(detail.Receipts) != 2 || detail.Receipts[0].Revision != 2 || detail.UsefulCount != 2 || detail.NotUsefulCount != 0 {
 		t.Fatalf("management detail=%#v error=%v", detail, err)
 	}
+	if detail.Body == nil || *detail.Body != event.Body {
+		t.Fatalf("manager did not receive retained body: %#v", detail.Body)
+	}
 	if detail.AgentAdmission.PolicyMode != "disabled" || !detail.AgentAdmission.InstallationReady || detail.AgentAdmission.CanRequest || detail.AgentAdmission.ExistingTaskID != nil {
 		t.Fatalf("disabled Agent admission=%#v", detail.AgentAdmission)
 	}
@@ -223,7 +226,7 @@ func TestProviderIssueAnalysisAcknowledgesBeforeModelWorkAndSupersedesEdits(t *t
 		t.Fatalf("manual owner Agent admission=%#v error=%v", detail.AgentAdmission, err)
 	}
 	viewerDetail, err := postgres.GetProviderIssueAnalysis(ctx, "viewer", tenantSlug, outcome.Job.ID)
-	if err != nil || viewerDetail.AgentAdmission.PolicyMode != "manual" || viewerDetail.AgentAdmission.CanRequest {
+	if err != nil || viewerDetail.AgentAdmission.PolicyMode != "manual" || viewerDetail.AgentAdmission.CanRequest || viewerDetail.Body != nil {
 		t.Fatalf("viewer Agent admission=%#v error=%v", viewerDetail.AgentAdmission, err)
 	}
 	agentTask, err := postgres.CreateAgentTaskFromProviderIssue(ctx, "owner", tenantSlug, outcome.Job.ID, 2)

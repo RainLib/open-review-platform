@@ -232,6 +232,8 @@ type ProviderIssueAnalysisReceipt struct {
 
 type ProviderIssueAnalysisDetail struct {
 	ProviderIssueAnalysisSummary
+	// Body is returned only to workspace members allowed to manage agent tasks.
+	Body           *string                        `json:"body,omitempty"`
 	Analysis       string                         `json:"analysis,omitempty"`
 	AgentAdmission ProviderIssueAgentAdmission    `json:"agent_admission"`
 	RetryReadiness ProviderIssueRetryReadiness    `json:"retry_readiness"`

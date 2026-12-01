@@ -276,9 +276,18 @@ func call(ctx context.Context, binary, spec string, args []string, dst any) erro
 
 // PlanWithFollow optionally waits for the original dispatch; interrupted invocations can be restarted.
 func PlanWithFollow(ctx context.Context, requestFile, routeFile, state, binary, token string, follow bool) (Result, error) {
+	return followValidated(ctx, requestFile, routeFile, state, binary, token, follow, nil)
+}
+
+func followValidated(ctx context.Context, requestFile, routeFile, state, binary, token string, follow bool, validate func(context.Context) error) (Result, error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			return Result{}, err
+		}
+		if validate != nil {
+			if err := validate(ctx); err != nil {
+				return Result{}, err
+			}
 		}
 		result, err := Plan(ctx, requestFile, routeFile, state, binary, token)
 		if err != nil || !follow || result.State != "planning" {

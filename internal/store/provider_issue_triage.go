@@ -194,6 +194,9 @@ func (s *PostgresStore) GetProviderIssueAnalysis(ctx context.Context, actor, ten
 	if err != nil {
 		return domain.ProviderIssueAnalysisDetail{}, fmt.Errorf("get provider issue analysis: %w", err)
 	}
+	if canManageAgentTasks(role) {
+		detail.Body = &retainedBody
+	}
 	detail.RetryReadiness.RoleAllowed = canRetryProviderIssue(role)
 	if err := s.pool.QueryRow(ctx, `
 		SELECT EXISTS(SELECT 1 FROM provider_installations

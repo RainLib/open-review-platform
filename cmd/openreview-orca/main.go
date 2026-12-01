@@ -31,9 +31,30 @@ func main() {
 
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: openreview-orca plan|follow|start|status|recover|import|snapshot-dependency [options]")
+		return fmt.Errorf("usage: openreview-orca intake|plan|follow|start|status|recover|import|snapshot-dependency [options]")
 	}
 	action := args[0]
+	if action == "intake" {
+		flags := flag.NewFlagSet(action, flag.ContinueOnError)
+		source := flags.String("source", "", "Operator-owned aggregate Issue source JSON")
+		route := flags.String("route", "", "Operator-owned planner route JSON")
+		state := flags.String("state-dir", "", "Private operator-owned state directory")
+		binary := os.Getenv("ORCA_CLI_COMMAND")
+		if binary == "" {
+			binary = "orca"
+			if runtime.GOOS == "linux" {
+				binary = "orca-ide"
+			}
+		}
+		orca := flags.String("orca", binary, "Installed Orca CLI")
+		once := flags.Bool("once", false, "Scan one bounded batch and exit")
+		interval := flags.Duration("interval", 30*time.Second, "Interval between scans (minimum 10 seconds)")
+		if err := flags.Parse(args[1:]); err != nil || flags.NArg() != 0 || *interval < 10*time.Second {
+			return fmt.Errorf("invalid intake arguments")
+		}
+		out := json.NewEncoder(os.Stdout)
+		return orcaplanner.IntakeLoop(ctx, *source, *route, *state, *orca, os.Getenv("OPENREVIEW_USER_TOKEN"), os.Getenv("OPENREVIEW_PROVIDER_READ_TOKEN"), *once, *interval, func(event orcaplanner.IntakeEvent) error { return out.Encode(event) })
+	}
 	if action == "plan" {
 		flags := flag.NewFlagSet(action, flag.ContinueOnError)
 		request := flags.String("request", "", "Structured intake JSON")
