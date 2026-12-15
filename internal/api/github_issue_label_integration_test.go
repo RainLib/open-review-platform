@@ -163,8 +163,12 @@ func TestSignedGitHubIssueLabelAdmission(t *testing.T) {
 		BaseRef: "main", BaseSHA: strings.Repeat("a", 40),
 		Issue: &domain.AgentTaskIssueSnapshot{Title: title, Body: body, Labels: []string{"bug"}, Revision: frozen},
 	})
-	if !errors.Is(err, store.ErrInvalidAgentTask) {
-		t.Fatalf("source capture after opt-in removal: err=%v, want invalid source", err)
+	if !errors.Is(err, store.ErrNoQueuedAgentTask) {
+		t.Fatalf("source capture after opt-in removal: err=%v, expected revoked task", err)
+	}
+	task, err = postgres.GetAgentTask(ctx, "owner", slug, taskID)
+	if err != nil || task.Task.State != "cancelled" || len(task.Attempts) != 0 {
+		t.Fatalf("delayed label revived a withdrawn task: %s, err=%v", task.Task.State, err)
 	}
 	analysis, err = postgres.GetProviderIssueAnalysis(ctx, "owner", slug, triage.JobID)
 	if err != nil || analysis.Revision != 2 || analysis.Action != "edited" || analysis.State != domain.ProviderIssueAnalysisCompleted || analysis.Analysis != report ||

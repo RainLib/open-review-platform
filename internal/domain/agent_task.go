@@ -244,6 +244,7 @@ type AgentTaskPlanPermissions struct {
 // provider credential, workspace path, or model transcript. Those values are
 // either separately encrypted/artifacted in later stages or never persisted.
 type OrcaDispatch struct {
+	Node     string `json:"node,omitempty"`
 	Run      string `json:"run_id"`
 	Task     string `json:"task_id"`
 	Dispatch string `json:"dispatch_id"`
@@ -252,6 +253,9 @@ type OrcaDispatch struct {
 var orcaIdentifier = regexp.MustCompile("^[a-zA-Z0-9_-]{1,128}$")
 
 func (o OrcaDispatch) Valid() bool {
+	if o.Node != "" && (len(o.Node) > 64 || !orcaIdentifier.MatchString(o.Node)) {
+		return false
+	}
 	for _, pair := range [][2]string{{o.Run, "run_"}, {o.Task, "task_"}, {o.Dispatch, "ctx_"}} {
 		suffix, ok := strings.CutPrefix(pair[0], pair[1])
 		if !ok || !orcaIdentifier.MatchString(suffix) {

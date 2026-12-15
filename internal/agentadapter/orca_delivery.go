@@ -31,8 +31,13 @@ func (pipeline Pipeline) importDeliveryCandidate(ctx context.Context, workspace 
 		PlanSHA: strings.ToLower(submission.Plan.SHA256), Plan: submission.Plan.Summary,
 		Criteria: submission.Plan.AcceptanceCriteria, Agent: submission.Task.ExecutorProfile, Deadline: deadline.UTC(),
 	}
+	if b := submission.Task.WorkPlanOrca; b != nil {
+		ticket.Run = b.RunID
+		ticket.ContextPaths = b.ContextPaths
+	}
+	ticket.Prerequisites = submission.Task.WorkPlanPrerequisites
 	patch, err := pipeline.OrcaDelivery.AwaitPatch(ctx, ticket, func(r orcafleet.Receipt) error {
-		o := &domain.OrcaDispatch{Run: r.Run, Task: r.Task, Dispatch: r.Dispatch}
+		o := &domain.OrcaDispatch{Node: r.Node, Run: r.Run, Task: r.Task, Dispatch: r.Dispatch}
 		return requirePublicationLease(context.WithValue(ctx, orcaBindingKey{}, o), "orca-dispatched")
 	})
 	if err != nil {
@@ -74,7 +79,7 @@ func (p Pipeline) ValidateOrca() error {
 	}
 	r := p.OrcaDelivery.Route()
 	profiles, err := readVerificationProfiles(p.VerificationProfileFile)
-	if err != nil || len(profiles) != 1 || p.Shared != nil || p.ExecutorKind != r.Agent || p.CredentialSource == nil || p.DockerSandbox == nil || p.ExecutorIdentityPool == nil || p.GitHubToken != "" || p.GitLabToken != "" || p.GitLabAllowHTTP || len(p.AllowedPaths) == 0 || p.CodeModelBroker.APIBaseURL != "" || p.CodeModelBroker.APIKey != "" || p.ClaudeModelBroker.APIBaseURL != "" || p.ClaudeModelBroker.APIKey != "" {
+	if err != nil || len(profiles) != 1 || p.OrcaHandoff != nil || p.Shared != nil || p.ExecutorKind != r.Agent || p.CredentialSource == nil || p.DockerSandbox == nil || p.ExecutorIdentityPool == nil || p.GitHubToken != "" || p.GitLabToken != "" || p.GitLabAllowHTTP || len(p.AllowedPaths) == 0 || p.CodeModelBroker.APIBaseURL != "" || p.CodeModelBroker.APIKey != "" || p.ClaudeModelBroker.APIBaseURL != "" || p.ClaudeModelBroker.APIKey != "" {
 		return fmt.Errorf("Orca requires a dedicated single-repository adapter, isolated verifier and scoped credentials without local coding")
 	}
 	return p.checkVerifier(profiles[0])
@@ -105,13 +110,17 @@ func VerificationDigest(file string) (string, error) {
 	return entries[0].evidenceHash()
 }
 
-func (p Pipeline) CheckDispatchReady() error {
+func (p Pipeline) CheckDispatchReady() error { return p.checkRoute("") }
+func (p Pipeline) checkRoute(attempt string) error {
 	if p.OrcaDelivery == nil {
 		return nil
 	}
 	entries, err := readVerificationProfiles(p.VerificationProfileFile)
 	if err != nil || len(entries) != 1 || p.checkVerifier(entries[0]) != nil {
 		return fmt.Errorf("verification binding changed")
+	}
+	if attempt != "" {
+		return p.OrcaDelivery.PublicationReady(attempt)
 	}
 	return p.OrcaDelivery.Ready()
 }

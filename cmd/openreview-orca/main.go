@@ -32,7 +32,7 @@ func main() {
 
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: openreview-orca intake|plan|follow|start|status|recover|import|snapshot-dependency [options]")
+		return fmt.Errorf("usage: openreview-orca check|register|nodes|metrics|drain|pause|resume|serve|verifier|intake|plan|follow|start|status|recover|import|snapshot-dependency [options]")
 	}
 	action := args[0]
 	switch action {

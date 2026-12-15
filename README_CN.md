@@ -83,6 +83,8 @@ flowchart LR
 
 云端编码使用 [Orca 单仓交付模式](docs/runbooks/orca-delivery.md)。Orca 创建任务、派发 Worker 并管理独立工作树。Open Review 收取候选、验证并发布 Draft。
 
+[Orca 多节点运维手册](docs/runbooks/orca-fleet.md) 说明 Issue 影子准入、漏投补偿、节点选机、并发和预算管理、排空及故障恢复。
+
 通过 [Agent 会话与节点运维手册](docs/runbooks/agent-sessions.md) 配置 Orca 会话跟踪、Codex 多 Thread 分析与跨节点恢复。管理员可在 GitHub、GitLab Issue 或控制台追问、答复与接管。按仓库启用共享补丁生成后，每项任务仍使用独立工作区和验证容器。
 
 ```mermaid

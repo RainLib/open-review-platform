@@ -1588,7 +1588,7 @@ export type AgentTaskPlanSections = {
 };
 
 export type AgentTaskAttempt = {
-  orca?: { run_id: string; task_id: string; dispatch_id: string };
+  orca?: { node?: string; run_id: string; task_id: string; dispatch_id: string };
   id: string;
   task_id: string;
   plan_id: string;

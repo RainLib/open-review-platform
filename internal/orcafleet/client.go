@@ -26,6 +26,7 @@ type claim struct {
 }
 
 type Receipt struct {
+	Node      string `json:"node,omitempty"`
 	TicketSHA string `json:"ticket_sha256"`
 	Dispatch  string `json:"dispatchId"`
 	Task      string `json:"taskId"`
@@ -104,7 +105,8 @@ func (c *Client) selectedEnvironment() string {
 	return c.environment
 }
 
-func (c *Client) start(ctx context.Context, dir string, t Ticket, target Route) (Receipt, error) {
+func (c *Client) start(ctx context.Context, dir string, t Ticket, q *Queue) (Receipt, error) {
+	target := q.route
 	if err := ctx.Err(); err != nil {
 		return Receipt{}, err
 	}
@@ -132,7 +134,7 @@ func (c *Client) start(ctx context.Context, dir string, t Ticket, target Route) 
 	if err := requireActiveTicket(dir, t, time.Now()); err != nil {
 		return Receipt{}, err
 	}
-	if exists(filepath.Dir(dir), "paused") {
+	if !q.enabled() {
 		return Receipt{}, fmt.Errorf("Orca route paused before launch")
 	}
 	if err := c.call(ctx, workerSpec(t), argv, &r); err != nil {
@@ -147,6 +149,12 @@ func (c *Client) start(ctx context.Context, dir string, t Ticket, target Route) 
 
 func workerSpec(t Ticket) string {
 	var binding strings.Builder
+	for _, path := range t.ContextPaths {
+		fmt.Fprintf(&binding, "Read tracked context %q only at the approved baseline.\n", path)
+	}
+	for _, item := range t.Prerequisites {
+		fmt.Fprintf(&binding, "Accepted prerequisite %q at %q (%s).\n", item.ItemKey, item.RequestURL, item.HeadSHA)
+	}
 	for i, v := range t.Criteria {
 		fmt.Fprintf(&binding, "Acceptance criterion %d: %q\n", i+1, v)
 	}

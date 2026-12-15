@@ -83,6 +83,8 @@ Admission captures the effective policy and its hashes. Publishing a new rule do
 
 In [Orca-managed delivery](docs/runbooks/orca-delivery.md), Orca owns the Run, Task, Dispatch and coding worktree. Open Review validates the returned candidate and publishes the Draft.
 
+See the [Orca fleet runbook](docs/runbooks/orca-fleet.md) for shadow admission, Issue reconciliation, placement, quotas, draining and recovery.
+
 The [session runbook](docs/runbooks/agent-sessions.md) covers Orca tracking, concurrent Codex threads, and read-only failover. Admins can ask questions, reply, and take over tasks from GitHub or GitLab Issues and Agent Work. Optional shared patch generation keeps a separate checkout and verifier for each task.
 
 ```mermaid

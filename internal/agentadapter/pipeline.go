@@ -301,7 +301,7 @@ func (pipeline Pipeline) Execute(ctx context.Context, jobID string, submission S
 	if err = retainPublicationCheckpoint(ctx, checkpoint); err != nil {
 		return ExecutionResult{}, err
 	}
-	if err = pipeline.CheckDispatchReady(); err != nil {
+	if err = pipeline.checkRoute(submission.AttemptID); err != nil {
 		return ExecutionResult{}, err
 	}
 	// Push the exact validated commit, not a mutable local branch ref. Ignore
@@ -1275,7 +1275,7 @@ func (pipeline Pipeline) createDraftPullRequest(ctx context.Context, submission 
 			return existing, nil
 		}
 	}
-	if err := pipeline.CheckDispatchReady(); err != nil {
+	if err := pipeline.checkRoute(submission.AttemptID); err != nil {
 		return draftChange{}, err
 	}
 	body, _ := json.Marshal(payload)

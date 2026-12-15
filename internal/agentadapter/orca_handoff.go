@@ -35,7 +35,7 @@ func validOrcaSubmission(s Submission) bool {
 
 func (pipeline Pipeline) useOrcaExecution(s Submission) (bool, error) {
 	configured := pipeline.OrcaHandoff.Includes(orcaRepository(s))
-	if !validOrcaSubmission(s) || s.Task.WorkPlanOrca != nil && !configured {
+	if !validOrcaSubmission(s) || s.Task.WorkPlanOrca != nil && !configured && pipeline.OrcaDelivery == nil {
 		return false, &orcaHandoffFailure{cause: fmt.Errorf("approved Orca plan has no matching configured route")}
 	}
 	return configured && s.Task.OriginKind != "campaign", nil
@@ -44,6 +44,9 @@ func (pipeline Pipeline) useOrcaExecution(s Submission) (bool, error) {
 // Orca owns the model and its login. This probe checks only the exchange and
 // independent verifier, not the adapter's unrelated local coding model.
 func (pipeline Pipeline) CheckOrcaExecutionReady(ctx context.Context) error {
+	if pipeline.OrcaDelivery != nil {
+		return pipeline.CheckExecutionReady(ctx)
+	}
 	if pipeline.OrcaHandoff == nil || pipeline.DockerSandbox == nil || pipeline.VerificationProfileFile == "" {
 		return fmt.Errorf("Orca exchange and fixed verifier are required")
 	}

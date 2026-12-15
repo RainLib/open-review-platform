@@ -361,7 +361,15 @@ func (s *PostgresStore) ProcessAutomaticAgentTask(ctx context.Context, event dom
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return domain.AgentTaskCommandOutcome{}, fmt.Errorf("load automatic agent task policy: %w", err)
 	}
-	if mode != "manual" || !enabled || !agentTaskLabelMatches(event, label) {
+	if mode != "manual" || !enabled {
+		return domain.AgentTaskCommandOutcome{Reason: "automatic Agent admission is disabled"}, nil
+	}
+	admit := agentTaskLabelMatches(event, label) && event.Action != "close" && event.Action != "closed"
+	proceed, err := observeIssueTx(ctx, tx, installation, event, label, admit)
+	if err != nil {
+		return domain.AgentTaskCommandOutcome{}, err
+	}
+	if !admit || !proceed {
 		if err := tx.Commit(ctx); err != nil {
 			return domain.AgentTaskCommandOutcome{}, fmt.Errorf("commit ignored automatic agent task: %w", err)
 		}
@@ -624,7 +632,7 @@ func (s *PostgresStore) GetAgentTask(ctx context.Context, actor, tenantSlug stri
 	}
 	attemptRows.Close()
 	if len(detail.Attempts) > 0 {
-		rows, err := s.pool.Query(ctx, `SELECT d.attempt_id,d.run_id,d.task_id,d.dispatch_id FROM agent_orca_dispatches d JOIN agent_task_attempts a ON a.id=d.attempt_id WHERE a.task_id=$1`, taskID)
+		rows, err := s.pool.Query(ctx, `SELECT d.attempt_id,d.run_id,d.task_id,d.dispatch_id,d.node_name FROM agent_orca_dispatches d JOIN agent_task_attempts a ON a.id=d.attempt_id WHERE a.task_id=$1`, taskID)
 		if err != nil {
 			return domain.AgentTaskDetail{}, err
 		}
@@ -632,7 +640,7 @@ func (s *PostgresStore) GetAgentTask(ctx context.Context, actor, tenantSlug stri
 		for rows.Next() {
 			var id uuid.UUID
 			var o domain.OrcaDispatch
-			if err := rows.Scan(&id, &o.Run, &o.Task, &o.Dispatch); err != nil {
+			if err := rows.Scan(&id, &o.Run, &o.Task, &o.Dispatch, &o.Node); err != nil {
 				return domain.AgentTaskDetail{}, err
 			}
 			for i := range detail.Attempts {
@@ -1123,7 +1131,7 @@ func (s *PostgresStore) ExpireAgentTaskAttempts(ctx context.Context, limit int) 
 		return 0, fmt.Errorf("begin agent task expiration: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	rows, err := tx.Query(ctx, `SELECT a.id,a.task_id,a.adapter_job_id,t.tenant_id,CASE WHEN a.deadline_at IS NOT NULL AND a.deadline_at <= now() THEN 'agent_execution_deadline_exceeded' ELSE 'agent_adapter_lease_expired' END FROM agent_task_attempts a JOIN agent_tasks t ON t.id=a.task_id WHERE a.state='running' AND (a.locked_until < now() OR (a.deadline_at IS NOT NULL AND a.deadline_at <= now())) ORDER BY LEAST(a.locked_until,COALESCE(a.deadline_at,a.locked_until)) ASC,a.id ASC LIMIT $1 FOR UPDATE OF a SKIP LOCKED`, limit)
+	rows, err := tx.Query(ctx, `SELECT a.id,a.task_id,coalesce(a.adapter_job_id,''),t.tenant_id,CASE WHEN a.deadline_at IS NOT NULL AND a.deadline_at <= now() THEN 'agent_execution_deadline_exceeded' ELSE 'agent_adapter_lease_expired' END FROM agent_task_attempts a JOIN agent_tasks t ON t.id=a.task_id WHERE a.state='running' AND (a.locked_until < now() OR (a.deadline_at IS NOT NULL AND a.deadline_at <= now())) ORDER BY LEAST(a.locked_until,COALESCE(a.deadline_at,a.locked_until)) ASC,a.id ASC LIMIT $1 FOR UPDATE OF a SKIP LOCKED`, limit)
 	if err != nil {
 		return 0, fmt.Errorf("select expired agent task attempts: %w", err)
 	}
@@ -2140,13 +2148,13 @@ func (s *PostgresStore) RecordAgentTaskAdapterEvent(ctx context.Context, event d
 	}
 	if event.Kind == "heartbeat" {
 		if o := event.Orca; o != nil {
-			_, err = tx.Exec(ctx, `INSERT INTO agent_orca_dispatches(attempt_id,run_id,task_id,dispatch_id)
- VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`, attempt.ID, o.Run, o.Task, o.Dispatch)
+			_, err = tx.Exec(ctx, `INSERT INTO agent_orca_dispatches(attempt_id,run_id,task_id,dispatch_id,node_name)
+ VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, attempt.ID, o.Run, o.Task, o.Dispatch, o.Node)
 			if err != nil {
 				return domain.AgentTaskAttempt{}, false, err
 			}
 			var matches bool
-			if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM agent_orca_dispatches WHERE attempt_id=$1 AND run_id=$2 AND task_id=$3 AND dispatch_id=$4)`, attempt.ID, o.Run, o.Task, o.Dispatch).Scan(&matches); err != nil {
+			if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM agent_orca_dispatches WHERE attempt_id=$1 AND run_id=$2 AND task_id=$3 AND dispatch_id=$4 AND node_name=$5)`, attempt.ID, o.Run, o.Task, o.Dispatch, o.Node).Scan(&matches); err != nil {
 				return domain.AgentTaskAttempt{}, false, err
 			}
 			if !matches {

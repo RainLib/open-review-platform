@@ -5653,7 +5653,7 @@ func (s *Server) providerIssue(ctx context.Context, w http.ResponseWriter, norma
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	if event.IsGitHubLabelAddition() {
+	if event.IsGitHubLabelAddition() || event.Action == "unlabeled" || event.Action == "closed" || event.Action == "close" {
 		// A delayed label delivery can carry older Issue text. Only lifecycle
 		// events may replace the retained triage analysis.
 		outcome, ok := s.admitAutomaticAgentTask(ctx, w, event)

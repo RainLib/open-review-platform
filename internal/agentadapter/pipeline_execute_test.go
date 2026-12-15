@@ -54,6 +54,7 @@ func TestPipelineExecutePublishesOnlyValidatedDraftChange(t *testing.T) {
 		branchOccupied     bool
 	}{
 		{name: "orca_managed", orca: true},
+		{name: "orca_fleet", orca: true},
 		{name: "draft_created"},
 		{name: "campaign_replace", campaignMode: "replace"},
 		{name: "campaign_base_changed", campaignMode: "replace", changedIssue: true},
@@ -292,7 +293,7 @@ func TestPipelineExecutePublishesOnlyValidatedDraftChange(t *testing.T) {
 				pipeline.VerificationProfileFile = profilePath
 				if scenario.orca {
 					pipeline.HTTPClient = server.Client()
-					setupOrcaFixture(t, &pipeline, &submission)
+					setupOrcaFixture(t, &pipeline, &submission, scenario.name == "orca_fleet")
 				}
 				pipeline.verifyCommand = func(_ context.Context, workspace string, _ VerificationProfile) (VerificationEvidence, error) {
 					body, err := os.ReadFile(filepath.Join(workspace, "README.md"))

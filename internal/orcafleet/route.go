@@ -77,7 +77,14 @@ func OpenQueue(root, file string) (*Queue, error) {
 		return nil, fmt.Errorf("private Orca route file required")
 	}
 	var r Route
-	if !filepath.IsAbs(file) || readJSON(file, 16384, &r) != nil || !r.valid() {
+	if !filepath.IsAbs(file) {
+		return nil, fmt.Errorf("absolute route file required")
+	}
+	if readJSON(file, 16384, &r) != nil || !r.valid() {
+		var f Fleet
+		if readJSON(file, 256<<10, &f) == nil {
+			return newFleet(root, f)
+		}
 		return nil, fmt.Errorf("invalid Orca route file")
 	}
 	return &Queue{root: root, route: r}, nil
@@ -85,6 +92,9 @@ func OpenQueue(root, file string) (*Queue, error) {
 
 func (q *Queue) Route() Route { return q.route }
 func (q *Queue) enabled() bool {
+	if q.parent != "" && exists(q.parent, "paused") {
+		return false
+	}
 	_, err := os.Lstat(filepath.Join(q.root, "paused"))
 	return errors.Is(err, os.ErrNotExist)
 }
@@ -96,6 +106,9 @@ func (q *Queue) Pause() error {
 	return err
 }
 func (q *Queue) Resume() error {
+	if err := os.Remove(filepath.Join(q.root, "drain")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	err := os.Remove(filepath.Join(q.root, "paused"))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -109,19 +122,38 @@ type pulse struct {
 }
 
 func (q *Queue) Ready() error {
+	if q.fleet != nil {
+		_, err := q.choose(Ticket{}, nil)
+		return err
+	}
 	var p pulse
 	if !q.enabled() || readJSON(filepath.Join(q.root, "bridge.json"), 1024, &p) != nil || p.RouteSHA != q.route.hash() || time.Since(p.At) < 0 || time.Since(p.At) > 30*time.Second {
 		return fmt.Errorf("Orca route paused, mismatched or offline")
 	}
 	return nil
 }
+
+// Register records a verified identity only. Capacity also requires a live Serve heartbeat.
+func (c *Client) Register(ctx context.Context, q *Queue) error {
+	if q.fleet != nil {
+		return errors.New("select a node")
+	}
+	if err := c.Preflight(ctx, q.route); err != nil {
+		return err
+	}
+	return replaceJSON(q.root, "registered.json", pulse{q.route.hash(), time.Now().UTC()})
+}
+
 func (q *Queue) heartbeat() error {
-	f, err := os.CreateTemp(q.root, ".pulse-")
+	return replaceJSON(q.root, "bridge.json", pulse{q.route.hash(), time.Now().UTC()})
+}
+func replaceJSON(root, name string, value any) error {
+	f, err := os.CreateTemp(root, ".pulse-")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(f.Name())
-	err = json.NewEncoder(f).Encode(pulse{q.route.hash(), time.Now().UTC()})
+	err = json.NewEncoder(f).Encode(value)
 	closeErr := f.Close()
 	if err != nil {
 		return err
@@ -129,7 +161,7 @@ func (q *Queue) heartbeat() error {
 	if closeErr != nil {
 		return closeErr
 	}
-	return os.Rename(f.Name(), filepath.Join(q.root, "bridge.json"))
+	return os.Rename(f.Name(), filepath.Join(root, name))
 }
 
 func (c *Client) Preflight(ctx context.Context, r Route) error {

@@ -1320,7 +1320,7 @@ function AttemptSummary({
         <div className="mt-3 rounded-lg border border-[var(--ls-border)] p-3">
           <p className="text-xs font-semibold">{t("Managed by Orca")}</p>
           <p className="mt-1 break-all font-mono text-xs text-[var(--ls-text-secondary)]">
-            {attempt.orca.run_id} · {attempt.orca.task_id} · {attempt.orca.dispatch_id}
+            {attempt.orca.node && `${attempt.orca.node} · `}{attempt.orca.run_id} · {attempt.orca.task_id} · {attempt.orca.dispatch_id}
           </p>
         </div>
       ) : null}

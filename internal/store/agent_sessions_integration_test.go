@@ -211,7 +211,7 @@ func TestSessionQuestionsAndTakeover(t *testing.T) {
 	ctx := context.Background()
 	s, slug, task, plan, n, exec, must := sessionFixture(t)
 	exec(`INSERT INTO provider_actor_mappings(tenant_id,provider,external_id,subject) VALUES($1,'github','coord-owner','owner'),($1,'github','coord-reviewer','reviewer')`, task.TenantID)
-	event := domain.AgentTaskCommandEvent{Provider: "github", APIBaseURL: task.APIBaseURL, InstallationExternalID: n.InstallationID.String(), Repository: n.Repository, IssueNumber: task.OriginNumber, IssueRevision: task.OriginRevision, ActorExternalID: "coord-owner", DeliveryID: uuid.NewString(), CommentExternalID: "1001", Body: "@openreview status"}
+	event := domain.AgentTaskCommandEvent{Provider: "github", APIBaseURL: task.APIBaseURL, InstallationExternalID: n.InstallationID.String(), Repository: n.Repository, IssueNumber: task.OriginNumber, IssueTitle: "Fix bounded retry status in the worker", IssueBody: "Observed behavior: final failures disappear. Expected behavior: retain the final failure and retry exactly twice.\n## Acceptance criteria\n- Retry exactly twice\n- Show the final failure", IssueRevision: task.OriginRevision, ActorExternalID: "coord-owner", DeliveryID: uuid.NewString(), CommentExternalID: "1001", Body: "@openreview status"}
 	_, err := s.ProcessAgentTaskCommand(ctx, event, "status", event.Body)
 	must(err)
 	event.Body = "@openreview analyze " + plan.ID.String()
@@ -266,10 +266,13 @@ func TestSessionQuestionsAndTakeover(t *testing.T) {
 	event.ActorExternalID = "coord-owner"
 	event.DeliveryID = uuid.NewString()
 	event.CommentExternalID = "1003"
-	event.IssueRevision = "different"
+	title := event.IssueTitle
+	event.IssueTitle += " changed"
+	event.IssueRevision = domain.AgentIssueRevision(event.Provider, event.APIBaseURL, event.Repository, event.IssueNumber, event.IssueTitle, event.IssueBody)
 	if send().Accepted {
 		t.Fatal("wrong revision")
 	}
+	event.IssueTitle = title
 	event.IssueRevision = task.OriginRevision
 	event.DeliveryID = uuid.NewString()
 	event.CommentExternalID = "1004"

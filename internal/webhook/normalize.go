@@ -247,11 +247,12 @@ func NormalizeGitHubIssue(deliveryID string, body []byte, now time.Time) (domain
 			CloneURL string `json:"clone_url"`
 		} `json:"repository"`
 		Issue struct {
-			Number int    `json:"number"`
-			State  string `json:"state"`
-			Title  string `json:"title"`
-			Body   string `json:"body"`
-			User   struct {
+			Number  int       `json:"number"`
+			State   string    `json:"state"`
+			Updated time.Time `json:"updated_at"`
+			Title   string    `json:"title"`
+			Body    string    `json:"body"`
+			User    struct {
 				Login string `json:"login"`
 				Type  string `json:"type"`
 			} `json:"user"`
@@ -266,9 +267,26 @@ func NormalizeGitHubIssue(deliveryID string, body []byte, now time.Time) (domain
 	if err := decoder.Decode(&payload); err != nil {
 		return domain.ProviderIssueEvent{}, false, fmt.Errorf("decode GitHub issues payload: %w", err)
 	}
-	var addedLabel string
+	var addedLabel, removedLabel string
 	switch payload.Action {
 	case "opened", "edited", "reopened":
+		if payload.Issue.State == "closed" {
+			payload.Action = "closed"
+		}
+	case "closed":
+		if payload.Issue.State != "closed" {
+			return domain.ProviderIssueEvent{}, false, nil
+		}
+	case "unlabeled":
+		removedLabel = strings.TrimSpace(payload.Label.Name)
+		if payload.Issue.State != "open" || removedLabel == "" {
+			return domain.ProviderIssueEvent{}, false, nil
+		}
+		for _, label := range payload.Issue.Labels {
+			if strings.EqualFold(strings.TrimSpace(label.Name), removedLabel) {
+				return domain.ProviderIssueEvent{}, false, nil
+			}
+		}
 	case "labeled":
 		addedLabel = strings.TrimSpace(payload.Label.Name)
 		if payload.Issue.State != "open" || addedLabel == "" ||
@@ -297,7 +315,7 @@ func NormalizeGitHubIssue(deliveryID string, body []byte, now time.Time) (domain
 		EventName: "issues", InstallationExternalID: installationID, Repository: payload.Repository.FullName,
 		IssueNumber: payload.Issue.Number, Action: payload.Action, Title: boundedRunes(payload.Issue.Title, 500),
 		Body: boundedRunes(payload.Issue.Body, 30000), Author: boundedRunes(payload.Issue.User.Login, 255), AuthorType: payload.Issue.User.Type,
-		Labels: labels, AddedLabel: addedLabel, Payload: append(json.RawMessage(nil), body...), ReceivedAt: now.UTC(),
+		Labels: labels, AddedLabel: addedLabel, RemovedLabel: removedLabel, SourceTime: payload.Issue.Updated, Payload: append(json.RawMessage(nil), body...), ReceivedAt: now.UTC(),
 	}, true, nil
 }
 
@@ -556,6 +574,8 @@ func NormalizeGitLabIssue(deliveryID string, body []byte, now time.Time) (domain
 			WebURL            string      `json:"web_url"`
 		} `json:"project"`
 		ObjectAttributes struct {
+			Updated     string      `json:"updated_at"`
+			State       string      `json:"state"`
 			Action      string      `json:"action"`
 			ProjectID   json.Number `json:"project_id"`
 			IID         int         `json:"iid"`
@@ -576,8 +596,15 @@ func NormalizeGitLabIssue(deliveryID string, body []byte, now time.Time) (domain
 	if err := decoder.Decode(&payload); err != nil {
 		return domain.ProviderIssueEvent{}, false, fmt.Errorf("decode GitLab issue payload: %w", err)
 	}
-	if payload.ObjectKind != "issue" || (payload.ObjectAttributes.Action != "open" && payload.ObjectAttributes.Action != "update" && payload.ObjectAttributes.Action != "reopen") {
+	if payload.ObjectKind != "issue" || (payload.ObjectAttributes.Action != "open" && payload.ObjectAttributes.Action != "update" && payload.ObjectAttributes.Action != "reopen" && payload.ObjectAttributes.Action != "close") {
 		return domain.ProviderIssueEvent{}, false, nil
+	}
+	if payload.ObjectAttributes.State == "closed" {
+		payload.ObjectAttributes.Action = "close"
+	}
+	updated, _ := time.Parse(time.RFC3339Nano, payload.ObjectAttributes.Updated)
+	if updated.IsZero() {
+		updated, _ = time.Parse("2006-01-02 15:04:05 MST", payload.ObjectAttributes.Updated)
 	}
 	if payload.User.Bot || strings.HasSuffix(strings.ToLower(payload.User.Username), "-bot") || openReviewIssueMarker(payload.ObjectAttributes.Description) {
 		return domain.ProviderIssueEvent{}, false, nil
@@ -608,7 +635,7 @@ func NormalizeGitLabIssue(deliveryID string, body []byte, now time.Time) (domain
 	return domain.ProviderIssueEvent{
 		Provider: domain.ProviderGitLab, APIBaseURL: providerAPIBase, DeliveryID: deliveryID,
 		EventName: "Issue Hook", InstallationExternalID: projectID, Repository: payload.Project.PathWithNamespace,
-		IssueNumber: payload.ObjectAttributes.IID, Action: payload.ObjectAttributes.Action, Title: boundedRunes(payload.ObjectAttributes.Title, 500),
+		IssueNumber: payload.ObjectAttributes.IID, SourceTime: updated, Action: payload.ObjectAttributes.Action, Title: boundedRunes(payload.ObjectAttributes.Title, 500),
 		Body: boundedRunes(payload.ObjectAttributes.Description, 30000), Author: boundedRunes(payload.User.Username, 255), AuthorType: "User",
 		Labels: labels, Payload: append(json.RawMessage(nil), body...), ReceivedAt: now.UTC(),
 	}, true, nil

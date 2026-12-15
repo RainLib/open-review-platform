@@ -13,6 +13,10 @@ import (
 // Issue webhook for triage and repository-policy admission. Admitted webhook
 // payloads are retained in the instance-scoped delivery ledger.
 type ProviderIssueEvent struct {
+	SourceTime   time.Time
+	ScanClaimID  uuid.UUID `json:"-"`
+	RemovedLabel string
+
 	Provider               Provider
 	APIBaseURL             string
 	DeliveryID             string
@@ -308,4 +312,12 @@ func (reaction ProviderIssueFeedbackReaction) Valid() bool {
 	return strings.TrimSpace(reaction.ExternalID) != "" &&
 		strings.TrimSpace(reaction.ActorExternalID) != "" &&
 		(reaction.Kind == "useful" || reaction.Kind == "not_useful")
+}
+
+type IssueScan struct {
+	ID uuid.UUID
+	ReviewJob
+	Scope string
+	Since time.Time
+	Page  int
 }

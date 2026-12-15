@@ -18,7 +18,7 @@ import (
 
 // A disposable CLI fixture implements the installed Orca JSON protocol.
 // Git applies the candidate and pushes to a real, local bare repository.
-func setupOrcaFixture(t *testing.T, p *Pipeline, s *Submission) {
+func setupOrcaFixture(t *testing.T, p *Pipeline, s *Submission, fleet bool) {
 	t.Helper()
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -56,6 +56,14 @@ esac
 	}
 	route := orcafleet.Route{Repository: deliveryRepository(*s), Run: "run_fixture", OrcaRepo: "project", Environment: "isolated", Coordinator: "coordinator", Model: "model-one", Agent: "codex", Installation: s.Task.InstallationID, Verifier: verifier, WorktreeRoot: "/worktrees"}
 	raw, _ := json.Marshal(route)
+	if fleet {
+		n := orcafleet.Node{Name: "first", Account: "shared", Capacity: 1, AccountLimit: 1, DailyTokens: 30, ReserveTokens: 30, DailyMicros: 10, ReserveMicros: 10, Route: route}
+		other := n
+		other.Name = "offline"
+		other.Route.Environment = "absent"
+		other.Route.Run = "run_absent"
+		raw, _ = json.Marshal(orcafleet.Fleet{Mode: "active", Nodes: []orcafleet.Node{other, n}})
+	}
 	exchange := filepath.Join(root, "exchange")
 	if err := os.Mkdir(exchange, 0700); err != nil {
 		t.Fatal(err)
@@ -65,6 +73,12 @@ esac
 		t.Fatal(err)
 	}
 	p.OrcaDelivery = q
+	if fleet {
+		q, err = q.NodeQueue("first")
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	name := "openreview-" + s.AttemptID
 	mount := filepath.Join(root, "mirror")
 	if err := os.MkdirAll(filepath.Join(mount, name), 0700); err != nil {

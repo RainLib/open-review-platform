@@ -72,6 +72,9 @@ var sha = regexp.MustCompile("^[a-f0-9]{40}([a-f0-9]{24})?$")
 // Ticket contains no provider or callback credentials. It is created by the
 // sandbox adapter only after its ordinary signed Start gate.
 type Ticket struct {
+	Run           string                        `json:"required_run,omitempty"`
+	ContextPaths  []string                      `json:"context_paths,omitempty"`
+	Prerequisites []domain.WorkPlanPrerequisite `json:"prerequisites,omitempty"`
 	Repository
 	RouteSHA  string    `json:"route_sha256"`
 	Criteria  []string  `json:"acceptance_criteria"`
@@ -90,7 +93,7 @@ type Ticket struct {
 func (t Ticket) valid() bool {
 	id, err := uuid.Parse(t.AttemptID)
 	return err == nil && id != uuid.Nil && id.String() == t.AttemptID && t.Repository.valid() &&
-		t.Origin == "issue" && t.Number > 0 &&
+		t.Origin == "issue" && t.Number > 0 && (t.Run == "" || domain.ValidOrcaRunID(t.Run)) && domain.ValidWorkPlanPrerequisites(t.Prerequisites) &&
 		len(t.Revision) > 0 && len(t.Revision) <= 200 && len(t.BaseRef) > 0 && len(t.BaseRef) <= 500 &&
 		!strings.ContainsAny(t.Revision+t.BaseRef, "\x00\r\n") && sha.MatchString(t.BaseSHA) &&
 		strings.TrimSpace(t.Plan) != "" && len(t.Plan) <= 96<<10 && digest([]byte(t.Plan)) == t.PlanSHA &&
@@ -107,13 +110,22 @@ func digest(data []byte) string {
 }
 
 type Queue struct {
-	root  string
-	route Route
+	fleet  *Fleet
+	node   *Node
+	parent string
+	root   string
+	route  Route
 }
 
 func (q *Queue) AwaitPatch(ctx context.Context, t Ticket, bind func(Receipt) error) ([]byte, error) {
+	if q.fleet != nil {
+		return q.schedule(ctx, t, bind)
+	}
 	t.RouteSHA = q.route.hash()
-	if q.Ready() != nil || q.route.Repository != t.Repository || q.route.Agent != t.Agent || !t.valid() || !time.Now().Before(t.Deadline) {
+	if t.Run != "" && t.Run != q.route.Run {
+		return nil, fmt.Errorf("approved Run mismatch")
+	}
+	if (q.node == nil && q.Ready() != nil) || !q.assigned(t) || q.route.Repository != t.Repository || q.route.Agent != t.Agent || !t.valid() || !time.Now().Before(t.Deadline) {
 		return nil, fmt.Errorf("invalid or expired approved Orca handoff")
 	}
 	ctx, cancel := context.WithDeadline(ctx, t.Deadline)
@@ -152,10 +164,22 @@ func (q *Queue) AwaitPatch(ctx context.Context, t Ticket, bind func(Receipt) err
 			renewAt = time.Now().Add(ticketRenewEvery)
 		}
 
+		if q.node != nil && !bound && (q.Ready() != nil || exists(q.root, "drain")) && !exists(dir, claimFile) {
+			// This marker competes atomically with worker-start's immutable claim.
+			if publish(dir, claimFile, "withdrawn") == nil {
+				if err := publish(dir, "settled.json", "withdrawn"); err != nil {
+					return nil, err
+				}
+				return nil, errUnclaimed
+			}
+		}
 		if !bound && exists(dir, receiptFile) {
 			r, err := loadReceipt(dir, t)
 			if err != nil {
 				return nil, err
+			}
+			if q.node != nil {
+				r.Node = q.node.Name
 			}
 			if err = bind(r); err != nil {
 				return nil, err

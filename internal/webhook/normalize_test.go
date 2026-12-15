@@ -211,3 +211,16 @@ func TestWorkPlanIssuesDoNotReenterProviderTriage(t *testing.T) {
 		t.Fatalf("GitLab publication reentered triage: %v %v", ok, err)
 	}
 }
+
+func TestIssueWithdrawalEvents(t *testing.T) {
+	github := []byte(`{"action":"unlabeled","label":{"name":"cloud"},"installation":{"id":123},"repository":{"full_name":"acme/api","clone_url":"https://github.com/acme/api.git"},"issue":{"number":8,"state":"open","updated_at":"2026-12-10T10:00:00Z","title":"test","user":{"type":"User","login":"me"},"labels":[]}}`)
+	e, ok, err := NormalizeGitHubIssue("drop", github, time.Now())
+	if err != nil || !ok || e.RemovedLabel != "cloud" || e.SourceTime.IsZero() {
+		t.Fatal(e, err)
+	}
+	gitlab := []byte(`{"object_kind":"issue","project":{"id":123,"path_with_namespace":"acme/api","git_http_url":"https://gitlab.example/acme/api.git"},"object_attributes":{"action":"update","project_id":123,"iid":8,"title":"Issue","state":"closed","updated_at":"2026-12-10 10:00:00 UTC"},"user":{"username":"me"}}`)
+	g, ok, err := NormalizeGitLabIssue("close", gitlab, time.Now())
+	if err != nil || !ok || g.Action != "close" || !g.SourceTime.Equal(e.SourceTime) {
+		t.Fatal(g, err)
+	}
+}

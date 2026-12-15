@@ -32,7 +32,13 @@ func (c *Client) Serve(ctx context.Context, q *Queue, mount string) error {
 	defer os.Remove(filepath.Join(q.root, "bridge.json"))
 	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()
-	next := time.Time{}
+	if err := c.Register(ctx, q); err != nil {
+		return err
+	}
+	if err := q.heartbeat(); err != nil {
+		return err
+	}
+	next := time.Now().Add(10 * time.Second)
 	for {
 		if time.Now().After(next) {
 			if err := c.Preflight(ctx, q.route); err != nil {
@@ -91,18 +97,29 @@ func (c *Client) advance(ctx context.Context, q *Queue, mount, dir string) error
 	live := requireActiveTicket(dir, t, time.Now()) == nil
 	if !exists(dir, receiptFile) {
 		if exists(dir, claimFile) {
+			var marker string
+			if readJSON(filepath.Join(dir, claimFile), 128, &marker) == nil && marker == "withdrawn" {
+				return nil
+			}
 			return fmt.Errorf("unconfirmed launch, inspect Run and recover the original Dispatch")
 		}
 		if !live {
 			return publish(dir, "settled.json", "expired_before_launch")
 		}
-		if !q.enabled() {
+		if !q.enabled() || exists(q.root, "drain") {
 			return nil
+		}
+		if !q.assigned(t) {
+			return errors.New("missing or superseded fleet assignment")
 		}
 		if err := q.Ready(); err != nil {
 			return err
 		}
-		if _, err := c.start(ctx, dir, t, q.route); err != nil {
+		if _, err := c.start(ctx, dir, t, q); err != nil {
+			var marker string
+			if readJSON(filepath.Join(dir, claimFile), 128, &marker) == nil && marker == "withdrawn" {
+				return nil
+			}
 			return err
 		}
 		return nil

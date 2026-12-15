@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/RainLib/open-review-platform/internal/agentdecision"
 	"github.com/RainLib/open-review-platform/internal/agentplan"
@@ -55,6 +56,7 @@ func main() {
 	}
 	defer consumer.Close()
 	resolver := agenttasksource.Resolver{Resolver: credentialResolver, AllowGitLabHTTP: cfg.Environment == "development" && cfg.GitLab.AllowHTTP}
+	go scanIssues(ctx, database, resolver)
 	err = consumer.Consume(ctx, sourceQueue, sourceConsumer, func(ctx context.Context, body []byte) error {
 		done := reporter.BeginTask()
 		defer done()
@@ -154,4 +156,37 @@ func sourceTaskID(payload map[string]any) (uuid.UUID, error) {
 		return uuid.Nil, fmt.Errorf("parse agent task source task_id: %w", err)
 	}
 	return id, nil
+}
+
+func scanIssues(ctx context.Context, db *store.PostgresStore, resolver agenttasksource.Resolver) {
+	tick := time.NewTicker(3 * time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+		scan, err := db.ClaimIssueScan(ctx)
+		if err != nil {
+			log.Print("Issue reconciliation claim unavailable")
+			continue
+		}
+		if scan.ID == uuid.Nil {
+			continue
+		}
+		readCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+		events, more, err := resolver.ScanIssues(readCtx, scan)
+		if err == nil {
+			for _, e := range events {
+				if _, err = db.ProcessAutomaticAgentTask(readCtx, e); err != nil {
+					break
+				}
+			}
+		}
+		cancel()
+		if finishErr := db.FinishIssueScan(ctx, scan.ID, more, err == nil); finishErr != nil || err != nil {
+			log.Print("Issue reconciliation page incomplete")
+		}
+	}
 }
