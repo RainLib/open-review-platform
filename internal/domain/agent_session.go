@@ -33,6 +33,8 @@ type AgentTurn struct {
 	FinishedAt  *time.Time `json:"finished_at,omitempty"`
 }
 type SessionAction struct {
+	PermitID   uuid.UUID `json:"permit_id"`
+	Digest     string    `json:"digest"`
 	HandoffID  uuid.UUID `json:"handoff_id"`
 	QuestionID uuid.UUID `json:"question_id"`
 	Text       string    `json:"text"`

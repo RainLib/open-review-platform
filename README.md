@@ -87,6 +87,8 @@ See the [Orca fleet runbook](docs/runbooks/orca-fleet.md) for shadow admission, 
 
 See the [Orca collaboration runbook](docs/runbooks/orca-collaboration.md) for aggregate planning, human assignment, business questions, Draft revisions, cross-repository evidence and handoffs.
 
+The [Orca automation runbook](docs/runbooks/orca-automation.md) covers one-time read-only analysis, merge previews, per-commit approvals, provider switches and recovery.
+
 The [session runbook](docs/runbooks/agent-sessions.md) covers Orca tracking, concurrent Codex threads, and read-only failover. Admins can ask questions, reply, and take over tasks from GitHub or GitLab Issues and Agent Work. Optional shared patch generation keeps a separate checkout and verifier for each task.
 
 ```mermaid

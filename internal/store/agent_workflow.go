@@ -242,6 +242,9 @@ func requireAgentWorkflowCriteriaTx(ctx context.Context, tx pgx.Tx, task domain.
 // The read-only provider worker leases delivery observation separately from
 // coding. It cannot re-run a CLI or grant write capability.
 type AgentWorkflowTarget struct {
+	PreviewID             uuid.UUID
+	RepositoryID          string
+	MergeAction           string
 	RequireDraftOwnership bool
 	Task                  domain.AgentTask
 	Attempt               domain.AgentTaskAttempt

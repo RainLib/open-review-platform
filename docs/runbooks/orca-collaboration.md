@@ -2,6 +2,8 @@
 
 从 [Orca 节点池](orca-fleet.md) 升级时，先排空执行与发布，备份控制库，运行 `go run ./cmd/migrate` 到 `000135_aggregate_planner_label.sql`。一起升级控制 API、Runner、Publisher、Web、Adapter 和 `openreview-orca`。先在测试租户核对登记和路由，最后再启用业务问答。升级不会自动启动 Planner、Worker 或打开问答。
 
+如需评估受管变更的合并资格，继续阅读 [Orca 只读预授权与低风险合并](orca-automation.md)。默认保留人工合并。
+
 ## 数据流与写入权
 
 ```mermaid

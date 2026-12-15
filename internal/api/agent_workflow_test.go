@@ -92,6 +92,7 @@ func TestAgentSessionActions(t *testing.T) {
 		err  error
 		code int
 	}{
+		{`{"action":"approve_merge","permit_id":"` + uuid.NewString() + `","request_id":"` + uuid.NewString() + `","digest":"` + strings.Repeat("b", 40) + `","revision":3}`, nil, 202},
 		{action, nil, 202}, {action, store.ErrConflict, 409}, {action, store.ErrForbidden, 403}, {action, store.ErrNotFound, 404},
 		{`{"action":"analysis","prompt":"untrusted"}`, nil, 400}, {`{"action":"analysis","node":"selected"}`, nil, 400},
 	} {

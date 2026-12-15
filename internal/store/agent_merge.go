@@ -15,9 +15,9 @@ import (
 
 var errMergeRequiresHuman = fmt.Errorf("risk review requires human acceptance: %w", ErrConflict)
 
-// mergeTargetTx reloads all authority and evidence under the same transaction.
+// mergeEvidenceTx reloads all authority and evidence under the same transaction.
 // No provider observation or same-SHA review from a different PR is authority.
-func mergeTargetTx(ctx context.Context, tx pgx.Tx, taskID, attemptID, runID uuid.UUID) (*AgentWorkflowTarget, error) {
+func mergeEvidenceTx(ctx context.Context, tx pgx.Tx, taskID, attemptID, runID uuid.UUID) (*AgentWorkflowTarget, error) {
 	t := &AgentWorkflowTarget{RequireDraftOwnership: true}
 	var err error
 	t.Task, err = scanAgentTask(tx.QueryRow(ctx, `SELECT `+agentTaskColumns+` FROM agent_tasks WHERE id=$1 FOR UPDATE`, taskID))
@@ -38,22 +38,26 @@ func mergeTargetTx(ctx context.Context, tx pgx.Tx, taskID, attemptID, runID uuid
 	}
 	var current domain.AgentWorkflowPolicy
 	var slug, ext, credential string
-	err = tx.QueryRow(ctx, `SELECT p.workflow,tenant.slug,i.external_id,i.credential_ref FROM agent_task_policies p
+	err = tx.QueryRow(ctx, `SELECT p.workflow,tenant.slug,i.external_id,i.credential_ref,inv.external_id FROM agent_task_policies p
  JOIN provider_installations i ON i.id=$5 AND i.tenant_id=p.tenant_id AND i.provider=p.provider AND i.api_base_url=p.api_base_url AND i.active AND i.verification_state='verified'
  JOIN tenants tenant ON tenant.id=p.tenant_id
  JOIN provider_repository_inventory inv ON inv.installation_id=i.id AND inv.name=p.repository AND NOT inv.archived
- WHERE p.tenant_id=$1 AND p.provider=$2 AND p.api_base_url=$3 AND p.repository=$4 AND p.mode='manual' FOR SHARE OF p,i,inv`, t.Task.TenantID, t.Task.Provider, t.Task.APIBaseURL, t.Task.Repository, t.Task.InstallationID).Scan(&current, &slug, &ext, &credential)
+ WHERE p.tenant_id=$1 AND p.provider=$2 AND p.api_base_url=$3 AND p.repository=$4 AND p.mode='manual' AND p.revision=$6 FOR SHARE OF p,i,inv`, t.Task.TenantID, t.Task.Provider, t.Task.APIBaseURL, t.Task.Repository, t.Task.InstallationID, t.Task.PolicyRevision).Scan(&current, &slug, &ext, &credential, &t.RepositoryID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrConflict
 	}
 	if err != nil {
 		return nil, err
 	}
-	if !current.Valid() || !current.AutoMergeLowRisk {
+	ready, err := workPlanStartAllowedTx(ctx, tx, taskID, attemptID)
+	if err != nil {
+		return nil, err
+	}
+	if !ready || t.RepositoryID == "" || !current.Valid() || !current.AutoMergeLowRisk {
 		return nil, ErrConflict
 	}
 	var allowed bool
-	err = tx.QueryRow(ctx, `SELECT a.provider_state IN ('open','ready','merged') AND a.provider_head_sha=a.head_sha AND a.provider_observed_at>now()-interval '2 minutes'
+	err = tx.QueryRow(ctx, `SELECT coalesce(a.provider_state IN ('open','ready','merged') AND a.provider_head_sha=a.head_sha AND a.provider_observed_at>now()-interval '2 minutes' AND a.provider_observed_at<=now()+interval '5 seconds',false)
  AND NOT EXISTS(SELECT 1 FROM agent_tasks n WHERE n.tenant_id=t.tenant_id AND n.execution_branch=t.execution_branch AND (n.created_at,n.id)>(t.created_at,t.id))
  AND NOT EXISTS(SELECT 1 FROM agent_task_attempts n WHERE n.task_id=t.id AND (n.created_at,n.id)>(att.created_at,att.id))
  FROM agent_task_acceptances a JOIN agent_tasks t ON t.id=a.task_id JOIN agent_task_attempts att ON att.id=a.attempt_id WHERE t.id=$1`, taskID).Scan(&allowed)
@@ -79,7 +83,7 @@ func mergeTargetTx(ctx context.Context, tx pgx.Tx, taskID, attemptID, runID uuid
  JOIN review_merge_gate_decisions g ON g.run_id=r.id
  JOIN review_execution_plans ep ON ep.run_id=r.id
  JOIN review_provider_check_observations o ON o.run_id=r.id
- `+agentReviewBinding+` AND r.id=$10 AND r.state='completed' AND g.enabled AND g.conclusion='success'
+ `+agentReviewBinding+` AND r.id=$10 AND r.state='completed' AND g.enabled AND g.conclusion='success' AND g.blocking_findings=0 AND j.state='succeeded' AND request.current_run_id=r.id AND r.base_sha=j.base_sha
  AND r.id=(SELECT r2.id FROM review_requests q2 JOIN review_runs r2 ON r2.request_id=q2.id
  WHERE q2.tenant_id=request.tenant_id AND q2.installation_id=request.installation_id AND q2.provider=request.provider
  AND q2.api_base_url=request.api_base_url AND q2.repository=request.repository AND q2.review_number=request.review_number
@@ -90,7 +94,7 @@ func mergeTargetTx(ctx context.Context, tx pgx.Tx, taskID, attemptID, runID uuid
 	if err != nil {
 		return nil, err
 	}
-	if baseSHA == "" || headRef != t.Attempt.BranchName || reviewBase != baseRef {
+	if t.Task.OriginKind == "issue" && baseSHA != t.Task.SourceBaseSHA || !mergeCommitSHA.MatchString(baseSHA) || !mergeCommitSHA.MatchString(a.HeadSHA) || headRef != t.Attempt.BranchName || reviewBase != baseRef {
 		return nil, ErrConflict
 	}
 	if ready, _ := domain.AgentChecksReady(observation, t.Task.Workflow, a.HeadSHA, t.Attempt.PullRequestNumber); !ready {
@@ -105,15 +109,6 @@ func mergeTargetTx(ctx context.Context, tx pgx.Tx, taskID, attemptID, runID uuid
 	}
 	if classification.SourceRevision != t.Task.OriginRevision || classification.NextAction != "await_plan_approval" {
 		return nil, ErrConflict
-	}
-	for _, e := range classification.Evaluation {
-		if e.Stage == "model" {
-			for _, signal := range e.Signals {
-				if signal == "human" || signal == "reject" || signal == "context" || signal == "uncertain" {
-					return nil, errMergeRequiresHuman
-				}
-			}
-		}
 	}
 	criteria, proof, err := loadAgentCriterionEvidence(ctx, tx, taskID, attemptID, a.HeadSHA)
 	if err != nil {
@@ -151,6 +146,8 @@ func (s *PostgresStore) ClaimAgentMerge(ctx context.Context, worker string, scop
 	defer tx.Rollback(ctx)
 	_, err = tx.Exec(ctx, `INSERT INTO agent_merge_ledger(attempt_id,task_id,review_run_id,head_sha)
  SELECT a.attempt_id,a.task_id,a.review_run_id,a.head_sha FROM agent_task_acceptances a JOIN agent_tasks t ON t.id=a.task_id
+ JOIN agent_merge_previews x ON x.attempt_id=a.attempt_id AND x.review_run_id=a.review_run_id
+ AND x.revoked_at IS NULL AND x.started_at IS NULL AND x.expires_at>now() AND x.approved_by IS NOT NULL
  LEFT JOIN agent_merge_ledger l ON l.attempt_id=a.attempt_id
  WHERE a.state='awaiting_acceptance' AND a.decision='' AND a.review_run_id IS NOT NULL AND t.workflow->>'auto_merge_low_risk'='true'
  AND (l.attempt_id IS NULL OR l.review_run_id<>a.review_run_id) AND `+agentMergeScopeSQL+`
@@ -171,6 +168,8 @@ func (s *PostgresStore) ClaimAgentMerge(ctx context.Context, worker string, scop
 	for {
 		var taskID, attemptID, runID uuid.UUID
 		err = tx.QueryRow(ctx, `SELECT l.task_id,l.attempt_id,l.review_run_id FROM agent_merge_ledger l JOIN agent_tasks t ON t.id=l.task_id
+ JOIN agent_merge_previews x ON x.attempt_id=l.attempt_id AND x.review_run_id=l.review_run_id
+ AND x.revoked_at IS NULL AND x.started_at IS NULL AND x.expires_at>now() AND x.approved_by IS NOT NULL
  WHERE l.state IN ('ready','retry') AND l.available_at<=now() AND (l.locked_until IS NULL OR l.locked_until<now()) AND `+agentMergeScopeSQL+`
  ORDER BY l.available_at,l.attempt_id FOR UPDATE OF l SKIP LOCKED LIMIT 1`, scope.GitHubAPIBase, scope.GitLabAPIBase, scope.GitLabRepositories).Scan(&taskID, &attemptID, &runID)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -221,6 +220,7 @@ func (s *PostgresStore) ClaimAgentMerge(ctx context.Context, worker string, scop
 type agentMergeAuthority struct {
 	JobID, TenantID, InstallationID                uuid.UUID
 	Provider                                       domain.Provider
+	RepositoryID                                   string
 	APIBaseURL, Repository, InstallationExternalID string
 	ReviewNumber                                   int
 	HeadRef, BaseRef, BaseSHA, HeadSHA             string
@@ -228,16 +228,22 @@ type agentMergeAuthority struct {
 
 func mergeAuthority(t AgentWorkflowTarget) agentMergeAuthority {
 	j := t.Job
-	return agentMergeAuthority{j.ID, j.TenantID, j.InstallationID, j.Provider, j.APIBaseURL, j.Repository, j.InstallationExternalID, j.ReviewNumber, j.HeadRef, j.BaseRef, j.BaseSHA, j.HeadSHA}
+	return agentMergeAuthority{j.ID, j.TenantID, j.InstallationID, j.Provider, t.RepositoryID, j.APIBaseURL, j.Repository, j.InstallationExternalID, j.ReviewNumber, j.HeadRef, j.BaseRef, j.BaseSHA, j.HeadSHA}
 }
 
 var mergeCommitSHA = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
 
 func sameAgentMergeTarget(t *AgentWorkflowTarget, target AgentWorkflowTarget) bool {
-	return target.RequireDraftOwnership && t.Job.ID == target.Job.ID && t.Job.HeadSHA == target.Job.HeadSHA && t.Job.BaseSHA == target.Job.BaseSHA && t.Job.HeadRef == target.Job.HeadRef && t.Job.BaseRef == target.Job.BaseRef && t.Job.ReviewNumber == target.Job.ReviewNumber && t.Job.TenantID == target.Job.TenantID && t.Job.TenantSlug == target.Job.TenantSlug && t.Job.InstallationExternalID == target.Job.InstallationExternalID && t.Job.CredentialRef == target.Job.CredentialRef && t.Job.InstallationID == target.Job.InstallationID && t.Job.Provider == target.Job.Provider && t.Job.APIBaseURL == target.Job.APIBaseURL && t.Job.Repository == target.Job.Repository
+	return target.RequireDraftOwnership && t.PreviewID == target.PreviewID && t.MergeAction == target.MergeAction && t.RepositoryID == target.RepositoryID && t.Job.ID == target.Job.ID && t.Job.HeadSHA == target.Job.HeadSHA && t.Job.BaseSHA == target.Job.BaseSHA && t.Job.HeadRef == target.Job.HeadRef && t.Job.BaseRef == target.Job.BaseRef && t.Job.ReviewNumber == target.Job.ReviewNumber && t.Job.TenantID == target.Job.TenantID && t.Job.TenantSlug == target.Job.TenantSlug && t.Job.InstallationExternalID == target.Job.InstallationExternalID && t.Job.CredentialRef == target.Job.CredentialRef && t.Job.InstallationID == target.Job.InstallationID && t.Job.Provider == target.Job.Provider && t.Job.APIBaseURL == target.Job.APIBaseURL && t.Job.Repository == target.Job.Repository
 }
 
 func (s *PostgresStore) ValidateAgentMergeClaim(ctx context.Context, worker string, target AgentWorkflowTarget) error {
+	return s.validateMerge(ctx, worker, target, false)
+}
+func (s *PostgresStore) BeginAgentMergeWrite(ctx context.Context, worker string, target AgentWorkflowTarget) error {
+	return s.validateMerge(ctx, worker, target, true)
+}
+func (s *PostgresStore) validateMerge(ctx context.Context, worker string, target AgentWorkflowTarget, start bool) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -258,6 +264,16 @@ func (s *PostgresStore) ValidateAgentMergeClaim(ctx context.Context, worker stri
 	}
 	if head != target.Job.HeadSHA || !sameAgentMergeTarget(t, target) {
 		return ErrConflict
+	}
+	if start {
+		tag, e := tx.Exec(ctx, `UPDATE agent_merge_previews x SET started_at=clock_timestamp() WHERE x.id=$1 AND x.started_at IS NULL AND x.revoked_at IS NULL AND x.expires_at>clock_timestamp()
+ AND EXISTS(SELECT FROM agent_merge_ledger l WHERE l.attempt_id=x.attempt_id AND l.locked_until>clock_timestamp())`, target.PreviewID)
+		if e != nil {
+			return e
+		}
+		if tag.RowsAffected() != 1 {
+			return ErrConflict
+		}
 	}
 	return tx.Commit(ctx)
 }
@@ -294,7 +310,11 @@ func (s *PostgresStore) FinishAgentMerge(ctx context.Context, worker string, tar
 		}
 		// A confirmed provider merge is a fact even if authorization changed
 		// during the provider call. Preserve it but never promote acceptance.
-		if e == nil && sameAgentMergeTarget(t, target) {
+		var initiated bool
+		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM agent_merge_previews WHERE id=$1 AND started_at IS NOT NULL AND outcome='eligible')`, target.PreviewID).Scan(&initiated); err != nil {
+			return err
+		}
+		if initiated && e == nil && sameAgentMergeTarget(t, target) {
 			_, proof, e := loadAgentCriterionEvidence(ctx, tx, t.Task.ID, t.Attempt.ID, head)
 			if e != nil {
 				return e
@@ -315,6 +335,27 @@ func (s *PostgresStore) FinishAgentMerge(ctx context.Context, worker string, tar
 			promoted = true
 			if err = queueAggregateStatusForTask(ctx, tx, t.Task, fmt.Sprintf("merged:%s:%s", t.Task.ID, head)); err != nil {
 				return err
+			}
+		}
+	}
+	if state == "merged" {
+		_, err = tx.Exec(ctx, `UPDATE agent_merge_previews SET outcome='merged',result_sha=$2 WHERE id=$1`, target.PreviewID, providerSHA)
+		if err != nil {
+			return err
+		}
+	} else {
+		var sent bool
+		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM agent_merge_previews WHERE id=$1 AND started_at IS NOT NULL)`, target.PreviewID).Scan(&sent); err != nil {
+			return err
+		}
+		if sent {
+			if state == "ready" && target.MergeAction == "draft" {
+				_, err = tx.Exec(ctx, `UPDATE agent_merge_previews SET outcome='ready',checked_at=now()-interval '2 minutes',started_at=NULL,approved_by=NULL,approval_id=NULL,expires_at=NULL WHERE id=$1`, target.PreviewID)
+				if err != nil {
+					return err
+				}
+			} else {
+				state = "needs_attention"
 			}
 		}
 	}

@@ -800,6 +800,11 @@ func (s *PostgresStore) GetAgentTask(ctx context.Context, actor, tenantSlug stri
 	if err = s.loadHandoffRequest(ctx, &detail, actor, role); err != nil {
 		return domain.AgentTaskDetail{}, err
 	}
+	if canManageAgentTasks(role) {
+		if err = s.loadAutomation(ctx, &detail); err != nil {
+			return domain.AgentTaskDetail{}, err
+		}
+	}
 	err = s.loadAgentSessions(ctx, &detail, role)
 	return detail, err
 }

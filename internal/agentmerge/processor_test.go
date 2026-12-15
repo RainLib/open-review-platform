@@ -30,7 +30,7 @@ func (s *fixtureStore) ClaimAgentMerge(context.Context, string, store.AgentMerge
 	}
 	return &s.target, nil
 }
-func (s *fixtureStore) ValidateAgentMergeClaim(context.Context, string, store.AgentWorkflowTarget) error {
+func (s *fixtureStore) BeginAgentMergeWrite(context.Context, string, store.AgentWorkflowTarget) error {
 	s.validations++
 	if s.revoked {
 		return errors.New("revoked")
@@ -49,7 +49,7 @@ func (fixtureResolver) Resolve(context.Context, domain.ReviewJob) (string, error
 }
 
 func TestGitHubExactHeadMergeContract(t *testing.T) {
-	for _, scenario := range []string{"ready", "merge", "robot no review policy", "robot zero approvals", "approval required approved", "codeowners required approved", "approval required null", "codeowners required null", "approval recover", "pending recover", "missing review policy", "missing review count", "missing codeowners policy", "reconcile", "ambiguous reconcile", "mismatched confirmation", "already merged wrong head", "changed head", "changed base", "dirty base", "invalid job sha", "invalid job ref", "wrong repo", "wrong branch", "missing marker", "unprotected", "unprotected draft", "not strict", "bypass", "ruleset", "requested changes", "other reviewer requested changes", "pending with requested changes", "human changes requested", "missing approval", "pending checks", "revoked", "redirect", "ambiguous merge", "missing merge sha", "foreign credential", "foreign origin", "disabled provider"} {
+	for _, scenario := range []string{"repo replaced", "missing required context", "ready", "merge", "robot no review policy", "robot zero approvals", "approval required approved", "codeowners required approved", "approval required null", "codeowners required null", "approval recover", "pending recover", "missing review policy", "missing review count", "missing codeowners policy", "reconcile", "ambiguous reconcile", "mismatched confirmation", "already merged wrong head", "changed head", "changed base", "dirty base", "invalid job sha", "invalid job ref", "wrong repo", "wrong branch", "missing marker", "unprotected", "unprotected draft", "not strict", "bypass", "ruleset", "requested changes", "other reviewer requested changes", "pending with requested changes", "human changes requested", "missing approval", "pending checks", "revoked", "redirect", "ambiguous merge", "missing merge sha", "foreign credential", "foreign origin", "disabled provider"} {
 		t.Run(scenario, func(t *testing.T) {
 			head, base, merged := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40)
 			branch := "agent/fixture"
@@ -57,7 +57,7 @@ func TestGitHubExactHeadMergeContract(t *testing.T) {
 			marker := "<!-- open-review-agent:" + hex.EncodeToString(digest[:]) + " -->"
 			writes := 0
 			graphReads := 0
-			providerMerged := false
+			providerMerged, readySent := false, false
 			var backend *fixtureStore
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Header.Get("Authorization") != "Bearer fixture" {
@@ -99,6 +99,7 @@ func TestGitHubExactHeadMergeContract(t *testing.T) {
 					}
 					_ = json.NewDecoder(r.Body).Decode(&v)
 					if strings.Contains(v.Query, "mutation") {
+						readySent = true
 						writes++
 						if backend.validations != 1 {
 							t.Error("ready without revalidation")
@@ -151,7 +152,7 @@ func TestGitHubExactHeadMergeContract(t *testing.T) {
 					if scenario == "missing marker" {
 						gotMarker = ""
 					}
-					_ = json.NewEncoder(w).Encode(map[string]any{"number": 19, "node_id": "node", "state": "open", "body": gotMarker, "draft": scenario == "ready" || scenario == "unprotected draft", "merged": providerMerged || scenario == "reconcile" || scenario == "already merged wrong head", "merge_commit_sha": merged, "head": map[string]any{"sha": gotHead, "ref": gotBranch, "repo": map[string]string{"full_name": gotRepo}}, "base": map[string]any{"sha": gotBase, "ref": "main", "repo": map[string]string{"full_name": "team/repo"}}})
+					_ = json.NewEncoder(w).Encode(map[string]any{"number": 19, "node_id": "node", "state": "open", "body": gotMarker, "draft": (scenario == "ready" && !readySent) || scenario == "unprotected draft", "merged": providerMerged || scenario == "reconcile" || scenario == "already merged wrong head", "merge_commit_sha": merged, "head": map[string]any{"sha": gotHead, "ref": gotBranch, "repo": map[string]any{"id": 42, "full_name": gotRepo}}, "base": map[string]any{"sha": gotBase, "ref": "main", "repo": map[string]any{"id": 42, "full_name": "team/repo"}}})
 				case "/repos/team/repo/branches/main":
 					_ = json.NewEncoder(w).Encode(map[string]any{"protected": scenario != "unprotected" && scenario != "unprotected draft", "commit": map[string]string{"sha": base}})
 				case "/repos/team/repo/branches/main/protection":
@@ -198,6 +199,17 @@ func TestGitHubExactHeadMergeContract(t *testing.T) {
 			defer server.Close()
 			task, attempt, tenant, installation := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 			backend = &fixtureStore{target: store.AgentWorkflowTarget{Task: domain.AgentTask{ID: task, TenantID: tenant, InstallationID: installation, Provider: domain.ProviderGitHub, APIBaseURL: server.URL, Repository: "team/repo", ExecutionBranch: branch, Workflow: domain.AgentWorkflowPolicy{Enabled: true}}, Attempt: domain.AgentTaskAttempt{ID: attempt, TaskID: task, State: "succeeded", BranchName: branch, HeadSHA: head, PullRequestNumber: 19}, Acceptance: domain.AgentTaskAcceptance{TaskID: task, AttemptID: attempt, HeadSHA: head}, Job: domain.ReviewJob{TenantID: tenant, InstallationID: installation, InstallationExternalID: "123", CredentialRef: "github-app", Provider: domain.ProviderGitHub, APIBaseURL: server.URL, Repository: "team/repo", ReviewNumber: 19, BaseRef: "main", BaseSHA: base, HeadRef: branch, HeadSHA: head}}}
+			backend.target.RepositoryID = "42"
+			backend.target.MergeAction = "eligible"
+			if scenario == "ready" || scenario == "unprotected draft" {
+				backend.target.MergeAction = "draft"
+			}
+			if scenario == "repo replaced" {
+				backend.target.RepositoryID = "43"
+			}
+			if scenario == "missing required context" {
+				backend.target.Task.Workflow.RequiredChecks = []string{"independent"}
+			}
 			if scenario == "invalid job sha" {
 				backend.target.Job.HeadSHA = strings.Repeat("f", 40)
 			}
@@ -234,7 +246,9 @@ func TestGitHubExactHeadMergeContract(t *testing.T) {
 				want = "ready"
 			case "redirect", "revoked":
 				want = "retry"
-			case "ambiguous merge", "ambiguous reconcile", "mismatched confirmation", "missing merge sha":
+			case "ambiguous merge", "ambiguous reconcile":
+				want, wantWrites = "merged", 1
+			case "mismatched confirmation", "missing merge sha":
 				want, wantWrites = "retry", 1
 			}
 			if backend.state != want || writes != wantWrites {

@@ -133,6 +133,7 @@ type AgentTaskPlan struct {
 }
 
 type AgentTaskDetail struct {
+	Automation        *AutomationStatus         `json:"automation,omitempty"`
 	HandoffRequest    *HandoffRequest           `json:"handoff_request,omitempty"`
 	CanRequestHandoff bool                      `json:"can_request_handoff,omitempty"`
 	Handoff           *AgentHandoff             `json:"handoff,omitempty"`

@@ -40,7 +40,7 @@ func (s *PostgresStore) recoverReadOnly(ctx context.Context, n domain.AnalysisNo
  JOIN agent_session_nodes n ON `+onlineAnalysis+` AND src.pool_key=n.pool_key AND n.pool_key<>'' AND src.node_id<>n.node_id
  JOIN memberships m ON m.tenant_id=t.tenant_id AND m.subject=v.actor AND m.active AND m.role IN ('owner','admin')
  WHERE n.instance_id=$1 AND `+eligibleAnalysis+` AND t.source_base_sha=s.base_sha
- AND v.retry_of IS NULL AND v.created_at>now()-interval '5 minutes'
+ AND NOT EXISTS(SELECT FROM agent_analysis_permits g WHERE g.turn_id=v.id) AND v.retry_of IS NULL AND v.created_at>now()-interval '5 minutes'
  AND ((v.state='lost' AND NOT EXISTS(SELECT FROM agent_session_events e WHERE e.turn_id=v.id AND e.state='stopping'))
  OR (v.state='queued' AND (src.draining OR src.paused OR src.heartbeat<=now()-interval '20 seconds')))
  AND NOT EXISTS(SELECT FROM agent_session_turns x WHERE x.retry_of=v.id)

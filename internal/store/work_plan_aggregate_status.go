@@ -113,7 +113,7 @@ func aggregateStatusBody(ctx context.Context, tx pgx.Tx, id uuid.UUID) (string, 
 	fmt.Fprintf(body, "### Aggregate work plan\n\nPlan `%s`\n\n", id)
 	rows, err := tx.Query(ctx, `SELECT i.item_key,i.provider,i.api_base_url,i.repository,COALESCE(i.issue_number,0),
 		i.issue_state,i.error_code,COALESCE(latest.state,''),COALESCE(draft.pull_request_url,''),COALESCE(draft.head_sha,''),
-		work_plan_item_accepted(i.id),COALESCE(a.state,''),COALESCE(h.request_url,''),COALESCE(h.receipt->>'head_sha',''),COALESCE(h.current_review,false), COALESCE(NULLIF(i.decision_handling,''),i.node->>'handling','')
+		work_plan_item_accepted(i.id),COALESCE(a.state,''),COALESCE(h.request_url,''),COALESCE(h.receipt->>'head_sha',''),COALESCE(h.current_review,false), COALESCE(NULLIF(i.decision_handling,''),i.node->>'handling',''),coalesce(l.provider_sha,x.result_sha,'')
 		FROM work_plan_items i LEFT JOIN work_plan_human_current h ON h.item_id=i.id LEFT JOIN agent_tasks root ON root.id=i.agent_task_id
 		LEFT JOIN LATERAL (SELECT id,state FROM agent_tasks WHERE tenant_id=root.tenant_id AND execution_branch=root.execution_branch
 			ORDER BY created_at DESC,id DESC LIMIT 1) latest ON TRUE
@@ -121,6 +121,8 @@ func aggregateStatusBody(ctx context.Context, tx pgx.Tx, id uuid.UUID) (string, 
 			WHERE t.tenant_id=root.tenant_id AND t.execution_branch=root.execution_branch AND att.state='succeeded' AND att.pull_request_url<>''
 			ORDER BY att.finished_at DESC,att.id DESC LIMIT 1) draft ON TRUE
 		LEFT JOIN agent_task_acceptances a ON a.task_id=latest.id
+ LEFT JOIN agent_merge_ledger l ON l.attempt_id=a.attempt_id AND l.head_sha=draft.head_sha AND l.state='merged'
+ LEFT JOIN agent_merge_previews x ON x.attempt_id=a.attempt_id AND x.authority->>'HeadSHA'=draft.head_sha AND x.outcome='merged'
 		WHERE i.plan_id=$1 ORDER BY i.position`, id)
 	if err != nil {
 		return "", nil, err
@@ -132,9 +134,9 @@ func aggregateStatusBody(ctx context.Context, tx pgx.Tx, id uuid.UUID) (string, 
 		var key, issueState, errorCode, taskState, draftURL, head, acceptance string
 		var child domain.WorkPlanAggregateSource
 		var accepted, current bool
-		var link, manualSHA, handling string
+		var link, manualSHA, handling, merged string
 		if err = rows.Scan(&key, &child.Provider, &child.APIBaseURL, &child.Repository, &child.Number,
-			&issueState, &errorCode, &taskState, &draftURL, &head, &accepted, &acceptance, &link, &manualSHA, &current, &handling); err != nil {
+			&issueState, &errorCode, &taskState, &draftURL, &head, &accepted, &acceptance, &link, &manualSHA, &current, &handling, &merged); err != nil {
 			return "", nil, err
 		}
 		fmt.Fprintf(body, "- `%s`", key)
@@ -172,7 +174,11 @@ func aggregateStatusBody(ctx context.Context, tx pgx.Tx, id uuid.UUID) (string, 
 		}
 		if draftURL != "" && validAgentHeadSHA(head) {
 			heads[key] = head
-			fmt.Fprintf(body, " · [Draft PR/MR](%s) at `%s`", draftURL, head)
+			if validAgentHeadSHA(merged) {
+				fmt.Fprintf(body, " · [PR/MR](%s) at `%s` · Merged `%s`", draftURL, head, merged)
+			} else {
+				fmt.Fprintf(body, " · [Draft PR/MR](%s) at `%s`", draftURL, head)
+			}
 		}
 		body.WriteByte('\n')
 	}

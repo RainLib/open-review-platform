@@ -444,3 +444,80 @@ func TestSessionEmployeeTakeover(t *testing.T) {
 		t.Fatal("missing handoff receipt")
 	}
 }
+
+func TestAnalysisPermit(t *testing.T) {
+	ctx := t.Context()
+	db, slug, task, plan, node, _, must := sessionFixture(t)
+	d, e := db.GetAgentTask(ctx, "reviewer", slug, task.ID)
+	must(e)
+	if d.Automation == nil || d.Automation.Analysis == nil || d.Automation.Analysis.Outcome != "eligible" {
+		t.Fatalf("expected low risk analysis: %+v %+v", d.Automation, d.Classifications)
+	}
+	cmd := domain.SessionAction{Action: "permit_analysis", Revision: d.Task.Revision, PlanID: plan.ID, PermitID: plan.ID, RequestID: uuid.New(), Digest: plan.PlanSHA256}
+	call := func(user string) error { _, e := db.ManageAgentSession(ctx, user, slug, task.ID, cmd); return e }
+	if !errors.Is(call("reviewer"), ErrForbidden) {
+		t.Fatal("reviewer authorized itself")
+	}
+	must(call("owner"))
+	cmd.PermitID = cmd.RequestID
+	cmd.RequestID = uuid.New()
+	cmd.Action = "use_analysis"
+	cmd.Digest = "bad"
+	if !errors.Is(call("reviewer"), ErrConflict) {
+		t.Fatal("wrong digest")
+	}
+	cmd.Digest = plan.PlanSHA256
+	must(call("reviewer"))
+	cmd.RequestID = uuid.New()
+	if !errors.Is(call("reviewer"), ErrConflict) {
+		t.Fatal("duplicate")
+	}
+	j, e := db.ClaimAnalysis(ctx, node)
+	must(e)
+	if j.Purpose != "analysis" {
+		t.Fatal(j.Purpose)
+	}
+	cmd.Action = "revoke_analysis"
+	must(call("owner"))
+	live, e := db.AnalysisActive(ctx, node, j)
+	must(e)
+	if live {
+		t.Fatal("revoked permit remained live")
+	}
+	d, e = db.GetAgentTask(ctx, "owner", slug, task.ID)
+	must(e)
+	if d.Task.State != "awaiting_approval" || len(d.Attempts) > 0 {
+		t.Fatal("analysis approved coding")
+	}
+}
+
+func TestAnalysisPermitFences(t *testing.T) {
+	for _, reason := range []string{"expired", "policy", "operator", "reviewer"} {
+		t.Run(reason, func(t *testing.T) {
+			ctx := t.Context()
+			db, slug, task, plan, node, exec, must := sessionFixture(t)
+			id := uuid.New()
+			cmd := domain.SessionAction{Action: "permit_analysis", RequestID: id, PermitID: plan.ID, PlanID: plan.ID, Digest: plan.PlanSHA256, Revision: task.Revision}
+			_, e := db.ManageAgentSession(ctx, "owner", slug, task.ID, cmd)
+			must(e)
+			cmd.Action = "use_analysis"
+			cmd.RequestID = uuid.New()
+			cmd.PermitID = id
+			_, e = db.ManageAgentSession(ctx, "reviewer", slug, task.ID, cmd)
+			must(e)
+			switch reason {
+			case "expired":
+				exec(`UPDATE agent_analysis_permits SET expires_at=now()-interval '1 minute' WHERE id=$1`, id)
+			case "policy":
+				exec(`UPDATE agent_task_policies SET revision=revision+1 WHERE tenant_id=$1`, node.TenantID)
+			case "operator":
+				exec(`UPDATE memberships SET active=false,deactivated_at=now(),deactivated_by='admin' WHERE tenant_id=$1 AND subject='owner'`, node.TenantID)
+			case "reviewer":
+				exec(`UPDATE memberships SET active=false,deactivated_at=now(),deactivated_by='admin' WHERE tenant_id=$1 AND subject='reviewer'`, node.TenantID)
+			}
+			if _, e = db.ClaimAnalysis(ctx, node); !errors.Is(e, ErrNoQueuedAgentTask) {
+				t.Fatal("stale preauthorization executed", e)
+			}
+		})
+	}
+}

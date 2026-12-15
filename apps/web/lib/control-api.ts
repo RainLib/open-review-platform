@@ -1663,7 +1663,19 @@ export type AgentSession = {
   }[];
 };
 
+export type AutomationGate = {
+  id: string;
+  outcome: string;
+  digest: string;
+  base_sha?: string;
+  result_sha?: string;
+  approved_by?: string;
+  expires_at?: string;
+  observed_at?: string;
+};
+
 export type AgentTaskDetail = {
+  automation?: { analysis?: AutomationGate; merge?: AutomationGate };
   can_request_handoff?: boolean;
   handoff_request?: { id: string; requester: string; state: string; decided_by?: string; confirmed_by?: string; reconciliation?: string };
   handoff?: { actor: string; previous_state: string; created_at: string };

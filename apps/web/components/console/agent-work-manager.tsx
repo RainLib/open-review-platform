@@ -228,6 +228,7 @@ function PolicyForm({
   onSaved: () => void;
   org: string;
 }) {
+  const policyLanguage = useUiLanguage();
   const t = useWorkflowText();
   const [installationID, setInstallationID] = useState(
     installations[0]?.id ?? "",
@@ -519,7 +520,7 @@ max_attempts: maxAttempts,
           <label className="grid gap-1 text-xs">{t("Required independent CI checks, separated by commas")}<input className="luminous-focus h-10 rounded-lg border border-[var(--ls-line)] px-3" value={requiredChecks} maxLength={1800} disabled={disabled || pending} onChange={event=>{ setRequiredChecks(event.target.value); if (!event.target.value.split(",").some(value => value.trim())) setAutoMergeLowRisk(false); }} placeholder="CI / tests, CI / build" /></label>
 
         </> : null}
-          <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={autoMergeLowRisk && workflowEnabled && mode === "manual"} disabled={disabled || pending || !workflowEnabled || mode !== "manual" || !requireCriterionEvidence || !requiredChecks.split(",").some(value => value.trim())} onChange={event=>setAutoMergeLowRisk(event.target.checked)} />{t("Automatically merge verified low-risk changes")}</label>
+          <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={autoMergeLowRisk && workflowEnabled && mode === "manual"} disabled={disabled || pending || !workflowEnabled || mode !== "manual" || !requireCriterionEvidence || !requiredChecks.split(",").some(value => value.trim())} onChange={event=>setAutoMergeLowRisk(event.target.checked)} />{policyLanguage === "zh-CN" ? "评估低风险合并资格，写入需逐次批准" : "Assess low-risk merges. Each write requires separate approval."}</label>
           <p className="text-xs text-[var(--ls-text-secondary)]">{t("Low-risk auto-merge requires criterion evidence and named independent CI checks.")}</p>
       </fieldset>
       <select
@@ -991,7 +992,8 @@ function TaskInspector({
         )}
         </div>
         <div id="task-panel-execution" role="tabpanel" aria-labelledby="task-tab-execution" hidden={view!=="execution"} className="space-y-5">
-		<TaskSessions key={sessionKey} detail={detail} org={org} disabled={disabled} onChanged={onChanged} />
+        <AutomationControls detail={detail} org={org} disabled={disabled} onChanged={onChanged} />
+        <TaskSessions key={sessionKey} detail={detail} org={org} disabled={disabled} onChanged={onChanged} />
         <AttemptHistory attempts={detail.attempts} checkpoints={detail.publication_checkpoints ?? []} />
 
         </div>
@@ -1993,4 +1995,88 @@ function analysisText(result: string) {
     if (typeof data?.question === "string" && typeof data?.analysis === "string") return [data.analysis, data.question].join("\n");
   } catch { /* Plain-text results need no conversion. */ }
   return result;
+}
+
+function AutomationControls({detail, org, disabled, onChanged}: {
+  detail: AgentTaskDetail;
+  org: string;
+  disabled: boolean;
+  onChanged: (message: string) => void;
+}) {
+  const language = useUiLanguage();
+  const zh = language === "zh-CN";
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const merge = detail.automation?.merge;
+  const gate = merge ?? detail.automation?.analysis;
+  if (!gate) return null;
+
+  const states: Record<string, string> = {
+    observing: zh ? "正在核对平台规则" : "Reading provider rules",
+    policy_hold: zh ? "策略或证据不满足，转人工处理" : "Policy or evidence requires manual review",
+    blocked: zh ? "平台条件不满足，转人工处理" : "Provider checks require manual review",
+    retry: zh ? "平台结果不明确，等待重新读取" : "Waiting for a fresh provider observation",
+    ready: zh ? "等待原生审批或检查" : "Waiting for native approvals or checks",
+    draft: zh ? "仅可申请转为可审" : "Eligible for review readiness only",
+    eligible: zh ? "评估通过，尚未授权" : "Eligible, awaiting separate approval",
+    approved: zh ? "已授权，执行前仍须复核" : "Approved, pending final checks",
+    used: zh ? "已使用一次性授权" : "One-time authorization used",
+    revoked: zh ? "已撤销" : "Revoked",
+    expired: zh ? "证据或授权已失效" : "Evidence or authorization expired",
+    reconcile: zh ? "写入已发起，等待平台确认，请勿重复操作" : "Write started. Check the provider before acting.",
+    merged: zh ? "平台已确认合并" : "Merge confirmed by provider",
+  };
+  const action = merge ? (gate.outcome === "draft" ? "approve_ready" : "approve_merge") : "permit_analysis";
+  const label = action === "approve_ready" ? (zh ? "批准转为可审" : "Approve marking ready") :
+    merge ? (zh ? "批准合并当前提交" : "Approve this merge") :
+      (zh ? "预授权一次只读分析" : "Authorize one read-only analysis");
+  async function send(command: string) {
+    if (!gate || busy || disabled) return;
+    if (command === action && merge && !window.confirm([label, detail.task.repository, gate.digest].join("\n"))) return;
+    setBusy(true);
+    setFailed(false);
+    try {
+      const response = await fetch(`/api/tenants/${encodeURIComponent(org)}/agent-tasks/${detail.task.id}/sessions`, {
+        method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({
+          action: command, request_id: crypto.randomUUID(), permit_id: gate.id,
+          revision: detail.task.revision, digest: gate.digest, plan_id: detail.plans[0]?.id,
+        }),
+      });
+      if (!response.ok) setFailed(true);
+      else onChanged(zh ? "授权状态已更新" : "Authorization updated");
+    } catch {
+      setFailed(true);
+    } finally {
+      setBusy(false);
+    }
+  }
+  const button = "luminous-focus rounded-lg border border-[var(--ls-line-strong)] px-3 py-2 text-xs font-medium disabled:opacity-50";
+  return (
+    <section className="space-y-3 rounded-xl border border-[var(--ls-line)] p-4 text-sm">
+      <h3 className="font-semibold">{merge ? (zh ? "合并资格" : "Merge eligibility") : (zh ? "只读分析预授权" : "Read-only analysis authorization")}</h3>
+      <p role="status">{states[gate.outcome] ?? gate.outcome}</p>
+      <p className="text-xs text-[var(--ls-text-secondary)]">{merge
+        ? (zh ? "仅限本次审查和提交，有效期 5 分钟。转为可审和合并分别批准。可在代码平台手动合并。" : "Valid for 5 minutes on this review and commit. Marking ready and merging need separate approvals. Manual merge remains available.")
+        : (zh ? "允许当前工作区的审核员在 10 分钟内发起一次计划分析。不会批准编码或合并。" : "A workspace reviewer may run one analysis of this plan within 10 minutes. Coding and merging require separate approval.")}</p>
+      <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-xs">
+        <dt>{zh ? "仓库" : "Repository"}</dt><dd>{detail.task.provider} · {detail.task.repository}</dd>
+        <dt>{merge ? (zh ? "当前提交" : "Head") : (zh ? "计划摘要" : "Plan")}</dt><dd className="break-all font-mono">{gate.digest}</dd>
+        {gate.base_sha && <><dt>{zh ? "基线提交" : "Base"}</dt><dd className="break-all font-mono">{gate.base_sha}</dd></>}
+        {gate.result_sha && <><dt>{zh ? "合并提交" : "Merge"}</dt><dd className="break-all font-mono">{gate.result_sha}</dd></>}
+        {gate.observed_at && <><dt>{zh ? "观察时间" : "Observed"}</dt><dd>{formatTime(gate.observed_at, language)}</dd></>}
+        {gate.approved_by && <><dt>{zh ? "批准人" : "Approved by"}</dt><dd>{gate.approved_by}</dd></>}
+        {gate.expires_at && <><dt>{zh ? "到期时间" : "Expires"}</dt><dd>{formatTime(gate.expires_at, language)}</dd></>}
+      </dl>
+      <div className="flex flex-wrap gap-2">
+        {detail.manage_sessions && ["eligible", "draft"].includes(gate.outcome) &&
+          <button type="button" className={button} disabled={disabled || busy} onClick={() => send(action)}>{label}</button>}
+        {!merge && gate.outcome === "approved" &&
+          <button type="button" className={button} disabled={disabled || busy} onClick={() => send("use_analysis")}>{zh ? "运行只读分析" : "Run read-only analysis"}</button>}
+        {detail.manage_sessions && (gate.outcome === "approved" || (!merge && gate.outcome === "used")) &&
+          <button type="button" className={button} disabled={disabled || busy} onClick={() => send(merge ? "revoke_merge" : "revoke_analysis")}>{zh ? "撤销授权" : "Revoke authorization"}</button>}
+      </div>
+      {failed && <p role="alert">{zh ? "请求未通过，请刷新并核对权限、当前版本和可用节点。" : "Request failed. Refresh and check permissions, revision and node availability."}</p>}
+    </section>
+  );
 }

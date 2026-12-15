@@ -56,6 +56,10 @@ func main() {
 	}
 	if gitlabEnabled {
 		processor.TrustedGitLabAPIBase = cfg.GitLab.APIURL
+		processor.TrustedGitLabVersion = strings.TrimSpace(os.Getenv("AGENT_MERGE_GITLAB_VERSION"))
+		if processor.TrustedGitLabVersion == "" {
+			log.Fatal("GitLab requires a pinned AGENT_MERGE_GITLAB_VERSION")
+		}
 		if err := json.Unmarshal([]byte(os.Getenv("AGENT_MERGE_GITLAB_PROJECT_IDS")), &processor.TrustedGitLabProjectIDs); err != nil || len(processor.TrustedGitLabProjectIDs) == 0 {
 			log.Fatal("GitLab requires operator-pinned repository project IDs")
 		}
@@ -65,11 +69,19 @@ func main() {
 			}
 		}
 	}
+	writer := writerFor(processor)
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	for {
 		release := reporter.BeginTask()
-		worked, err := processor.RunOnce(ctx)
+		var worked bool
+		var err error
+		if writer.TrustedAPIBase != "" || writer.TrustedGitLabAPIBase != "" {
+			worked, err = writer.RunOnce(ctx)
+		}
+		if err == nil && !worked {
+			worked, err = processor.PreviewOnce(ctx)
+		}
 		release()
 		if err != nil && !errors.Is(err, context.Canceled) {
 			slog.Error("agent merge processing failed", "error", err)
@@ -88,4 +100,16 @@ func main() {
 func enabled(name string) bool {
 	value, err := strconv.ParseBool(strings.TrimSpace(os.Getenv(name)))
 	return err == nil && value
+}
+
+func writerFor(processor agentmerge.Processor) agentmerge.Processor {
+	// Observing a provider must not turn on the writer for it or any other provider.
+	writer := processor
+	if !enabled("AGENT_MERGE_GITHUB_WRITE_ENABLED") {
+		writer.TrustedAPIBase = ""
+	}
+	if !enabled("AGENT_MERGE_GITLAB_WRITE_ENABLED") {
+		writer.TrustedGitLabAPIBase = ""
+	}
+	return writer
 }

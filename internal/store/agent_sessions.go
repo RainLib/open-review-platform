@@ -87,7 +87,7 @@ func (s *PostgresStore) ManageAgentSession(ctx context.Context, actor, slug stri
 	if err != nil {
 		return out, err
 	}
-	if role != "owner" && role != "admin" && !(role == "reviewer" && in.Action == "request_takeover") {
+	if role != "owner" && role != "admin" && !(role == "reviewer" && (in.Action == "request_takeover" || in.Action == "use_analysis")) {
 		return out, ErrForbidden
 	}
 	var exists bool
@@ -99,6 +99,8 @@ func (s *PostgresStore) ManageAgentSession(ctx context.Context, actor, slug stri
 		return out, err
 	}
 	switch in.Action {
+	case "permit_analysis", "revoke_analysis", "use_analysis", "approve_merge", "approve_ready", "revoke_merge":
+		out, err = automationActionTx(ctx, tx, actor, task, in)
 	case "request_takeover", "approve_takeover", "decline_takeover", "confirm_takeover":
 		out, err = employeeHandoffTx(ctx, tx, actor, task, in)
 	case "answer", "followup", "takeover":
@@ -130,7 +132,12 @@ func (s *PostgresStore) ManageAgentSession(ctx context.Context, actor, slug stri
 	if err != nil {
 		return out, sessionError(err)
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO audit_events(tenant_id,actor_subject,action,target,metadata) VALUES($1,$2,$3,$4,$5)`, tenant, actor, "agent_session."+in.Action, task.String(), out)
+	var audit any = out
+	switch in.Action {
+	case "permit_analysis", "revoke_analysis", "use_analysis", "approve_merge", "approve_ready", "revoke_merge":
+		audit = map[string]any{"request_id": in.RequestID, "permit_id": in.PermitID, "revision": in.Revision, "receipt": out}
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO audit_events(tenant_id,actor_subject,action,target,metadata) VALUES($1,$2,$3,$4,$5)`, tenant, actor, "agent_session."+in.Action, task.String(), audit)
 	if err != nil {
 		return out, err
 	}
@@ -179,7 +186,7 @@ func (s *PostgresStore) HeartbeatAnalysis(ctx context.Context, n domain.Analysis
 	_, err = s.pool.Exec(ctx, `UPDATE agent_session_turns v SET state=CASE WHEN v.state='queued' THEN 'obsolete' ELSE 'lost' END,finished_at=now()
  FROM agent_sessions s JOIN agent_tasks t ON t.id=s.task_id JOIN agent_task_plans p ON p.id=s.plan_id
  WHERE v.session_id=s.id AND t.tenant_id=$1 AND t.installation_id=$2 AND t.repository=$3 AND v.state IN ('queued','running','stopping')
- AND ((v.state='queued' AND (NOT (`+eligibleAnalysis+`) OR v.created_at<now()-interval '5 minutes')) OR
+ AND ((v.state='queued' AND (NOT (`+eligibleAnalysis+`) OR v.created_at<now()-interval '5 minutes' OR EXISTS(SELECT FROM agent_analysis_permits g WHERE g.turn_id=v.id AND (g.revoked_at IS NOT NULL OR g.expires_at<=now())))) OR
  (v.state<>'queued' AND NOT EXISTS(SELECT FROM agent_session_nodes WHERE instance_id=v.instance_id AND heartbeat>now()-interval '20 seconds')))`, n.TenantID, n.InstallationID, n.Repository)
 	if err == nil && !drain && n.PoolKey != "" {
 		err = s.recoverReadOnly(ctx, n)
@@ -191,7 +198,11 @@ const analysisJoin = ` FROM agent_session_turns v JOIN agent_sessions s ON v.ses
  JOIN agent_tasks t ON t.id=s.task_id JOIN agent_task_plans p ON p.id=s.plan_id
  JOIN agent_session_nodes n ON s.node_id=n.node_id AND s.profile=n.profile AND ` + liveAnalysis + `
  JOIN memberships m ON m.tenant_id=t.tenant_id AND m.subject=v.actor AND m.active AND m.role IN ('admin','owner')
- WHERE s.base_sha=t.source_base_sha AND ` + eligibleAnalysis
+ WHERE s.base_sha=t.source_base_sha
+ AND NOT EXISTS(SELECT FROM agent_analysis_permits g WHERE g.turn_id=v.id AND (
+ g.revoked_at IS NOT NULL OR g.expires_at<=now() OR g.task_id<>t.id OR g.plan_id<>p.id OR g.plan_sha<>p.plan_sha256 OR g.base_sha<>s.base_sha OR g.policy_revision<>t.policy_revision
+ OR NOT EXISTS(SELECT FROM memberships x WHERE x.tenant_id=t.tenant_id AND x.subject=g.invoked_by AND x.active AND x.role IN ('owner','admin','reviewer'))))
+ AND ` + eligibleAnalysis
 
 func (s *PostgresStore) ClaimAnalysis(ctx context.Context, n domain.AnalysisNode) (domain.AnalysisJob, error) {
 	var job domain.AnalysisJob

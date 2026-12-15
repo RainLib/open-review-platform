@@ -38,7 +38,7 @@ flowchart TD
 | 人工交付 | 管理员可在发单后指定员工的平台数字账号 ID。Publisher 给原 Issue 增加该员工并回读账号 ID，保留协作者。员工打开「我的任务」，选择该 Issue，再选已配对执行环境。由员工提交的 PR/MR 走仓库的常规复审。自动合并账本只接受能关联到获批 Agent 尝试的交付。[桌面面板](../../deploy/orca/task-inbox) |
 | 机器人交付 | 仓库执行策略、该项代码方案、当前上游验收和并发门槛全部通过后，才签发 Lease。可信 `openreview-orca follow` 在原 Run 启动独立 Worker。Worker 成功后收集器校验 Task、Dispatch、工作树和活跃租约。Adapter 将候选重新应用到批准基线，运行固定验证器，再发布 Draft。[候选交回](39-orca-governed-work-plans.md) |
 | PR 复审与返工 | PR/MR webhook 触发现有 Review，交付监控也会为当前 head 请求复审。阻断发现、人工打回、独立 CI 失败分别留痕。允许返工时用原 Issue、最新提交、退回原因和未通过标准准备修复方案，遵守次数和审批策略。新的提交必须重新取得该 SHA 的证据。[交付监控](../../internal/agentworkflow/processor.go) |
-| 合并 | 每个仓库在「Agent 任务」的策略编辑器单独启用低风险自动合并，运维启用独立合并 Worker。它核对冻结策略与当前策略、当前 Review、逐项独立证据、CI、PR/MR 身份与目标分支，并遵守代码平台审批。每次写入前再校验租约。看板分开显示送审 SHA 与平台回读的合并提交。待核对或过期的证据走人工处理。[资格与账本](../../internal/store/agent_merge.go) · [Provider 执行器](../../internal/agentmerge) |
+| 合并 | 每个仓库单独启用低风险合并评估。独立合并 Worker 默认只读，实际操作还需要平台写开关与逐次授权。它核对冻结策略与当前策略、当前 Review、逐项独立证据、CI、PR/MR 身份与目标分支，并遵守代码平台审批。每次写入前再校验租约。看板分开显示送审 SHA 与平台回读的合并提交。待核对或过期的证据走人工处理。[资格与账本](../../internal/store/agent_merge.go) · [Provider 执行器](../../internal/agentmerge) |
 
 GitHub 首批合并支持能核实权限的受保护目标分支、严格的必需 CI 及可检查的原生审批规则。明确配置零人工审批的试点仓可走机器人放行；仓库要求人审时等待原生批准。当前遇到无法核实的规则集或绕过权限会转人工。GitHub 的 merge 接口接受预期 head SHA，目标分支变化还依靠服务器的严格分支保护拒绝落后的变更。[GitHub 合并接口](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request)
 
@@ -46,7 +46,7 @@ GitLab 使用单独启用的合并 Worker 配置，固定 TLS 实例、项目路
 
 聚合仓的规划入口由运维指定一个可信账号、固定 Run、专用工作树，以及只读的代码平台凭据。凭据保留在执行端。消费进度按页持久化，服务重启继续读取，旧 Issue 也能被发现。父单在规划中更新时，执行端先确认原 Worker 已结束，再为新版本拆单。如果 Planner 等待回答或启动回执丢失，在原 Run 查看并处理。这个入口接收代码平台的 Issue 事件。外部业务系统通过任意 webhook 创建首张父 Issue 仍需该系统的接入适配。
 
-在已配置 GitHub App 的试验部署中，运维设置 `GITHUB_APP_ID`、只读 PEM 路径 `GITHUB_APP_PRIVATE_KEY_HOST_PATH`，并将 `OPEN_REVIEW_COMPOSE_PROJECT` 设为现有控制面的 Compose 项目名。Owner/Admin 在「Agent 任务 → 仓库策略」启用「自动合并已验证的低风险变更」，并指定必须通过的独立 CI。迁移由 Compose 中的 `migrate` 服务执行。
+在已配置 GitHub App 的试验部署中，运维设置 `GITHUB_APP_ID`、只读 PEM 路径 `GITHUB_APP_PRIVATE_KEY_HOST_PATH`，并将 `OPEN_REVIEW_COMPOSE_PROJECT` 设为现有控制面的 Compose 项目名。Owner/Admin 在「Agent 任务 → 仓库策略」启用「评估低风险合并资格，写入需逐次批准」，并指定必须通过的独立 CI。以下命令默认只启动评估，审批、独立写开关和 GitLab 版本配置见 [P5 运维手册](../runbooks/orca-automation.md)。迁移由 Compose 中的 `migrate` 服务执行。
 
 ```sh
 docker compose -p "$OPEN_REVIEW_COMPOSE_PROJECT" -f docker-compose.yml -f docker-compose.agent-merge.yml \

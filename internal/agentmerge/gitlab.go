@@ -91,7 +91,7 @@ func (p Processor) processGitLab(ctx context.Context, t store.AgentWorkflowTarge
 		return "blocked", ""
 	}
 	expectedProjectID := p.TrustedGitLabProjectIDs[j.Repository]
-	if expectedProjectID <= 0 {
+	if expectedProjectID <= 0 || strconv.FormatInt(expectedProjectID, 10) != t.RepositoryID || p.TrustedGitLabVersion == "" {
 		return "blocked", ""
 	}
 	for _, part := range parts {
@@ -104,6 +104,15 @@ func (p Processor) processGitLab(ctx context.Context, t store.AgentWorkflowTarge
 		return "retry", ""
 	}
 	root := strings.TrimSuffix(base.String(), "/")
+	var version struct {
+		Version string `json:"version"`
+	}
+	if code, e := p.request(ctx, token, http.MethodGet, root+"/version", nil, &version); e != nil || code != 200 {
+		return readFailure(code), ""
+	}
+	if version.Version != p.TrustedGitLabVersion {
+		return "blocked", ""
+	}
 	pathURL := root + "/projects/" + url.PathEscape(j.Repository)
 	var project struct {
 		ID           int64  `json:"id"`
@@ -129,7 +138,7 @@ func (p Processor) processGitLab(ctx context.Context, t store.AgentWorkflowTarge
 	projectURL := root + "/projects/" + strconv.FormatInt(project.ID, 10)
 	mrURL := projectURL + "/merge_requests/" + strconv.Itoa(j.ReviewNumber)
 	var mr gitLabMR
-	status, err = p.request(ctx, token, http.MethodGet, mrURL, nil, &mr)
+	status, err = p.request(ctx, token, http.MethodGet, mrURL+"?include_diverged_commits_count=true", nil, &mr)
 	if err != nil || status != 200 {
 		return readFailure(status), ""
 	}
@@ -195,7 +204,13 @@ func (p Processor) processGitLab(ctx context.Context, t store.AgentWorkflowTarge
 		if mr.DetailedMergeStatus != "draft_status" {
 			return "blocked", ""
 		}
-		if err := p.Store.ValidateAgentMergeClaim(ctx, p.WorkerID, t); err != nil {
+		if p.preview {
+			return "draft", ""
+		}
+		if t.MergeAction != "draft" {
+			return "blocked", ""
+		}
+		if err := p.Store.BeginAgentMergeWrite(ctx, p.WorkerID, t); err != nil {
 			return "retry", ""
 		}
 		var result struct {
@@ -215,6 +230,11 @@ func (p Processor) processGitLab(ctx context.Context, t store.AgentWorkflowTarge
 		if err != nil || status != 200 || len(result.Errors) != 0 || len(result.Data.SetDraft.Errors) != 0 || result.Data.SetDraft.MergeRequest == nil || result.Data.SetDraft.MergeRequest.IID != strconv.Itoa(j.ReviewNumber) || result.Data.SetDraft.MergeRequest.Draft == nil || *result.Data.SetDraft.MergeRequest.Draft {
 			return "retry", ""
 		}
+		var ready gitLabMR
+		status, err = p.request(ctx, token, http.MethodGet, mrURL, nil, &ready)
+		if err != nil || status != 200 || !gitLabMatches(t, project.ID, ready) || *ready.Draft || ready.State != "opened" || ready.DiffRefs == nil || ready.DiffRefs.StartSHA != j.BaseSHA {
+			return "blocked", ""
+		}
 		return "ready", ""
 	}
 	switch mr.DetailedMergeStatus {
@@ -224,17 +244,18 @@ func (p Processor) processGitLab(ctx context.Context, t store.AgentWorkflowTarge
 	default:
 		return "blocked", ""
 	}
-	if err := p.Store.ValidateAgentMergeClaim(ctx, p.WorkerID, t); err != nil {
+	if p.preview {
+		return "eligible", ""
+	}
+	if t.MergeAction != "eligible" {
+		return "blocked", ""
+	}
+	if err := p.Store.BeginAgentMergeWrite(ctx, p.WorkerID, t); err != nil {
 		return "retry", ""
 	}
 	var response gitLabMR
 	status, err = p.request(ctx, token, http.MethodPut, mrURL+"/merge", map[string]any{"sha": j.HeadSHA, "should_remove_source_branch": false}, &response)
-	if err != nil || status >= 500 || status == 429 {
-		return "retry", ""
-	}
-	if status != 200 {
-		return "blocked", ""
-	}
+	responseConfirmed := err == nil && status == 200 && response.State == "merged"
 	// Even a successful response may precede async completion; only a fresh
 	// read of this same source and MR can establish the actual receipt.
 	var confirmed gitLabMR
@@ -243,6 +264,9 @@ func (p Processor) processGitLab(ctx context.Context, t store.AgentWorkflowTarge
 		return "retry", ""
 	}
 	if sha := gitLabReceipt(confirmed, project.MergeMethod == "ff"); sha != "" {
+		if responseConfirmed && (!gitLabMatches(t, project.ID, response) || gitLabReceipt(response, true) != sha) {
+			return "blocked", ""
+		}
 		return "merged", sha
 	}
 	return "retry", ""

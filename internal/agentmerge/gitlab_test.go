@@ -16,7 +16,7 @@ import (
 )
 
 func TestGitLabMergeContract(t *testing.T) {
-	for _, scenario := range []string{"fast forward", "squash", "draft ready", "reconcile squash", "ambiguous reconcile", "different project", "wrong pinned project", "foreign source", "changed head", "changed base", "missing marker", "stale diff", "unprotected", "wildcard", "direct push allowed", "admin", "unknown admin", "group admin", "custom role", "unknown custom role", "untrusted origin", "disabled provider", "global token", "bad job head", "bad job ref", "required approval", "approval satisfied", "unapproved rule", "missing approvals", "missing codeowner rule", "unknown rule", "requested changes", "missing reviewer state", "ci pending", "ci failure", "stale pipeline", "not mergeable", "missing extension", "revoked", "redirect"} {
+	for _, scenario := range []string{"version drift", "fast forward", "squash", "draft ready", "reconcile squash", "ambiguous reconcile", "different project", "wrong pinned project", "foreign source", "changed head", "changed base", "missing marker", "stale diff", "unprotected", "wildcard", "direct push allowed", "admin", "unknown admin", "group admin", "custom role", "unknown custom role", "untrusted origin", "disabled provider", "global token", "bad job head", "bad job ref", "required approval", "approval satisfied", "unapproved rule", "missing approvals", "missing codeowner rule", "unknown rule", "requested changes", "missing reviewer state", "ci pending", "ci failure", "stale pipeline", "not mergeable", "missing extension", "revoked", "redirect"} {
 		t.Run(scenario, func(t *testing.T) {
 			head, base, squash := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40)
 			branch := "agent/work"
@@ -68,6 +68,8 @@ func TestGitLabMergeContract(t *testing.T) {
 					return
 				}
 				switch r.URL.Path {
+				case "/api/v4/version":
+					_, _ = w.Write([]byte(`{"version":"fixture"}`))
 				case "/api/v4/projects/team/repo":
 					path := "team/repo"
 					if scenario == "different project" {
@@ -131,7 +133,7 @@ func TestGitLabMergeContract(t *testing.T) {
 						state = "merged"
 					}
 					isSquash := scenario == "squash" || scenario == "reconcile squash"
-					mr := map[string]any{"iid": 19, "project_id": 42, "source_project_id": srcID, "target_project_id": 42, "source_branch": branch, "target_branch": "main", "sha": gotHead, "state": state, "description": gotDesc, "draft": scenario == "draft ready", "detailed_merge_status": detail, "squash": isSquash, "merge_commit_sha": nil, "squash_commit_sha": nil, "diff_refs": map[string]string{"head_sha": diffHead, "start_sha": gotBase, "base_sha": gotBase}, "diverged_commits_count": 0, "head_pipeline": map[string]any{"project_id": 42, "sha": pipeHead, "status": pipeline}}
+					mr := map[string]any{"iid": 19, "project_id": 42, "source_project_id": srcID, "target_project_id": 42, "source_branch": branch, "target_branch": "main", "sha": gotHead, "state": state, "description": gotDesc, "draft": scenario == "draft ready" && graphWrites == 0, "detailed_merge_status": detail, "squash": isSquash, "merge_commit_sha": nil, "squash_commit_sha": nil, "diff_refs": map[string]string{"head_sha": diffHead, "start_sha": gotBase, "base_sha": gotBase}, "diverged_commits_count": 0, "head_pipeline": map[string]any{"project_id": 42, "sha": pipeHead, "status": pipeline}}
 					if isSquash && providerMerged {
 						mr["squash_commit_sha"] = squash
 					}
@@ -191,6 +193,11 @@ func TestGitLabMergeContract(t *testing.T) {
 			task, attempt, tenant, installation := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 			api := server.URL + "/api/v4"
 			backend = &fixtureStore{target: store.AgentWorkflowTarget{Task: domain.AgentTask{ID: task, TenantID: tenant, InstallationID: installation, Provider: domain.ProviderGitLab, APIBaseURL: api, Repository: "team/repo", ExecutionBranch: branch, Workflow: domain.AgentWorkflowPolicy{Enabled: true}}, Attempt: domain.AgentTaskAttempt{ID: attempt, TaskID: task, State: "succeeded", BranchName: branch, HeadSHA: head, PullRequestNumber: 19}, Acceptance: domain.AgentTaskAcceptance{TaskID: task, AttemptID: attempt, HeadSHA: head}, Job: domain.ReviewJob{TenantID: tenant, InstallationID: installation, InstallationExternalID: "scope", CredentialRef: "secret://provider/gitlab-oauth/" + uuid.NewString(), Provider: domain.ProviderGitLab, APIBaseURL: api, Repository: "team/repo", ReviewNumber: 19, BaseRef: "main", BaseSHA: base, HeadRef: branch, HeadSHA: head}}}
+			backend.target.RepositoryID = "42"
+			backend.target.MergeAction = "eligible"
+			if scenario == "draft ready" {
+				backend.target.MergeAction = "draft"
+			}
 			if scenario == "global token" {
 				backend.target.Job.CredentialRef = "gitlab-token"
 			}
@@ -212,7 +219,10 @@ func TestGitLabMergeContract(t *testing.T) {
 			if scenario == "wrong pinned project" {
 				projectID = 99
 			}
-			p := Processor{Store: backend, Resolver: fixtureResolver{}, HTTPClient: server.Client(), WorkerID: "fixture", TrustedGitLabAPIBase: trusted, TrustedGitLabProjectIDs: map[string]int64{"team/repo": projectID}}
+			p := Processor{TrustedGitLabVersion: "fixture", Store: backend, Resolver: fixtureResolver{}, HTTPClient: server.Client(), WorkerID: "fixture", TrustedGitLabAPIBase: trusted, TrustedGitLabProjectIDs: map[string]int64{"team/repo": projectID}}
+			if scenario == "version drift" {
+				p.TrustedGitLabVersion = "different"
+			}
 			if worked, err := p.RunOnce(context.Background()); !worked || err != nil {
 				t.Fatalf("run: %v %v", worked, err)
 			}
@@ -231,7 +241,7 @@ func TestGitLabMergeContract(t *testing.T) {
 			case "revoked", "redirect":
 				want = "retry"
 			case "ambiguous reconcile":
-				want, n = "retry", 1
+				want, receipt, n = "merged", head, 1
 			}
 			if backend.state != want || backend.sha != receipt || writes != n || graphWrites != g {
 				t.Fatalf("state=%s sha=%s writes=%d graphql=%d, want %s %s %d %d", backend.state, backend.sha, writes, graphWrites, want, receipt, n, g)

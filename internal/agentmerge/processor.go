@@ -28,20 +28,46 @@ import (
 
 type Store interface {
 	ClaimAgentMerge(context.Context, string, store.AgentMergeScope) (*store.AgentWorkflowTarget, error)
-	ValidateAgentMergeClaim(context.Context, string, store.AgentWorkflowTarget) error
+	BeginAgentMergeWrite(context.Context, string, store.AgentWorkflowTarget) error
 	FinishAgentMerge(context.Context, string, store.AgentWorkflowTarget, string, string) error
 }
 
 type Processor struct {
-	Store      Store
-	Resolver   credentials.Resolver
-	HTTPClient *http.Client
-	WorkerID   string
+	preview              bool
+	TrustedGitLabVersion string
+	Store                Store
+	Resolver             credentials.Resolver
+	HTTPClient           *http.Client
+	WorkerID             string
 	// TrustedAPIBase is the configured origin for the GitHub App installation.
 	TrustedAPIBase          string
 	TrustedGitLabAPIBase    string
 	TrustedGitLabProjectIDs map[string]int64
 	AllowPrivateNetworks    bool
+}
+
+// PreviewOnce never obtains a write lease or issues a provider mutation.
+func (p Processor) PreviewOnce(ctx context.Context) (bool, error) {
+	db, ok := p.Store.(interface {
+		NextMergePreview(context.Context, store.AgentMergeScope) (*store.AgentWorkflowTarget, error)
+		FinishMergePreview(context.Context, store.AgentWorkflowTarget, string, string) error
+	})
+	if !ok {
+		return false, errors.New("preview store unavailable")
+	}
+	t, err := db.NextMergePreview(ctx, store.AgentMergeScope{GitHubAPIBase: p.TrustedAPIBase, GitLabAPIBase: p.TrustedGitLabAPIBase, GitLabRepositories: slices.Collect(maps.Keys(p.TrustedGitLabProjectIDs))})
+	if errors.Is(err, store.ErrNoQueuedAgentTask) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if t == nil {
+		return true, nil
+	}
+	p.preview = true
+	state, sha := p.process(ctx, *t)
+	return true, db.FinishMergePreview(ctx, *t, state, sha)
 }
 
 func (p Processor) RunOnce(ctx context.Context) (bool, error) {
@@ -84,12 +110,14 @@ type pull struct {
 	Head           struct {
 		SHA, Ref string
 		Repo     struct {
+			ID       int64  `json:"id"`
 			FullName string `json:"full_name"`
 		}
 	} `json:"head"`
 	Base struct {
 		SHA, Ref string
 		Repo     struct {
+			ID       int64  `json:"id"`
 			FullName string `json:"full_name"`
 		}
 	} `json:"base"`
@@ -206,6 +234,22 @@ func (p Processor) process(ctx context.Context, t store.AgentWorkflowTarget) (st
 	if protection.RequiredStatusChecks == nil || protection.RequiredStatusChecks.Strict == nil || !*protection.RequiredStatusChecks.Strict || len(protection.RequiredStatusChecks.Contexts)+len(protection.RequiredStatusChecks.Checks) == 0 {
 		return "blocked", ""
 	}
+	// Strict protection must actually cover the named independent checks.
+	contexts := slices.Clone(protection.RequiredStatusChecks.Contexts)
+	for _, raw := range protection.RequiredStatusChecks.Checks {
+		var check struct {
+			Context string `json:"context"`
+		}
+		if json.Unmarshal(raw, &check) != nil || strings.TrimSpace(check.Context) == "" {
+			return "blocked", ""
+		}
+		contexts = append(contexts, check.Context)
+	}
+	for _, required := range t.Task.Workflow.RequiredChecks {
+		if !slices.Contains(contexts, required) {
+			return "blocked", ""
+		}
+	}
 	var rulesets []json.RawMessage
 	status, err = p.request(ctx, token, http.MethodGet, repo+"/rulesets?includes_parents=true&per_page=100", nil, &rulesets)
 	if err != nil || status != 200 {
@@ -218,7 +262,13 @@ func (p Processor) process(ctx context.Context, t store.AgentWorkflowTarget) (st
 		if state := p.reviewsClear(ctx, token, prURL); state != "" {
 			return state, ""
 		}
-		if err := p.Store.ValidateAgentMergeClaim(ctx, p.WorkerID, t); err != nil {
+		if p.preview {
+			return "draft", ""
+		}
+		if t.MergeAction != "draft" {
+			return "blocked", ""
+		}
+		if err := p.Store.BeginAgentMergeWrite(ctx, p.WorkerID, t); err != nil {
 			return "retry", ""
 		}
 		var result struct {
@@ -235,6 +285,11 @@ func (p Processor) process(ctx context.Context, t store.AgentWorkflowTarget) (st
 		status, err = p.request(ctx, token, http.MethodPost, graphql, map[string]any{"query": "mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{id isDraft}}}", "variables": map[string]string{"id": pr.NodeID}}, &result)
 		if err != nil || status != 200 || len(result.Errors) != 0 || result.Data.Ready.PullRequest.ID != pr.NodeID || result.Data.Ready.PullRequest.IsDraft == nil || *result.Data.Ready.PullRequest.IsDraft {
 			return "retry", ""
+		}
+		var ready pull
+		status, err = p.request(ctx, token, http.MethodGet, prURL, nil, &ready)
+		if err != nil || status != 200 || !matches(t, ready) || *ready.Draft || *ready.Merged || ready.State != "open" || ready.Base.SHA != j.BaseSHA {
+			return "blocked", ""
 		}
 		return "ready", ""
 	}
@@ -282,7 +337,13 @@ func (p Processor) process(ctx context.Context, t store.AgentWorkflowTarget) (st
 	if n.Mergeable != "MERGEABLE" || n.MergeStateStatus != "CLEAN" {
 		return "blocked", ""
 	}
-	if err := p.Store.ValidateAgentMergeClaim(ctx, p.WorkerID, t); err != nil {
+	if p.preview {
+		return "eligible", ""
+	}
+	if t.MergeAction != "eligible" {
+		return "blocked", ""
+	}
+	if err := p.Store.BeginAgentMergeWrite(ctx, p.WorkerID, t); err != nil {
 		return "retry", ""
 	}
 	var merged struct {
@@ -290,15 +351,8 @@ func (p Processor) process(ctx context.Context, t store.AgentWorkflowTarget) (st
 		SHA    string `json:"sha"`
 	}
 	status, err = p.request(ctx, token, http.MethodPut, prURL+"/merge", map[string]string{"sha": t.Acceptance.HeadSHA}, &merged)
-	if err != nil || status >= 500 || status == 429 {
-		return "retry", ""
-	}
-	if status != 200 {
-		return "blocked", ""
-	}
-	if merged.Merged == nil || !*merged.Merged || !validSHA(merged.SHA) {
-		return "retry", ""
-	}
+	// Even a timeout can follow a successful write. Never resend the PUT.
+	responseConfirmed := err == nil && status == 200 && merged.Merged != nil && *merged.Merged && validSHA(merged.SHA)
 	// A response alone is not a settled receipt: confirm the provider still
 	// identifies this exact PR and head as merged with the same merge commit.
 	var confirmed pull
@@ -306,7 +360,7 @@ func (p Processor) process(ctx context.Context, t store.AgentWorkflowTarget) (st
 	if err != nil || status != 200 {
 		return "retry", ""
 	}
-	if !matches(t, confirmed) || !*confirmed.Merged || confirmed.MergeCommitSHA != merged.SHA {
+	if !matches(t, confirmed) || !*confirmed.Merged || !validSHA(confirmed.MergeCommitSHA) || (responseConfirmed && confirmed.MergeCommitSHA != merged.SHA) {
 		return "retry", ""
 	}
 	return "merged", confirmed.MergeCommitSHA
@@ -369,7 +423,7 @@ func (p Processor) reviewsClear(ctx context.Context, token, prURL string) string
 func matches(t store.AgentWorkflowTarget, pr pull) bool {
 	digest := sha256.Sum256([]byte(t.Task.ExecutionBranch))
 	marker := "<!-- open-review-agent:" + hex.EncodeToString(digest[:]) + " -->"
-	return pr.Number == t.Job.ReviewNumber && pr.Draft != nil && pr.Merged != nil && strings.Contains(pr.Body, marker) && pr.Head.Repo.FullName == t.Job.Repository && pr.Base.Repo.FullName == t.Job.Repository && pr.Head.Ref == t.Task.ExecutionBranch && pr.Base.Ref == t.Job.BaseRef && pr.Head.SHA == t.Acceptance.HeadSHA
+	return pr.Head.Repo.ID > 0 && pr.Base.Repo.ID == pr.Head.Repo.ID && strconv.FormatInt(pr.Head.Repo.ID, 10) == t.RepositoryID && pr.Number == t.Job.ReviewNumber && pr.Draft != nil && pr.Merged != nil && strings.Contains(pr.Body, marker) && pr.Head.Repo.FullName == t.Job.Repository && pr.Base.Repo.FullName == t.Job.Repository && pr.Head.Ref == t.Task.ExecutionBranch && pr.Base.Ref == t.Job.BaseRef && pr.Head.SHA == t.Acceptance.HeadSHA
 }
 
 func readFailure(status int) string {
@@ -380,6 +434,13 @@ func readFailure(status int) string {
 }
 
 func (p Processor) request(ctx context.Context, token, method, endpoint string, body any, out any) (int, error) {
+	if p.preview && method != http.MethodGet {
+		data, ok := body.(map[string]any)
+		query, _ := data["query"].(string)
+		if !ok || method != http.MethodPost || !strings.HasPrefix(query, "query(") || strings.Contains(query, "mutation") {
+			return 0, errors.New("preview permits only reads")
+		}
+	}
 	var reader io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
@@ -409,6 +470,9 @@ func (p Processor) request(ctx context.Context, token, method, endpoint string, 
 	raw, err := io.ReadAll(io.LimitReader(res.Body, (256<<10)+1))
 	if err != nil || len(raw) > 256<<10 {
 		return res.StatusCode, fmt.Errorf("invalid provider response")
+	}
+	if (strings.Contains(endpoint, "/protected_branches?") || strings.Contains(endpoint, "/rulesets?")) && (res.Header.Get("X-Next-Page") != "" || strings.Contains(res.Header.Get("Link"), `rel="next"`)) {
+		return res.StatusCode, errors.New("incomplete branch policy")
 	}
 	if res.StatusCode == 200 && json.Unmarshal(raw, out) != nil {
 		return res.StatusCode, fmt.Errorf("invalid provider response")
