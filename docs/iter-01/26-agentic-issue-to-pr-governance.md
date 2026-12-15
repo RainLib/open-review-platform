@@ -168,6 +168,8 @@ awaiting_approval + owner|admin + 精确 plan revision ──> admitted
 
 自动候选的初始 provider 回复按 task ID 使用稳定 marker 和唯一 outbox key；同一 Issue revision 的不同 webhook delivery 仍保留各自 interaction receipt，但不会刷出第二条候选评论。硬拒绝与缺少上下文分别说明阻断原因，不得把它们写成“即将捕获 source 或批准计划”；显式 Issue 命令沿用相同的状态措辞。独立 PostgreSQL 16 集成测试验证了双 delivery/单回复回执；真实 provider 端的自动候选评论仍待验收。
 
+GitHub 也可给已经开放的真人 Issue 补加准入标签。控制面接收签名的 `issues.labeled`，核对本次新增的完整标签名与该仓策略，忽略大小写，保留既有正文分析。与旧分析对应的候选可以继续按其正文版本定位。复投、无关标签、机器人创建的单及关闭的 Issue 均有回归覆盖。机器人可以为真人提交的开放 Issue 添加标签。[事件与去重测试](../../internal/api/github_issue_label_integration_test.go) · [事件规范化测试](../../internal/webhook/normalize_test.go) · [数据库迁移](../../migrations/000121_issue_label_admission.sql)
+
 `agent-task-source-admitter` 使用部署侧 GitHub App/GitLab 凭据先读取当前 Issue，再只读解析默认分支和精确 commit。普通 Issue 的 revision 是 provider、仓库、Issue 编号、标题和正文的规范化摘要；自动候选还将完整 label 集合纳入摘要。因此 bot 回执评论不会让任务失效，而正文修改或移除自动准入 label 会让旧任务停止。source worker 会用 provider 当前内容重做规则分类，并对合格 Issue 调用所选模型，写入
 `source_base_ref + source_base_sha` 后才允许创建 plan；直接通过管理 API 创建的任务也必须过同一门控。该 worker 不持有 adapter secret，不 clone、不执行 CLI、
 也不创建分支或 PR。读取失败会将任务转为 `needs_attention` 并异步更新原 Issue；它不会以可变分支继续。

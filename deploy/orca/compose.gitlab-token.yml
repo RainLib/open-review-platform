@@ -1,0 +1,7 @@
+services:
+  runtime:
+    secrets:
+      - orca_gitlab_token
+secrets:
+  orca_gitlab_token:
+    file: ${ORCA_GITLAB_TOKEN_FILE:?Set the path to a private GitLab token file}

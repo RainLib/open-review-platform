@@ -41,7 +41,10 @@ func (s *fixtureStore) FinishAgentWorkflowObservation(_ context.Context, _ strin
 
 func TestDeliveryMonitorReadsCurrentProviderHeadAndNeverWritesProvider(t *testing.T) {
 	for _, provider := range []domain.Provider{domain.ProviderGitHub, domain.ProviderGitLab} {
-		for _, scenario := range []string{"current", "changed head", "wrong repository", "invalid sha", "redirect", "revoked"} {
+		for _, scenario := range []string{"current", "changed head", "wrong repository", "wrong number", "wrong target", "invalid sha", "redirect", "revoked", "stale GitLab diff"} {
+			if scenario == "stale GitLab diff" && provider != domain.ProviderGitLab {
+				continue
+			}
 			t.Run(string(provider)+"/"+scenario, func(t *testing.T) {
 				sha := strings.Repeat("a", 40)
 				observed := sha
@@ -61,6 +64,13 @@ func TestDeliveryMonitorReadsCurrentProviderHeadAndNeverWritesProvider(t *testin
 						http.Redirect(w, r, "https://elsewhere.invalid/", http.StatusFound)
 						return
 					}
+					number, baseRef := 19, "main"
+					if scenario == "wrong number" {
+						number++
+					}
+					if scenario == "wrong target" {
+						baseRef = "other"
+					}
 					if provider == domain.ProviderGitHub {
 						if r.Header.Get("Authorization") != "Bearer fixture-read-only" || r.URL.Path != "/repos/team/repo/pulls/19" {
 							t.Error("unexpected GitHub read")
@@ -69,7 +79,7 @@ func TestDeliveryMonitorReadsCurrentProviderHeadAndNeverWritesProvider(t *testin
 						if scenario == "wrong repository" {
 							repo = "foreign/repo"
 						}
-						_ = json.NewEncoder(w).Encode(map[string]any{"number": 19, "state": "open", "draft": true, "head": map[string]any{"sha": observed, "ref": "agent/fixture", "repo": map[string]string{"full_name": repo}}, "base": map[string]any{"sha": strings.Repeat("c", 40), "ref": "main", "repo": map[string]string{"full_name": "team/repo"}}})
+						_ = json.NewEncoder(w).Encode(map[string]any{"number": number, "state": "open", "draft": true, "head": map[string]any{"sha": observed, "ref": "agent/fixture", "repo": map[string]string{"full_name": repo}}, "base": map[string]any{"sha": strings.Repeat("c", 40), "ref": baseRef, "repo": map[string]string{"full_name": "team/repo"}}})
 					} else {
 						if r.Header.Get("PRIVATE-TOKEN") != "fixture-read-only" || !strings.HasSuffix(r.URL.Path, "/merge_requests/19") {
 							t.Error("unexpected GitLab read")
@@ -78,7 +88,11 @@ func TestDeliveryMonitorReadsCurrentProviderHeadAndNeverWritesProvider(t *testin
 						if scenario == "wrong repository" {
 							source = 99
 						}
-						_ = json.NewEncoder(w).Encode(map[string]any{"iid": 19, "state": "opened", "draft": true, "sha": observed, "source_branch": "agent/fixture", "target_branch": "main", "source_project_id": source, "target_project_id": 42, "diff_refs": map[string]string{"head_sha": observed, "base_sha": strings.Repeat("c", 40)}})
+						diffHead := observed
+						if scenario == "stale GitLab diff" {
+							diffHead = strings.Repeat("f", 40)
+						}
+						_ = json.NewEncoder(w).Encode(map[string]any{"iid": number, "state": "opened", "draft": true, "sha": observed, "source_branch": "agent/fixture", "target_branch": baseRef, "source_project_id": source, "target_project_id": 42, "diff_refs": map[string]string{"head_sha": diffHead, "base_sha": strings.Repeat("c", 40)}})
 					}
 				}))
 				defer server.Close()

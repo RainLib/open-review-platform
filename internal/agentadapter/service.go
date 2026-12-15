@@ -52,6 +52,7 @@ type ExecutionResult struct {
 // It proves which locally validated commit may be reconciled after a crash;
 // the checkpoint alone never proves that a branch or Draft was published.
 type PublicationCheckpoint struct {
+	AggregateProof            *domain.AgentAggregateProof   `json:"aggregate_proof,omitempty"`
 	VerificationCriteria      []domain.AgentCriterionResult `json:"verification_criteria,omitempty"`
 	HeadSHA                   string                        `json:"head_sha"`
 	PatchSHA256               string                        `json:"patch_sha256"`
@@ -367,6 +368,7 @@ func (service *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/open-review/health", service.probe)
 	mux.HandleFunc("POST /v1/open-review/readiness", service.probe)
+	mux.HandleFunc("POST /v1/open-review/readiness/orca", service.probe)
 	mux.HandleFunc("POST /v1/open-review/tasks", service.submit)
 	mux.HandleFunc("POST /v1/open-review/tasks/{jobID}/start", service.start)
 	mux.HandleFunc("POST /v1/open-review/tasks/{jobID}/cancel", service.cancel)
@@ -388,6 +390,15 @@ func (service *Service) probe(writer http.ResponseWriter, request *http.Request)
 	service.mu.Unlock()
 	if closed {
 		writeServiceError(writer, http.StatusServiceUnavailable, "adapter is shutting down")
+		return
+	}
+	if request.URL.Path == "/v1/open-review/readiness/orca" {
+		readiness, ok := service.executor.(interface{ CheckOrcaExecutionReady(context.Context) error })
+		if !ok || readiness.CheckOrcaExecutionReady(request.Context()) != nil {
+			writeServiceError(writer, http.StatusServiceUnavailable, "Orca handoff or its verifier is unavailable")
+			return
+		}
+		writer.WriteHeader(http.StatusNoContent)
 		return
 	}
 	service.readinessMu.Lock()
@@ -465,6 +476,10 @@ func (service *Service) submit(writer http.ResponseWriter, request *http.Request
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&submission); err != nil || decoder.Decode(&struct{}{}) != io.EOF || !service.validSubmission(submission) {
 		writeServiceError(writer, http.StatusBadRequest, "invalid immutable task submission")
+		return
+	}
+	if len(submission.Task.LegacyAggregate) > 0 {
+		writeServiceError(writer, http.StatusBadRequest, "shared multi-repository execution was retired")
 		return
 	}
 	canonical, err := json.Marshal(submission)
@@ -716,7 +731,7 @@ func (service *Service) run(ctx context.Context, job *serviceJob) {
 			AttemptID: parseAdapterUUID(job.submission.AttemptID), AdapterJobID: job.id,
 			DeliveryID: "adapter:" + job.id + ":publication-checkpoint", Kind: "publication_checkpoint",
 			BranchName: job.submission.Task.BranchName, HeadSHA: checkpoint.HeadSHA,
-			PatchSHA256: checkpoint.PatchSHA256, ChangedFileCount: checkpoint.ChangedFileCount, DiffBytes: checkpoint.DiffBytes,
+			PatchSHA256: checkpoint.PatchSHA256, ChangedFileCount: checkpoint.ChangedFileCount, DiffBytes: checkpoint.DiffBytes, AggregateProof: checkpoint.AggregateProof,
 			VerificationProfileSHA256: checkpoint.VerificationProfileSHA256, VerificationOutputSHA256: checkpoint.VerificationOutputSHA256, VerificationOutputBytes: checkpoint.VerificationOutputBytes, VerificationCriteria: checkpoint.VerificationCriteria,
 		}
 		if err := service.callback(checkCtx, job, event); err != nil {
@@ -788,6 +803,14 @@ func matchesPublicationCheckpoint(result ExecutionResult, checkpoint *Publicatio
 }
 
 func executionFailureStage(err error) string {
+	var workspace *workspacePreparationFailure
+	if errors.As(err, &workspace) {
+		return "workspace_dependency"
+	}
+	var handoff *orcaHandoffFailure
+	if errors.As(err, &handoff) {
+		return "orca_handoff"
+	}
 	var scope *campaignDeploymentScopeFailure
 	if errors.As(err, &scope) {
 		return "campaign_deployment_scope"
@@ -844,6 +867,9 @@ func completedAdapterEvent(job *serviceJob, result ExecutionResult, suffix strin
 }
 
 func validPublicationCheckpoint(checkpoint PublicationCheckpoint) bool {
+	if checkpoint.AggregateProof != nil && !checkpoint.AggregateProof.Valid() {
+		return false
+	}
 	if !domain.ValidCriterionResults(checkpoint.VerificationCriteria) || (len(checkpoint.VerificationCriteria) > 0 && checkpoint.VerificationProfileSHA256 == "") {
 		return false
 	}
@@ -978,6 +1004,9 @@ func (err callbackStatusError) Error() string {
 }
 
 func (service *Service) validSubmission(submission Submission) bool {
+	if !validOrcaSubmission(submission) || !domain.ValidWorkPlanPrerequisites(submission.Task.WorkPlanPrerequisites) {
+		return false
+	}
 	if !submission.Limits.Workflow.Valid() || (submission.Task.Campaign != nil && (!submission.Limits.Workflow.Enabled || !submission.Limits.Workflow.RequireCriterionEvidence)) {
 		return false
 	}

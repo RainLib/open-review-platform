@@ -28,12 +28,23 @@ type Provider interface {
 	CloseExternalIssue(context.Context, domain.ExternalIssuePublication) error
 }
 
+type WorkPlanStore interface {
+	DeliverWorkPlanItem(context.Context, uuid.UUID, int, store.WorkPlanIssueWriter) error
+}
+
 type Processor struct {
-	Store    Store
-	Provider Provider
+	Store     Store
+	WorkPlans WorkPlanStore
+	Provider  Provider
 }
 
 func (p Processor) Handle(ctx context.Context, message domain.OutboxMessage) error {
+	if message.Topic == domain.WorkPlanAggregateStatusTopic {
+		return p.handleAggregateStatus(ctx, message)
+	}
+	if message.Topic == domain.WorkPlanIssueTopic {
+		return p.handleWorkPlanItem(ctx, message)
+	}
 	if p.Store == nil || p.Provider == nil {
 		return fmt.Errorf("external issue store and provider are required")
 	}
@@ -81,6 +92,39 @@ func (p Processor) Handle(ctx context.Context, message domain.OutboxMessage) err
 		return err
 	}
 	return p.Store.MarkExternalIssuePublicationCreated(ctx, receiptID, result.ExternalID, result.ExternalURL)
+}
+
+func (p Processor) handleWorkPlanItem(ctx context.Context, message domain.OutboxMessage) error {
+	if p.WorkPlans == nil || p.Provider == nil {
+		return fmt.Errorf("work plan store and Issue provider are required")
+	}
+	raw, _ := message.Payload["item_id"].(string)
+	id, err := uuid.Parse(raw)
+	// The AMQP envelope is decoded with encoding/json's default number type.
+	generation, ok := message.Payload["generation"].(float64)
+	if err != nil || id == uuid.Nil || id != message.AggregateID || !ok ||
+		generation < 1 || generation > 1<<31-1 || generation != float64(int(generation)) {
+		return fmt.Errorf("invalid work plan Issue envelope")
+	}
+	return p.WorkPlans.DeliverWorkPlanItem(ctx, id, int(generation), func(ctx context.Context, input domain.ExternalIssuePublication) (string, string, error) {
+		result, err := p.Provider.PublishExternalIssue(ctx, input)
+		return result.ExternalID, result.ExternalURL, err
+	})
+}
+
+func (p Processor) handleAggregateStatus(ctx context.Context, message domain.OutboxMessage) error {
+	backend, ok := p.WorkPlans.(interface {
+		PublishWorkPlanAggregateStatus(context.Context, uuid.UUID, store.WorkPlanAggregateStatusWriter) error
+	})
+	provider, publishOK := p.Provider.(interface {
+		PublishWorkPlanAggregateStatus(context.Context, domain.WorkPlanAggregateStatus) error
+	})
+	raw, _ := message.Payload["plan_id"].(string)
+	id, err := uuid.Parse(raw)
+	if !ok || !publishOK || err != nil || id == uuid.Nil || id != message.AggregateID {
+		return fmt.Errorf("invalid work plan aggregate status envelope")
+	}
+	return backend.PublishWorkPlanAggregateStatus(ctx, id, provider.PublishWorkPlanAggregateStatus)
 }
 
 func ReceiptIDFromPayload(payload map[string]any) (uuid.UUID, error) {

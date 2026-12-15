@@ -1,0 +1,13 @@
+# Optional GitHub credential mount, combined with the agent-merge overlay.
+services:
+  agent-merge-worker:
+    environment:
+      AGENT_MERGE_GITHUB_ENABLED: "true"
+      GITHUB_API_URL: ${GITHUB_API_URL:-https://api.github.com}
+      GITHUB_APP_ID: ${GITHUB_APP_ID:?set the trusted GitHub App ID}
+      GITHUB_APP_PRIVATE_KEY_PATH: /run/secrets/github-app.pem
+    volumes:
+      - type: bind
+        source: ${GITHUB_APP_PRIVATE_KEY_HOST_PATH:?set the trusted GitHub App PEM path}
+        target: /run/secrets/github-app.pem
+        read_only: true

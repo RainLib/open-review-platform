@@ -75,17 +75,19 @@ type ChangedFile struct {
 }
 
 type ReviewContext struct {
-	Title              string
-	URL                string
-	ConsoleReviewURL   string
-	ConsoleCommandsURL string
-	ChangedFiles       []ChangedFile
-	TotalFiles         int
-	TotalAdditions     int
-	TotalDeletions     int
-	Truncated          bool
-	Warning            string
-	Contract           ChangeContract
+	Title                string
+	URL                  string
+	ConsoleReviewURL     string
+	ConsoleCommandsURL   string
+	ChangedFiles         []ChangedFile
+	TotalFiles           int
+	TotalAdditions       int
+	TotalDeletions       int
+	Truncated            bool
+	Warning              string
+	Contract             ChangeContract
+	AgentCriterionReview *domain.AgentCriterionReviewSummary
+	ConsoleAgentWorkURL  string
 }
 
 type LifecycleState string
@@ -345,6 +347,7 @@ func CompletedReportWithSummary(job domain.ReviewJob, context ReviewContext, res
 			Paragraph{Text: "Detailed analysis, suggested patches, and copyable LLM prompts are attached to the relevant code lines."},
 		)
 	}
+	components = append(components, agentCriterionReviewComponents(job, context, result.Language)...)
 	if summary.Includes("scope") {
 		if changedFiles := changedFilesDetails(context); changedFiles != nil {
 			components = append(components, changedFiles)
@@ -638,7 +641,7 @@ func acceptanceAndVerificationDetails(job domain.ReviewJob, context ReviewContex
 				evidence,
 			)
 		} else {
-			components = append(components, Paragraph{Text: "No acceptance-criteria evidence was supplied. This result does not prove product acceptance."})
+			components = append(components, Paragraph{Text: "No acceptance mapping was declared by the author. A code review alone does not prove product acceptance."})
 		}
 	}
 	if summary.Includes("invariants") {

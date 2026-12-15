@@ -141,6 +141,7 @@ type AgentTaskDetail struct {
 	ExecutionBudget   *AgentTaskExecutionBudget `json:"execution_budget,omitempty"`
 	Acceptance        *AgentTaskAcceptance      `json:"acceptance,omitempty"`
 	Task              AgentTask                 `json:"task"`
+	Merge             *AgentTaskMergeReceipt    `json:"merge,omitempty"`
 	// The review target is the Issue's frozen base branch. For feedback tasks,
 	// source_base_ref is the Draft head instead and must never be used as target.
 	TargetBranch           string                           `json:"target_branch,omitempty"`
@@ -151,6 +152,14 @@ type AgentTaskDetail struct {
 	LinkedReviews          []AgentTaskLinkedReview          `json:"linked_reviews"`
 	Feedback               *AgentTaskFeedbackReference      `json:"feedback,omitempty"`
 	PlanPermissions        AgentTaskPlanPermissions         `json:"plan_permissions"`
+}
+
+type AgentTaskMergeReceipt struct {
+	HeadSHA     string    `json:"head_sha"`
+	ReviewRunID uuid.UUID `json:"review_run_id"`
+	State       string    `json:"state"`
+	ProviderSHA string    `json:"provider_sha,omitempty"`
+	UpdatedAt   time.Time `json:"updated_at"`
 }
 
 // A preflight block is recorded before leasing an attempt. It belongs only to
@@ -288,11 +297,14 @@ type AgentTaskAttempt struct {
 // isolated adapter. It deliberately omits any provider credential, clone URL,
 // host workspace path, shell argument or unrestricted user prompt.
 type AgentTaskAttemptTarget struct {
-	Campaign *AgentCampaignBinding     `json:"-"`
-	Attempt  AgentTaskAttempt          `json:"attempt"`
-	Task     AgentTask                 `json:"task"`
-	Plan     AgentTaskPlan             `json:"plan"`
-	Feedback *AgentTaskFeedbackBinding `json:"-"`
+	WorkPlanParent        *WorkPlanAggregateSource  `json:"-"`
+	WorkPlanOrca          *WorkPlanOrcaBinding      `json:"-"`
+	WorkPlanPrerequisites []WorkPlanPrerequisite    `json:"-"`
+	Campaign              *AgentCampaignBinding     `json:"-"`
+	Attempt               AgentTaskAttempt          `json:"attempt"`
+	Task                  AgentTask                 `json:"task"`
+	Plan                  AgentTaskPlan             `json:"plan"`
+	Feedback              *AgentTaskFeedbackBinding `json:"-"`
 }
 
 // AgentTaskSourceTarget is an internal worker-only provider read request. Its
@@ -453,6 +465,7 @@ func (snapshot AgentTaskSourceSnapshot) Valid() bool {
 // duplicated by a transport; terminal state changes must remain idempotent.
 type AgentTaskAdapterEvent struct {
 	Orca                      *OrcaDispatch          `json:"orca,omitempty"`
+	AggregateProof            *AgentAggregateProof   `json:"aggregate_proof,omitempty"`
 	VerificationCriteria      []AgentCriterionResult `json:"verification_criteria,omitempty"`
 	AttemptID                 uuid.UUID              `json:"attempt_id"`
 	AdapterJobID              string                 `json:"adapter_job_id"`
@@ -474,6 +487,9 @@ type AgentTaskAdapterEvent struct {
 
 func (event AgentTaskAdapterEvent) Valid() bool {
 	if event.Orca != nil && (event.Kind != "heartbeat" || !event.Orca.Valid()) {
+		return false
+	}
+	if event.AggregateProof != nil && (event.Kind != "publication_checkpoint" || !event.AggregateProof.Valid()) {
 		return false
 	}
 	if !ValidCriterionResults(event.VerificationCriteria) || (len(event.VerificationCriteria) > 0 && ((event.Kind != "publication_checkpoint" && event.Kind != "completed") || event.VerificationProfileSHA256 == "")) {
@@ -771,7 +787,7 @@ type AgentTaskPolicyInput struct {
 }
 
 func (input AgentTaskPolicyInput) Valid() bool {
-	if input.Workflow != nil && !input.Workflow.Valid() {
+	if input.Workflow != nil && (!input.Workflow.Valid() || (input.Workflow.AutoMergeLowRisk && input.Mode != "manual")) {
 		return false
 	}
 	return input.Provider.Valid() && strings.TrimSpace(input.APIBaseURL) != "" &&

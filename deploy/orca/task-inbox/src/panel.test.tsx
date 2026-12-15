@@ -1,0 +1,138 @@
+import { assert, mockHost, mount, test } from 'orca/testing'
+import * as panel from './panel'
+import type { CloudView, Inbox, Lookup } from './protocol'
+
+const sample: Inbox = { key: 'snapshot', environment: 'local', sources: [
+  { provider: 'github', host: 'github.com', account: 'alice', status: 'ready',
+    issues: [{ key: 'issue-a', number: 7, title: 'Validate API', url: 'https://github.com/team/api/issues/7' }] },
+  { provider: 'gitlab', host: 'gitlab.com', account: 'alice', status: 'ready', issues: [] }
+] }
+const matches: Lookup = { status: 'ready', truncated: false, worktrees: ['code', 'review'].map((name) =>
+  ({ key: 'choice-' + name, name, repo: 'API', host: 'local', path: '/fixtures/' + name })) }
+const cloud: CloudView = { environment: 'local', configured: true, observed: true,
+  projects: [{ name: 'Other project', path: '/fixtures/other', host: 'local' }],
+  worktrees: [{ name: 'unrelated', host: 'local', agents: ['codex · running'] }] }
+
+test('selects an issue, shows all its matches, opens only the chosen one, and fetches the environment overview on demand', async () => {
+  const calls: unknown[] = []
+  const host = mockHost({ requests: {
+    'inbox.refresh': () => { calls.push('refresh'); return sample },
+    'inbox.dismiss': () => null,
+    'inbox.lookup': (input) => { calls.push(input); return matches },
+    'inbox.open': (input) => { calls.push(input); return { status: 'no-window' } },
+    'inbox.overview': (input) => { calls.push(input); return cloud }
+  } })
+  const screen = await mount(panel, { host })
+  try {
+    assert.ok(screen.find({ text: '#7 Validate API' }))
+    assert.ok(screen.find({ text: '没有分配给你的开放 Issue。' }))
+    assert.equal(screen.find({ text: 'unrelated · local · codex · running' }), null)
+    assert.deepEqual(calls, ['refresh'])
+    await screen.press({ text: '查看关联工作树' })
+    assert.ok(screen.find({ text: '找到多个关联工作树，请选择要打开的一项。' }))
+    assert.ok(screen.find({ text: 'local · /fixtures/review' }))
+    assert.deepEqual(calls, ['refresh', { issue: 'issue-a' }])
+    await screen.press({ text: '打开 review' })
+    assert.ok(screen.find({ text: '该环境没有打开的 Orca 桌面窗口，工作树未打开。' }))
+    assert.equal(screen.find({ text: '打开 code' }), null)
+    await screen.press({ text: '查看环境总览' })
+    assert.ok(screen.find({ text: 'unrelated · local · codex · running' }))
+    await screen.press({ text: '收起环境总览' })
+    await screen.press({ text: '刷新' })
+    assert.deepEqual(calls, ['refresh', { issue: 'issue-a' }, { choice: 'choice-review' }, { snapshot: 'snapshot' }, 'refresh'])
+    assert.deepEqual(screen.errors, [])
+    assert.deepEqual(screen.warnings, [])
+    assert.deepEqual(screen.refusals, [])
+  } finally { await screen.unmount() }
+})
+
+test('shows the waiting cloud session on demand and keeps intervention in the original workspace', async () => {
+  const screen = await mount(panel, { host: mockHost({ requests: {
+    'inbox.refresh': () => ({ ...sample, environment: 'Pilot' }), 'inbox.dismiss': () => null,
+    'inbox.lookup': () => matches,
+    'inbox.sessions': (input) => {
+      assert.equal(input.choice, 'choice-code')
+      return { status: 'ready', sessions: [{ agent: 'codex', state: 'waiting' }], truncated: false }
+    },
+    'inbox.open': () => ({ status: 'accepted' })
+  } }) })
+  try {
+    await screen.press({ text: '查看关联工作树' })
+    assert.equal(screen.find({ text: '等待人工' }), null)
+    await screen.press({ text: '查看 code 会话' })
+    assert.ok(screen.find({ text: '等待人工' }))
+    assert.ok(screen.find({ text: '打开此工作树，在原会话查看问题并处理。' }))
+    await screen.press({ text: '打开 code' })
+    assert.ok(screen.find({ text: '在桌面的 Remote Orca Servers 选择已配对环境，再进入上面的工作树和原会话。' }))
+    assert.deepEqual(screen.errors, [])
+  } finally { await screen.unmount() }
+})
+
+test('distinguishes a complete empty lookup, truncated results, failed access and an expired assignment', async () => {
+  let result: Lookup = { status: 'ready', truncated: false, worktrees: [] }
+  const host = mockHost({ requests: {
+    'inbox.refresh': () => sample, 'inbox.dismiss': () => null, 'inbox.lookup': () => result
+  } })
+  const screen = await mount(panel, { host })
+  try {
+    await screen.press({ text: '查看关联工作树' })
+    assert.ok(screen.find({ text: '所选环境没有关联此 Issue 的 Git 工作树。' }))
+    result = { status: 'ready', truncated: true, worktrees: [] }
+    await screen.press({ text: '重新查询工作树' })
+    assert.ok(screen.find({ text: 'Orca 的查询结果已截断，仅显示已返回的工作树。' }))
+    result = { status: 'unavailable' }
+    await screen.press({ text: '重新查询工作树' })
+    assert.ok(screen.find({ text: '无法验证当前指派或访问该环境的工作树，请检查个人登录和 Orca 连接。' }))
+    result = { status: 'stale' }
+    await screen.press({ text: '重新查询工作树' })
+    assert.equal(screen.find({ text: '#7 Validate API' }), null)
+    assert.ok(screen.find({ text: '账号、指派、环境或工作树关联已变化，请刷新任务后重新选择。' }))
+  } finally { await screen.unmount() }
+})
+
+test('ignores late lookup results after an environment edit, even when the user types the previous name again', async () => {
+  let started!: () => void, finish!: (result: Lookup) => void
+  const pending = new Promise<Lookup>((resolve) => { finish = resolve })
+  const called = new Promise<void>((resolve) => { started = resolve })
+  const dismissals: unknown[] = []
+  const screen = await mount(panel, { host: mockHost({ requests: {
+    'inbox.refresh': () => sample, 'inbox.lookup': () => { started(); return pending },
+    'inbox.dismiss': (input) => { dismissals.push(input); return null }
+  } }) })
+  try {
+    await screen.toggle({ type: 'Collapsible', text: '连接设置' })
+    const lookup = screen.press({ text: '查看关联工作树' })
+    await called
+    const edit = screen.type({ type: 'Input', label: 'Orca 环境 ID 或名称' }, 'Pilot', { replace: true })
+    finish(matches)
+    await Promise.all([lookup, edit])
+    await screen.type({ type: 'Input', label: 'Orca 环境 ID 或名称' }, 'local', { replace: true })
+    assert.equal(screen.find({ text: '打开 code' }), null)
+    assert.equal(screen.find({ text: '#7 Validate API' }), null)
+    assert.deepEqual(dismissals, [{ snapshot: 'snapshot' }])
+    assert.deepEqual(screen.errors, [])
+  } finally { await screen.unmount() }
+})
+
+test('a late open receipt cannot replace the result for a newly selected issue', async () => {
+  const second = { key: 'issue-b', number: 8, title: 'Validate web', url: 'https://gitlab.com/team/web/-/issues/8' }
+  const data = { ...sample, sources: [sample.sources[0], { ...sample.sources[1], issues: [second] }] }
+  let started!: () => void, finish!: () => void
+  const called = new Promise<void>((resolve) => { started = resolve })
+  const pending = new Promise<void>((resolve) => { finish = resolve })
+  const screen = await mount(panel, { host: mockHost({ requests: {
+    'inbox.refresh': () => data,
+    'inbox.lookup': (input) => input.issue === second.key ? { status: 'ready', truncated: false, worktrees: [] } : matches,
+    'inbox.open': async () => { started(); await pending; return { status: 'requested' } }
+  } }) })
+  try {
+    await screen.press(screen.findAll({ text: '查看关联工作树' })[0])
+    const opening = screen.press({ text: '打开 review' })
+    await called
+    const switching = screen.press({ text: '查看关联工作树' })
+    finish()
+    await Promise.all([opening, switching])
+    assert.ok(screen.find({ text: '所选环境没有关联此 Issue 的 Git 工作树。' }))
+    assert.equal(screen.find({ text: '已请求该环境的 Orca 窗口打开工作树，请在窗口中查看。' }), null)
+  } finally { await screen.unmount() }
+})

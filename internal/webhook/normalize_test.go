@@ -134,6 +134,34 @@ func TestNormalizeGitHubIssueAcceptsUsersAndRejectsBots(t *testing.T) {
 	}
 }
 
+func TestNormalizeGitHubLabelAdditionRequiresOpenHumanIssue(t *testing.T) {
+	const payload = `{"action":"labeled","label":{"name":" Ready for Dev "},"installation":{"id":123},"repository":{"full_name":"acme/api","clone_url":"https://github.com/acme/api.git"},"sender":{"login":"automation[bot]","type":"Bot"},"issue":{"state":"open","number":17,"title":"Retries lose state","body":"Reproduction steps","user":{"login":"alice","type":"User"},"labels":[{"name":"bug"},{"name":"Ready for Dev"}]}}`
+	event, ok, err := NormalizeGitHubIssue("label-delivery", []byte(payload), time.Now())
+	if err != nil || !ok || !event.IsGitHubLabelAddition() || event.AddedLabel != "Ready for Dev" ||
+		strings.Join(event.Labels, "|") != "bug|Ready for Dev" || event.Author != "alice" {
+		t.Fatalf("label event=%#v accepted=%t err=%v", event, ok, err)
+	}
+	for _, test := range []struct{ name, from, to string }{
+		{"removed", `"labeled"`, `"unlabeled"`},
+		{"closed", `"state":"open"`, `"state":"closed"`},
+		{"unknown state", `"state":"open",`, ""},
+		{"bot author", `"login":"alice","type":"User"`, `"login":"app[bot]","type":"Bot"`},
+		{"unknown author", `"login":"alice","type":"User"`, `"login":"alice"`},
+		{"anonymous author", `"login":"alice",`, ""},
+		{"pull request", `"number":17`, `"number":17,"pull_request":{}`},
+		{"missing added label", `"label":{"name":" Ready for Dev "},`, ""},
+		{"external issue", "Reproduction steps", "<!-- open-review-platform:external-issue:id -->"},
+		{"work plan", "Reproduction steps", domain.WorkPlanMarkerPrefix + "id"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			body := strings.Replace(payload, test.from, test.to, 1)
+			if _, ok, err := NormalizeGitHubIssue("label-delivery", []byte(body), time.Now()); err != nil || ok {
+				t.Fatalf("accepted=%t err=%v", ok, err)
+			}
+		})
+	}
+}
+
 func TestNormalizeGitLabIssueUsesDeterministicDeliveryFallback(t *testing.T) {
 	now := time.Date(2026, 9, 21, 12, 0, 0, 0, time.UTC)
 	body := []byte(`{"object_kind":"issue","project":{"id":77,"path_with_namespace":"rainlib/platform","web_url":"https://gitlab.example/rainlib/platform"},"object_attributes":{"action":"open","iid":12,"title":"Queue is stuck","description":"The worker stopped."},"user":{"username":"alice","bot":false},"labels":[{"title":"incident"}]}`)
@@ -169,5 +197,17 @@ func TestNormalizeAgentTaskFeedbackUsesOnlyPullRequestCommentIdentity(t *testing
 	event, accepted, err = NormalizeGitLabAgentTaskMergeRequestNote("feedback-note", gitlab)
 	if err != nil || !accepted || event.PullRequestNumber != 8 || event.CommentExternalID != "88" || event.ActorExternalID != "99" {
 		t.Fatalf("gitlab feedback=%#v accepted=%t error=%v", event, accepted, err)
+	}
+}
+
+func TestWorkPlanIssuesDoNotReenterProviderTriage(t *testing.T) {
+	const marker = "<!-- open-review-work-plan-item:119e5600-e2b2-48bc-8ffd-5d49e38ec22b -->"
+	github := []byte(`{"action":"opened","installation":{"id":123},"repository":{"full_name":"team/repo","clone_url":"https://github.com/team/repo.git"},"issue":{"number":9,"title":"Generated","body":"` + marker + `","user":{"login":"service-account","type":"User"}}}`)
+	gitlab := []byte(`{"object_kind":"issue","project":{"id":77,"path_with_namespace":"team/repo","web_url":"https://gitlab.example/team/repo"},"object_attributes":{"action":"open","iid":12,"title":"Generated","description":"` + marker + `"},"user":{"username":"service-account","bot":false}}`)
+	if _, ok, err := NormalizeGitHubIssue("plan-issue", github, time.Now()); err != nil || ok {
+		t.Fatalf("GitHub publication reentered triage: %v %v", ok, err)
+	}
+	if _, ok, err := NormalizeGitLabIssue("plan-issue", gitlab, time.Now()); err != nil || ok {
+		t.Fatalf("GitLab publication reentered triage: %v %v", ok, err)
 	}
 }

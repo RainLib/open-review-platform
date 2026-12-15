@@ -1,0 +1,14 @@
+services:
+  runtime:
+    command:
+      - serve
+      - --bind
+      - 0.0.0.0
+      - --port
+      - "6768"
+      - --pairing-address
+      - ${ORCA_PILOT_PAIRING_ADDRESS:?Set a client-reachable private or loopback address}
+      - --grant-desktop-control
+      - --json
+    ports:
+      - "${ORCA_PILOT_PUBLISH_ADDRESS:-127.0.0.1}:${ORCA_PILOT_PORT:-6768}:6768"

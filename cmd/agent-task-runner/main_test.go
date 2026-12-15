@@ -22,6 +22,11 @@ type readinessStoreProbe struct {
 	pending  *domain.AgentTaskAttempt
 	holdErr  error
 	claimErr error
+	useOrca  bool
+}
+
+func (probe readinessStoreProbe) RequiresOrcaAgentExecution(context.Context, uuid.UUID) (bool, error) {
+	return probe.useOrca, nil
 }
 
 func (probe readinessStoreProbe) PendingAgentTaskAdapterStart(context.Context, string, domain.AgentTaskExecutionRequest) (*domain.AgentTaskAttempt, error) {
@@ -53,14 +58,21 @@ func (probe readinessAdapterProbe) CheckExecutionReady(context.Context) error {
 	return probe.readyErr
 }
 
+func (probe readinessAdapterProbe) CheckOrcaExecutionReady(context.Context) error {
+	*probe.actions = append(*probe.actions, "orca-readiness")
+	return probe.readyErr
+}
+
 func TestPreflightHoldsBeforeClaimAndRecoversOnlyAttachedStart(t *testing.T) {
 	for _, tc := range []struct {
-		name                                  string
-		readyErr, holdErr                     error
-		pending, absent, wantAttempt, wantErr bool
-		want                                  []string
+		name                                           string
+		readyErr, holdErr                              error
+		pending, absent, wantAttempt, wantErr, useOrca bool
+		want                                           []string
 	}{
 		{name: "ready", wantAttempt: true, want: []string{"pending", "readiness", "claim"}},
+		{name: "Orca never probes local model", useOrca: true, wantAttempt: true, want: []string{"pending", "orca-readiness", "claim"}},
+		{name: "Orca unavailable never falls back", useOrca: true, readyErr: errors.New("unavailable"), want: []string{"pending", "orca-readiness", "hold"}},
 		{name: "model denied", readyErr: errors.New("403"), want: []string{"pending", "readiness", "hold"}},
 		{name: "adapter absent", absent: true, want: []string{"hold"}},
 		{name: "store failure", readyErr: errors.New("403"), holdErr: errors.New("DB failed"), wantErr: true, want: []string{"pending", "readiness", "hold"}},
@@ -69,7 +81,7 @@ func TestPreflightHoldsBeforeClaimAndRecoversOnlyAttachedStart(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			actions := []string{}
-			database := readinessStoreProbe{actions: &actions, holdErr: tc.holdErr}
+			database := readinessStoreProbe{actions: &actions, holdErr: tc.holdErr, useOrca: tc.useOrca}
 			if tc.pending {
 				database.pending = &domain.AgentTaskAttempt{ID: uuid.New(), AdapterJobID: "original-job"}
 			}

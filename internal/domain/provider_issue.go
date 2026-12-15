@@ -10,8 +10,8 @@ import (
 )
 
 // ProviderIssueEvent is the bounded, provider-neutral input accepted from an
-// Issue webhook. Raw payloads remain in the webhook ledger; workers receive
-// only the fields required to triage one user-authored Issue.
+// Issue webhook for triage and repository-policy admission. Admitted webhook
+// payloads are retained in the instance-scoped delivery ledger.
 type ProviderIssueEvent struct {
 	Provider               Provider
 	APIBaseURL             string
@@ -26,8 +26,13 @@ type ProviderIssueEvent struct {
 	Author                 string
 	AuthorType             string
 	Labels                 []string
+	AddedLabel             string // The specific label in a GitHub issues.labeled delivery.
 	Payload                json.RawMessage
 	ReceivedAt             time.Time
+}
+
+func (event ProviderIssueEvent) IsGitHubLabelAddition() bool {
+	return event.Provider == ProviderGitHub && event.Action == "labeled"
 }
 
 func (event ProviderIssueEvent) Valid() bool {
@@ -127,13 +132,19 @@ func (reaction ProviderIssueReaction) Valid() bool {
 // the Console. Provider Issue triage is intentionally separate from the
 // durable finding aggregates in review_issues.
 type ProviderIssueAnalysisFilter struct {
-	State ProviderIssueAnalysisState
-	Query string
-	Limit int
+	State  ProviderIssueAnalysisState
+	Query  string
+	Limit  int
+	Before *ProviderIssuePosition
+}
+
+type ProviderIssuePosition struct {
+	UpdatedAt time.Time `json:"updated_at"`
+	ID        uuid.UUID `json:"id"`
 }
 
 func (filter ProviderIssueAnalysisFilter) Valid() bool {
-	if filter.Limit < 1 || filter.Limit > 100 {
+	if filter.Limit < 1 || filter.Limit > 100 || filter.Before != nil && (filter.Before.UpdatedAt.IsZero() || filter.Before.ID == uuid.Nil) {
 		return false
 	}
 	switch filter.State {
@@ -216,6 +227,7 @@ type ProviderIssueAnalysisCounts struct {
 type ProviderIssueAnalysisPage struct {
 	Items  []ProviderIssueAnalysisSummary `json:"items"`
 	Counts ProviderIssueAnalysisCounts    `json:"counts"`
+	Next   *ProviderIssuePosition         `json:"next,omitempty"`
 }
 
 type ProviderIssueAnalysisReceipt struct {
@@ -227,6 +239,8 @@ type ProviderIssueAnalysisReceipt struct {
 
 type ProviderIssueAnalysisDetail struct {
 	ProviderIssueAnalysisSummary
+	// Body is returned only to workspace members allowed to manage agent tasks.
+	Body           *string                        `json:"body,omitempty"`
 	Analysis       string                         `json:"analysis,omitempty"`
 	AgentAdmission ProviderIssueAgentAdmission    `json:"agent_admission"`
 	RetryReadiness ProviderIssueRetryReadiness    `json:"retry_readiness"`

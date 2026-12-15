@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/RainLib/open-review-platform/internal/agenttasksource/identity"
 	"github.com/RainLib/open-review-platform/internal/credentials"
 	"github.com/RainLib/open-review-platform/internal/domain"
 	"github.com/RainLib/open-review-platform/internal/httpguard"
@@ -31,6 +32,10 @@ type Resolver struct {
 	HTTPClient      *http.Client
 	AllowGitLabHTTP bool // development-only, validated by the deployment config
 }
+
+// ErrIssueSourceStale stops a task whose admitted Issue revision is no longer
+// current. Retrying the same Issue identity cannot authorize a different one.
+var ErrIssueSourceStale = errors.New("agent Issue source is stale")
 
 type transientSourceError struct {
 	cause      error
@@ -75,21 +80,17 @@ func (r Resolver) VerifyOrigin(ctx context.Context, task domain.AgentTask, token
 	if !task.Provider.Valid() || strings.TrimSpace(token) == "" || task.OriginNumber < 1 || strings.TrimSpace(task.OriginRevision) == "" {
 		return fmt.Errorf("agent task origin verification target is invalid")
 	}
+	if task.OriginKind == "issue" {
+		_, err := r.readIssue(ctx, task, token)
+		return err
+	}
 	switch task.Provider {
 	case domain.ProviderGitHub:
-		if task.OriginKind == "issue" {
-			_, err := r.githubIssue(ctx, task, token)
-			return err
-		}
 		if task.OriginKind == "pull_request" {
 			_, err := r.githubPullRequest(ctx, task, token)
 			return err
 		}
 	case domain.ProviderGitLab:
-		if task.OriginKind == "issue" {
-			_, err := r.gitLabIssue(ctx, task, token)
-			return err
-		}
 		if task.OriginKind == "pull_request" {
 			_, err := r.gitLabMergeRequest(ctx, task, token)
 			return err
@@ -156,6 +157,18 @@ func (r Resolver) Resolve(ctx context.Context, target domain.AgentTaskSourceTarg
 	if target.Task.ID == uuid.Nil || !target.Task.Provider.Valid() || strings.TrimSpace(target.Task.APIBaseURL) == "" || strings.Trim(strings.TrimSpace(target.Task.Repository), "/") == "" || strings.TrimSpace(target.InstallationExternalID) == "" || strings.TrimSpace(target.CredentialRef) == "" || r.Resolver == nil {
 		return domain.AgentTaskSourceSnapshot{}, fmt.Errorf("agent task source target is invalid")
 	}
+	switch target.Task.OriginKind {
+	case "issue":
+		if _, err := identity.IssueSourceFromTask(target.Task); err != nil || target.Feedback != nil {
+			return domain.AgentTaskSourceSnapshot{}, fmt.Errorf("agent Issue source target is invalid")
+		}
+		if _, err := trustedAPIBase(target.Task.APIBaseURL, target.Task.Provider == domain.ProviderGitLab && r.AllowGitLabHTTP); err != nil {
+			return domain.AgentTaskSourceSnapshot{}, err
+		}
+	case "pull_request":
+	default:
+		return domain.AgentTaskSourceSnapshot{}, fmt.Errorf("unsupported agent task source kind")
+	}
 	token, err := r.Resolver.Resolve(ctx, domain.ReviewJob{
 		TenantID: target.Task.TenantID, Provider: target.Task.Provider, APIBaseURL: target.Task.APIBaseURL,
 		InstallationExternalID: target.InstallationExternalID, CredentialRef: target.CredentialRef,
@@ -184,13 +197,6 @@ func (r Resolver) Resolve(ctx context.Context, target domain.AgentTaskSourceTarg
 			snapshot.Feedback, err = r.githubFeedbackComment(ctx, target.Task, target.Feedback, token)
 			return snapshot, err
 		}
-		issue, err := r.githubIssue(ctx, target.Task, token)
-		if err != nil {
-			return domain.AgentTaskSourceSnapshot{}, err
-		}
-		snapshot, err := r.github(ctx, target.Task, token)
-		snapshot.Issue = &issue
-		return snapshot, err
 	case domain.ProviderGitLab:
 		if target.Task.OriginKind == "pull_request" {
 			snapshot, err := r.gitLabMergeRequest(ctx, target.Task, token)
@@ -207,42 +213,82 @@ func (r Resolver) Resolve(ctx context.Context, target domain.AgentTaskSourceTarg
 			snapshot.Feedback, err = r.gitLabFeedbackComment(ctx, target.Task, target.Feedback, token)
 			return snapshot, err
 		}
-		issue, err := r.gitLabIssue(ctx, target.Task, token)
-		if err != nil {
-			return domain.AgentTaskSourceSnapshot{}, err
-		}
-		snapshot, err := r.gitLab(ctx, target.Task, token)
-		snapshot.Issue = &issue
-		return snapshot, err
-	default:
-		return domain.AgentTaskSourceSnapshot{}, fmt.Errorf("unsupported source provider %q", target.Task.Provider)
 	}
+	issue, err := r.readIssue(ctx, target.Task, token)
+	if err != nil {
+		return domain.AgentTaskSourceSnapshot{}, err
+	}
+	var snapshot domain.AgentTaskSourceSnapshot
+	if target.Task.Provider == domain.ProviderGitHub {
+		snapshot, err = r.github(ctx, target.Task, token)
+	} else {
+		snapshot, err = r.gitLab(ctx, target.Task, token)
+	}
+	if err != nil {
+		return domain.AgentTaskSourceSnapshot{}, err
+	}
+	if len(snapshot.BaseSHA) != 40 && len(snapshot.BaseSHA) != 64 {
+		return domain.AgentTaskSourceSnapshot{}, fmt.Errorf("native Issue delivery requires a full base commit SHA")
+	}
+	snapshot.Issue = &issue
+	snapshot.TargetBranch = snapshot.BaseRef
+	return snapshot, nil
 }
 
-func (r Resolver) githubIssue(ctx context.Context, task domain.AgentTask, token string) (domain.AgentTaskIssueSnapshot, error) {
-	parts := strings.Split(strings.Trim(task.Repository, "/"), "/")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" || task.OriginKind != "issue" {
-		return domain.AgentTaskIssueSnapshot{}, fmt.Errorf("GitHub agent Issue target is invalid")
-	}
-	base, err := trustedAPIBase(task.APIBaseURL, false)
+func (r Resolver) readIssue(ctx context.Context, task domain.AgentTask, token string) (domain.AgentTaskIssueSnapshot, error) {
+	source, err := identity.IssueSourceFromTask(task)
 	if err != nil {
 		return domain.AgentTaskIssueSnapshot{}, err
 	}
+	base, err := trustedAPIBase(source.APIBaseURL, source.Provider == domain.ProviderGitLab && r.AllowGitLabHTTP)
+	if err != nil {
+		return domain.AgentTaskIssueSnapshot{}, err
+	}
+	var snapshot domain.AgentTaskIssueSnapshot
+	if source.Provider == domain.ProviderGitHub {
+		snapshot, err = r.githubIssue(ctx, source, base, token)
+	} else {
+		snapshot, err = r.gitLabIssue(ctx, source, base, token)
+	}
+	if err != nil {
+		return domain.AgentTaskIssueSnapshot{}, err
+	}
+	if !source.MatchesContent(snapshot.Title, snapshot.Body, snapshot.Labels) {
+		return domain.AgentTaskIssueSnapshot{}, fmt.Errorf("%w: %s Issue changed since admission", ErrIssueSourceStale, source.Provider)
+	}
+	snapshot.Revision = source.Revision
+	return snapshot, nil
+}
+
+func (r Resolver) githubIssue(ctx context.Context, source identity.IssueSource, base, token string) (domain.AgentTaskIssueSnapshot, error) {
+	owner, repo, _ := strings.Cut(source.Repository, "/")
 	var issue struct {
-		Title       string           `json:"title"`
-		Body        string           `json:"body"`
-		State       string           `json:"state"`
-		PullRequest *json.RawMessage `json:"pull_request"`
-		Labels      []struct {
+		Number        *int             `json:"number"`
+		RepositoryURL string           `json:"repository_url"`
+		Title         string           `json:"title"`
+		Body          string           `json:"body"`
+		State         string           `json:"state"`
+		PullRequest   *json.RawMessage `json:"pull_request"`
+		Labels        []struct {
 			Name string `json:"name"`
 		} `json:"labels"`
 	}
-	endpoint := base + "/repos/" + url.PathEscape(parts[0]) + "/" + url.PathEscape(parts[1]) + "/issues/" + fmt.Sprint(task.OriginNumber)
+	root := base + "/repos/"
+	endpoint := root + url.PathEscape(owner) + "/" + url.PathEscape(repo) + "/issues/" + strconv.Itoa(source.Number)
 	if err := r.getJSON(ctx, endpoint, token, domain.ProviderGitHub, &issue); err != nil {
 		return domain.AgentTaskIssueSnapshot{}, fmt.Errorf("read GitHub agent Issue: %w", err)
 	}
 	if issue.State != "open" || issue.PullRequest != nil {
-		return domain.AgentTaskIssueSnapshot{}, fmt.Errorf("GitHub agent Issue is closed or is a pull request")
+		return domain.AgentTaskIssueSnapshot{}, fmt.Errorf("%w: GitHub Issue is closed or is a pull request", ErrIssueSourceStale)
+	}
+	if issue.Number != nil && *issue.Number != source.Number {
+		return domain.AgentTaskIssueSnapshot{}, fmt.Errorf("%w: GitHub Issue number does not match", ErrIssueSourceStale)
+	}
+	if issue.RepositoryURL != "" {
+		repository, ok := strings.CutPrefix(issue.RepositoryURL, root)
+		if !ok || !strings.EqualFold(repository, source.Repository) {
+			return domain.AgentTaskIssueSnapshot{}, fmt.Errorf("%w: GitHub Issue repository does not match", ErrIssueSourceStale)
+		}
 	}
 	snapshot := domain.AgentTaskIssueSnapshot{Title: issue.Title, Body: issue.Body}
 	for _, label := range issue.Labels {
@@ -250,47 +296,28 @@ func (r Resolver) githubIssue(ctx context.Context, task domain.AgentTask, token 
 			snapshot.Labels = append(snapshot.Labels, name)
 		}
 	}
-	snapshot.Revision = issueRevision(task, snapshot)
-	if snapshot.Revision != task.OriginRevision {
-		return domain.AgentTaskIssueSnapshot{}, fmt.Errorf("GitHub agent Issue changed since admission")
-	}
 	return snapshot, nil
 }
 
-func (r Resolver) gitLabIssue(ctx context.Context, task domain.AgentTask, token string) (domain.AgentTaskIssueSnapshot, error) {
-	if task.OriginKind != "issue" {
-		return domain.AgentTaskIssueSnapshot{}, fmt.Errorf("GitLab agent Issue target is invalid")
-	}
-	base, err := trustedAPIBase(task.APIBaseURL, r.AllowGitLabHTTP)
-	if err != nil {
-		return domain.AgentTaskIssueSnapshot{}, err
-	}
+func (r Resolver) gitLabIssue(ctx context.Context, source identity.IssueSource, base, token string) (domain.AgentTaskIssueSnapshot, error) {
 	var issue struct {
+		IID         *int     `json:"iid"`
 		Title       string   `json:"title"`
 		Description string   `json:"description"`
 		State       string   `json:"state"`
 		Labels      []string `json:"labels"`
 	}
-	endpoint := base + "/projects/" + url.PathEscape(strings.Trim(task.Repository, "/")) + "/issues/" + fmt.Sprint(task.OriginNumber)
+	endpoint := base + "/projects/" + url.PathEscape(source.Repository) + "/issues/" + strconv.Itoa(source.Number)
 	if err := r.getJSON(ctx, endpoint, token, domain.ProviderGitLab, &issue); err != nil {
 		return domain.AgentTaskIssueSnapshot{}, fmt.Errorf("read GitLab agent Issue: %w", err)
 	}
 	if issue.State != "opened" {
-		return domain.AgentTaskIssueSnapshot{}, fmt.Errorf("GitLab agent Issue is not open")
+		return domain.AgentTaskIssueSnapshot{}, fmt.Errorf("%w: GitLab Issue is not open", ErrIssueSourceStale)
 	}
-	snapshot := domain.AgentTaskIssueSnapshot{Title: issue.Title, Body: issue.Description, Labels: issue.Labels}
-	snapshot.Revision = issueRevision(task, snapshot)
-	if snapshot.Revision != task.OriginRevision {
-		return domain.AgentTaskIssueSnapshot{}, fmt.Errorf("GitLab agent Issue changed since admission")
+	if issue.IID != nil && *issue.IID != source.Number {
+		return domain.AgentTaskIssueSnapshot{}, fmt.Errorf("%w: GitLab Issue IID does not match", ErrIssueSourceStale)
 	}
-	return snapshot, nil
-}
-
-func issueRevision(task domain.AgentTask, issue domain.AgentTaskIssueSnapshot) string {
-	if task.RequestedBy == "policy:auto" {
-		return domain.AgentAutomaticIssueRevision(task.Provider, task.APIBaseURL, task.Repository, task.OriginNumber, issue.Title, issue.Body, issue.Labels)
-	}
-	return domain.AgentIssueRevision(task.Provider, task.APIBaseURL, task.Repository, task.OriginNumber, issue.Title, issue.Body)
+	return domain.AgentTaskIssueSnapshot{Title: issue.Title, Body: issue.Description, Labels: issue.Labels}, nil
 }
 
 func verifiedFeedbackInstruction(body string, binding *domain.AgentTaskFeedbackBinding) (string, error) {
@@ -424,13 +451,17 @@ func (r Resolver) github(ctx context.Context, task domain.AgentTask, token strin
 	}
 	var repository struct {
 		DefaultBranch string `json:"default_branch"`
+		FullName      string `json:"full_name"`
 	}
 	if err := r.getJSON(ctx, base+"/repos/"+url.PathEscape(parts[0])+"/"+url.PathEscape(parts[1]), token, domain.ProviderGitHub, &repository); err != nil {
 		return domain.AgentTaskSourceSnapshot{}, fmt.Errorf("read GitHub default branch: %w", err)
 	}
+	if repository.FullName != "" && !strings.EqualFold(repository.FullName, task.Repository) {
+		return domain.AgentTaskSourceSnapshot{}, fmt.Errorf("GitHub base repository does not match the admitted Issue")
+	}
 	ref := strings.TrimSpace(repository.DefaultBranch)
-	if ref == "" {
-		return domain.AgentTaskSourceSnapshot{}, fmt.Errorf("GitHub default branch is missing")
+	if !identity.ValidBranch(ref) {
+		return domain.AgentTaskSourceSnapshot{}, fmt.Errorf("GitHub default branch is missing or invalid")
 	}
 	var commit struct {
 		SHA string `json:"sha"`
@@ -452,14 +483,18 @@ func (r Resolver) gitLab(ctx context.Context, task domain.AgentTask, token strin
 	}
 	project := url.PathEscape(strings.Trim(task.Repository, "/"))
 	var metadata struct {
-		DefaultBranch string `json:"default_branch"`
+		DefaultBranch     string `json:"default_branch"`
+		PathWithNamespace string `json:"path_with_namespace"`
 	}
 	if err := r.getJSON(ctx, base+"/projects/"+project, token, domain.ProviderGitLab, &metadata); err != nil {
 		return domain.AgentTaskSourceSnapshot{}, fmt.Errorf("read GitLab default branch: %w", err)
 	}
+	if metadata.PathWithNamespace != "" && metadata.PathWithNamespace != task.Repository {
+		return domain.AgentTaskSourceSnapshot{}, fmt.Errorf("GitLab base project does not match the admitted Issue")
+	}
 	ref := strings.TrimSpace(metadata.DefaultBranch)
-	if ref == "" {
-		return domain.AgentTaskSourceSnapshot{}, fmt.Errorf("GitLab default branch is missing")
+	if !identity.ValidBranch(ref) {
+		return domain.AgentTaskSourceSnapshot{}, fmt.Errorf("GitLab default branch is missing or invalid")
 	}
 	var branch struct {
 		Commit struct {

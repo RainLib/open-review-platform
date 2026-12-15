@@ -39,7 +39,7 @@ flowchart LR
 
 ## 1. 部署顺序
 
-1. 备份数据库，先运行现有 `go run ./cmd/migrate`。依次应用 `000119_agent_sessions.sql` 、`000120_agent_coordination.sql` 和 `000121_orca_dispatches.sql`。最后一项保存 Orca 执行编号。第二项增加节点暂停、恢复关系、问题、接管记录以及评论去重约束。升级已有部署时先暂停入口并排空旧节点和适配器，避免新旧调度逻辑同时运行。
+1. 备份数据库，先运行现有 `go run ./cmd/migrate`。依次应用 `000126_agent_sessions.sql` 、`000127_agent_coordination.sql` 和 `000128_orca_dispatches.sql`。最后一项保存 Orca 执行编号。第二项增加节点暂停、恢复关系、问题、接管记录以及评论去重约束。升级已有部署时先暂停入口并排空旧节点和适配器，避免新旧调度逻辑同时运行。
 2. 一起更新 control-api、Web、agent-node、agent-task-adapter 和处理通知的服务，然后恢复入口。未启动节点时没有新增模型调用。未绑定 Orca 时不采集开发会话。
 3. 在受信服务主机编译 `go build -o bin/agent-node ./cmd/agent-node`。每个服务进程只配置一个租户、安装和仓库。节点名全局唯一，使用 1 到 64 位字母、数字、点、下划线或短横线，以字母或数字开头。
 4. 先接入一个小仓库，确认两个不同任务的分析可以并发。用 `status` 检查槽位，停止其中一轮，核实另一轮有独立结果，再在同一会话复核。

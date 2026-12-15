@@ -7,7 +7,6 @@ import (
 	"flag"
 	"fmt"
 	"os"
-
 	"path/filepath"
 
 	"github.com/RainLib/open-review-platform/internal/agentadapter"

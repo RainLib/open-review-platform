@@ -161,6 +161,7 @@ type agentTaskStartRecoveryStore interface {
 
 type agentTaskReadyStore interface {
 	agentTaskStartRecoveryStore
+	RequiresOrcaAgentExecution(context.Context, uuid.UUID) (bool, error)
 	ClaimAgentTaskAttempt(context.Context, string, domain.AgentTaskExecutionRequest, time.Duration) (*domain.AgentTaskAttempt, error)
 	HoldAgentTaskExecutionForReadiness(context.Context, string, domain.AgentTaskExecutionRequest) error
 }
@@ -168,6 +169,7 @@ type agentTaskReadyStore interface {
 type agentTaskReadyAdapter interface {
 	agentTaskDispatchAdapter
 	CheckExecutionReady(context.Context) error
+	CheckOrcaExecutionReady(context.Context) error
 }
 
 func claimReadyAgentTaskAttempt(ctx context.Context, database agentTaskReadyStore, adapter agentTaskReadyAdapter, workerID string, request domain.AgentTaskExecutionRequest, lease time.Duration) (*domain.AgentTaskAttempt, error) {
@@ -182,7 +184,19 @@ func claimReadyAgentTaskAttempt(ctx context.Context, database agentTaskReadyStor
 			return nil, err
 		}
 	}
-	if adapter == nil || adapter.CheckExecutionReady(ctx) != nil {
+	var readyErr error
+	if adapter != nil {
+		useOrca, err := database.RequiresOrcaAgentExecution(ctx, request.TaskID)
+		if err != nil {
+			return nil, err
+		}
+		if useOrca {
+			readyErr = adapter.CheckOrcaExecutionReady(ctx)
+		} else {
+			readyErr = adapter.CheckExecutionReady(ctx)
+		}
+	}
+	if adapter == nil || readyErr != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}

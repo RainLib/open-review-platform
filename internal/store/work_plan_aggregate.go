@@ -1,0 +1,241 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+
+	"github.com/RainLib/open-review-platform/internal/domain"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+)
+
+type registeredWorkPlanRepo struct {
+	domain.WorkPlanRepoRoute
+	ProviderRepositoryID string `json:"provider_repository_id"`
+}
+
+func (s *PostgresStore) SaveWorkPlanAggregateGroup(ctx context.Context, actor, slug string, input domain.WorkPlanAggregateGroup) (domain.WorkPlanAggregateGroup, error) {
+	if len(input.Members) < 2 || len(input.Members) > 30 || input.Parent.InstallationID == uuid.Nil {
+		return input, ErrInvalidWorkPlan
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return input, err
+	}
+	defer tx.Rollback(ctx)
+	tenant, role, err := authorizedTenantTx(ctx, tx, actor, slug)
+	if err != nil {
+		return input, err
+	}
+	if !workPlanOwner(role) {
+		return input, ErrForbidden
+	}
+	resolve := func(r domain.WorkPlanRepoRoute) (workPlanRepo, error) {
+		return resolveWorkPlanRepoTx(ctx, tx, tenant, domain.WorkPlanItemInput{InstallationID: r.InstallationID, Repository: r.Repository}, false)
+	}
+	parent, err := resolve(input.Parent)
+	if err != nil {
+		return input, err
+	}
+	seen := map[domain.AggregateRepository]bool{{Provider: parent.Provider, APIBaseURL: parent.APIBase, Repository: input.Parent.Repository}: true}
+	registered := make([]registeredWorkPlanRepo, 0, len(input.Members))
+	for _, m := range input.Members {
+		repo, err := resolve(m)
+		if err != nil {
+			return input, err
+		}
+		identity := domain.AggregateRepository{Provider: repo.Provider, APIBaseURL: repo.APIBase, Repository: m.Repository}
+		if seen[identity] {
+			return input, ErrInvalidWorkPlan
+		}
+		seen[identity] = true
+		registered = append(registered, registeredWorkPlanRepo{WorkPlanRepoRoute: m, ProviderRepositoryID: repo.RepositoryID})
+	}
+	raw, _ := json.Marshal(registered)
+	if _, err = tx.Exec(ctx, `INSERT INTO work_plan_repository_groups(tenant_id,parent_installation_id,parent_repository,parent_provider_repository_id,members)
+		VALUES($1,$2,$3,$4,$5) ON CONFLICT(tenant_id,parent_installation_id,parent_repository)
+		DO UPDATE SET parent_provider_repository_id=excluded.parent_provider_repository_id,members=excluded.members`,
+		tenant, input.Parent.InstallationID, input.Parent.Repository, parent.RepositoryID, raw); err != nil {
+		return input, err
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO audit_events(tenant_id,actor_subject,action,target,metadata)
+		VALUES($1,$2,'work_plan.aggregate_group_saved',$3,jsonb_build_object('installation_id',$4::uuid::text,'members',$5::int))`,
+		tenant, actor, input.Parent.Repository, input.Parent.InstallationID, len(registered)); err != nil {
+		return input, err
+	}
+	return input, tx.Commit(ctx)
+}
+
+func (s *PostgresStore) GetWorkPlanAggregateGroup(ctx context.Context, actor, slug string, parent domain.WorkPlanRepoRoute) (domain.WorkPlanAggregateGroup, error) {
+	group := domain.WorkPlanAggregateGroup{Parent: parent, Members: []domain.WorkPlanRepoRoute{}}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return group, err
+	}
+	defer tx.Rollback(ctx)
+	tenant, role, err := authorizedTenantTx(ctx, tx, actor, slug)
+	if err != nil {
+		return group, err
+	}
+	if !canManageAgentTasks(role) {
+		return group, ErrForbidden
+	}
+	repository, err := resolveWorkPlanRepoTx(ctx, tx, tenant, domain.WorkPlanItemInput{InstallationID: parent.InstallationID, Repository: parent.Repository}, false)
+	if err != nil {
+		return group, err
+	}
+	list, err := loadRegisteredAggregateMembers(ctx, tx, tenant, parent, repository.RepositoryID)
+	if err != nil {
+		return group, err
+	}
+	for _, m := range list {
+		member, err := resolveWorkPlanRepoTx(ctx, tx, tenant, domain.WorkPlanItemInput{InstallationID: m.InstallationID, Repository: m.Repository}, false)
+		if errors.Is(err, ErrNotFound) || errors.Is(err, ErrForbidden) {
+			continue
+		}
+		if err != nil {
+			return group, err
+		}
+		if member.RepositoryID == m.ProviderRepositoryID {
+			group.Members = append(group.Members, m.WorkPlanRepoRoute)
+		}
+	}
+	return group, tx.Commit(ctx)
+}
+
+func loadRegisteredAggregateMembers(ctx context.Context, tx pgx.Tx, tenant uuid.UUID, parent domain.WorkPlanRepoRoute, providerID string) ([]registeredWorkPlanRepo, error) {
+	var out []registeredWorkPlanRepo
+	err := tx.QueryRow(ctx, `SELECT members FROM work_plan_repository_groups WHERE tenant_id=$1 AND parent_installation_id=$2
+	  AND parent_repository=$3 AND parent_provider_repository_id=$4 FOR SHARE`, tenant, parent.InstallationID, parent.Repository, providerID).Scan(&out)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return out, err
+}
+
+type workPlanAggregateParent struct {
+	domain.WorkPlanAggregateSource
+	InstallationID   uuid.UUID
+	ProviderRepoID   string
+	SnapshotRevision string
+}
+
+func resolveWorkPlanAggregateParent(ctx context.Context, tx pgx.Tx, tenant uuid.UUID, input domain.WorkPlanAggregateInput) (workPlanAggregateParent, error) {
+	var p workPlanAggregateParent
+	var revision int
+	var title, body string
+	err := tx.QueryRow(ctx, `SELECT job.installation_id,job.provider,job.api_base_url,job.repository,job.issue_number,job.revision,job.title,job.body
+		FROM provider_issue_analysis_jobs job WHERE job.id=$1 AND job.tenant_id=$2 FOR SHARE`, input.AnalysisID, tenant).
+		Scan(&p.InstallationID, &p.Provider, &p.APIBaseURL, &p.Repository, &p.Number, &revision, &title, &body)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return p, ErrNotFound
+	}
+	if err != nil {
+		return p, err
+	}
+	if revision != input.Revision {
+		return p, ErrConflict
+	}
+	repo, err := resolveWorkPlanRepoTx(ctx, tx, tenant, domain.WorkPlanItemInput{InstallationID: p.InstallationID, Repository: p.Repository}, false)
+	if err != nil {
+		return p, err
+	}
+	p.ProviderRepoID = repo.RepositoryID
+	p.URL = p.NativeIssueURL(p.Number)
+	p.SnapshotRevision = domain.AgentIssueRevision(p.Provider, p.APIBaseURL, p.Repository, p.Number, title, body)
+	if !p.Valid() || repo.Provider != p.Provider || repo.APIBase != p.APIBaseURL {
+		return p, ErrConflict
+	}
+	return p, nil
+}
+
+func validateRegisteredWorkPlanMembers(ctx context.Context, tx pgx.Tx, tenant, planID uuid.UUID, p workPlanAggregateParent) error {
+	registered, err := loadRegisteredAggregateMembers(ctx, tx, tenant, domain.WorkPlanRepoRoute{InstallationID: p.InstallationID, Repository: p.Repository}, p.ProviderRepoID)
+	if err != nil {
+		return err
+	}
+	allowed := make(map[registeredWorkPlanRepo]bool, len(registered))
+	for _, m := range registered {
+		allowed[m] = true
+	}
+	rows, err := tx.Query(ctx, `SELECT installation_id,repository,provider_repository_id FROM work_plan_items WHERE plan_id=$1`, planID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	seen := map[registeredWorkPlanRepo]bool{}
+	for rows.Next() {
+		var member registeredWorkPlanRepo
+		if err = rows.Scan(&member.InstallationID, &member.Repository, &member.ProviderRepositoryID); err != nil {
+			return err
+		}
+		if !allowed[member] || seen[member] {
+			return ErrForbidden
+		}
+		seen[member] = true
+	}
+	return rows.Err()
+}
+
+func saveWorkPlanAggregateTx(ctx context.Context, tx pgx.Tx, tenant, planID uuid.UUID, input *domain.WorkPlanAggregateInput) error {
+	if input == nil {
+		return nil
+	}
+	p, err := resolveWorkPlanAggregateParent(ctx, tx, tenant, *input)
+	if err != nil {
+		return err
+	}
+	if err = validateRegisteredWorkPlanMembers(ctx, tx, tenant, planID, p); err != nil {
+		return err
+	}
+	raw, _ := json.Marshal(p.WorkPlanAggregateSource)
+	_, err = tx.Exec(ctx, `INSERT INTO work_plan_aggregates(plan_id,analysis_id,analysis_revision,source_revision,installation_id,provider_repository_id,source)
+		VALUES($1,$2,$3,$4,$5,$6,$7)`, planID, input.AnalysisID, input.Revision, p.SnapshotRevision, p.InstallationID, p.ProviderRepoID, raw)
+	if isUniqueViolation(err) {
+		return ErrConflict
+	}
+	return err
+}
+
+func validateWorkPlanAggregateApproval(ctx context.Context, tx pgx.Tx, tenant, planID uuid.UUID, input *domain.WorkPlanAggregateInput) error {
+	if input == nil {
+		return nil
+	}
+	p, err := resolveWorkPlanAggregateParent(ctx, tx, tenant, *input)
+	if err != nil {
+		return err
+	}
+	var same bool
+	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM work_plan_aggregates WHERE plan_id=$1 AND analysis_id=$2 AND analysis_revision=$3
+		AND source_revision=$4 AND installation_id=$5 AND provider_repository_id=$6)`, planID, input.AnalysisID, input.Revision,
+		p.SnapshotRevision, p.InstallationID, p.ProviderRepoID).Scan(&same); err != nil {
+		return err
+	}
+	if !same {
+		return ErrConflict
+	}
+	return validateRegisteredWorkPlanMembers(ctx, tx, tenant, planID, p)
+}
+
+// Parent Issues are link and status metadata only. Resolve them from the
+// approved ledger, never from editable Issue text or a provider callback.
+func (s *PostgresStore) loadWorkPlanParent(ctx context.Context, task domain.AgentTask) (*domain.WorkPlanAggregateSource, error) {
+	var parent domain.WorkPlanAggregateSource
+	err := s.pool.QueryRow(ctx, `SELECT a.source
+		FROM work_plan_aggregates a JOIN work_plans p ON p.id=a.plan_id
+		JOIN work_plan_items i ON i.plan_id=p.id
+		JOIN agent_tasks root ON root.id=i.agent_task_id AND root.tenant_id=p.tenant_id
+		WHERE root.tenant_id=$1 AND root.execution_branch=$2 AND p.state='approved' AND p.draft ? 'parent_issue'`,
+		task.TenantID, task.ExecutionBranch).Scan(&parent)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !parent.Valid() {
+		return nil, ErrInvalidAgentTask
+	}
+	return &parent, nil
+}

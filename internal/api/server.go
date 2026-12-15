@@ -273,6 +273,15 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/tenants/{slug}/rule-rollouts/{rolloutID}/comparisons", s.listRuleRolloutComparisons)
 	mux.HandleFunc("GET /v1/tenants/{slug}/agent-task-policies", s.listAgentTaskPolicies)
 	mux.HandleFunc("GET /v1/tenants/{slug}/agent-campaign-repositories", s.agentCampaignRepositories)
+	mux.HandleFunc("GET /v1/tenants/{slug}/work-plan-repository-groups", s.workPlanRepositoryGroups)
+	mux.HandleFunc("PUT /v1/tenants/{slug}/work-plan-repository-groups", s.workPlanRepositoryGroups)
+	mux.HandleFunc("GET /v1/tenants/{slug}/work-plans", s.workPlans)
+	mux.HandleFunc("POST /v1/tenants/{slug}/work-plans", s.workPlans)
+	mux.HandleFunc("GET /v1/tenants/{slug}/work-plans/{planID}", s.workPlans)
+	mux.HandleFunc("PUT /v1/tenants/{slug}/work-plans/{planID}", s.workPlans)
+	mux.HandleFunc("POST /v1/tenants/{slug}/work-plans/{planID}/approve", s.workPlans)
+	mux.HandleFunc("POST /v1/tenants/{slug}/work-plans/{planID}/items/{itemID}/retry", s.workPlans)
+	mux.HandleFunc("POST /v1/tenants/{slug}/work-plans/{planID}/items/{itemID}/{action}", s.workPlans)
 	mux.HandleFunc("GET /v1/tenants/{slug}/agent-campaigns", s.listAgentCampaigns)
 	mux.HandleFunc("POST /v1/tenants/{slug}/agent-campaigns", s.createAgentCampaign)
 	mux.HandleFunc("GET /v1/tenants/{slug}/agent-campaigns/{campaignID}", s.getAgentCampaign)
@@ -1810,6 +1819,16 @@ func (s *Server) listProviderIssueAnalyses(w http.ResponseWriter, r *http.Reques
 		State: domain.ProviderIssueAnalysisState(strings.ToLower(strings.TrimSpace(r.URL.Query().Get("state")))),
 		Query: strings.TrimSpace(r.URL.Query().Get("q")),
 		Limit: 50,
+	}
+	beforeTime, beforeID := r.URL.Query().Get("before_updated_at"), r.URL.Query().Get("before_id")
+	if beforeTime != "" || beforeID != "" {
+		at, timeErr := time.Parse(time.RFC3339Nano, beforeTime)
+		id, idErr := uuid.Parse(beforeID)
+		if timeErr != nil || idErr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid provider issue page position"})
+			return
+		}
+		filter.Before = &domain.ProviderIssuePosition{UpdatedAt: at, ID: id}
 	}
 	if value := strings.TrimSpace(r.URL.Query().Get("limit")); value != "" {
 		filter.Limit, err = strconv.Atoi(value)
@@ -5634,6 +5653,20 @@ func (s *Server) providerIssue(ctx context.Context, w http.ResponseWriter, norma
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+	if event.IsGitHubLabelAddition() {
+		// A delayed label delivery can carry older Issue text. Only lifecycle
+		// events may replace the retained triage analysis.
+		outcome, ok := s.admitAutomaticAgentTask(ctx, w, event)
+		if !ok {
+			return
+		}
+		if !outcome.Accepted && !outcome.Duplicate {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, outcome)
+		return
+	}
 	outcome, err := s.store.EnqueueProviderIssueAnalysis(ctx, event)
 	if errors.Is(err, store.ErrUnknownInstallation) {
 		w.WriteHeader(http.StatusNoContent)
@@ -5648,24 +5681,34 @@ func (s *Server) providerIssue(ctx context.Context, w http.ResponseWriter, norma
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not enqueue issue analysis"})
 		return
 	}
-	// A repository can opt in to label-driven Agent candidates. This is a
-	// separate, strict gate from Issue triage: it never starts a coding agent,
-	// and absence of the optional capability preserves normal Issue handling.
-	if autoStore, ok := s.store.(agentTaskAutomaticAdmissionStore); ok {
-		if _, err := autoStore.ProcessAutomaticAgentTask(ctx, event); err != nil {
-			if errors.Is(err, store.ErrUnknownInstallation) {
-				w.WriteHeader(http.StatusNoContent)
-				return
-			}
-			slog.Error("automatic Agent candidate admission failed", "provider", event.Provider, "repository", event.Repository, "issue_number", event.IssueNumber, "error", err)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not admit automatic Agent candidate"})
-			return
-		}
+	// A retry can recover an admission failure after triage committed.
+	if _, ok := s.admitAutomaticAgentTask(ctx, w, event); !ok {
+		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"accepted": !outcome.Skipped, "duplicate": outcome.Duplicate, "skipped": outcome.Skipped,
 		"reason": outcome.Reason, "job_id": outcome.Job.ID,
 	})
+}
+
+func (s *Server) admitAutomaticAgentTask(ctx context.Context, w http.ResponseWriter, event domain.ProviderIssueEvent) (domain.AgentTaskCommandOutcome, bool) {
+	autoStore, ok := s.store.(agentTaskAutomaticAdmissionStore)
+	if !ok {
+		return domain.AgentTaskCommandOutcome{}, true
+	}
+	outcome, err := autoStore.ProcessAutomaticAgentTask(ctx, event)
+	switch {
+	case err == nil:
+		return outcome, true
+	case errors.Is(err, store.ErrUnknownInstallation):
+		w.WriteHeader(http.StatusNoContent)
+	case errors.Is(err, store.ErrAmbiguousInstallation):
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "provider installation routing is ambiguous"})
+	default:
+		slog.Error("automatic Agent candidate admission failed", "provider", event.Provider, "repository", event.Repository, "issue_number", event.IssueNumber, "error", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not admit automatic Agent candidate"})
+	}
+	return domain.AgentTaskCommandOutcome{}, false
 }
 
 func (s *Server) providerComment(ctx context.Context, w http.ResponseWriter, normalize commentNormalizer, deliveryID string, body []byte) {

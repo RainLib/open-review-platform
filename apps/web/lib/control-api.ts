@@ -1446,6 +1446,7 @@ export type ProviderIssueAnalysisData = {
 };
 
 export type AgentWorkflowPolicy = {
+  auto_merge_low_risk?: boolean;
  require_criterion_evidence?: boolean;
   enabled: boolean;
   max_repair_cycles: number;
@@ -1458,6 +1459,7 @@ export type AgentTaskAcceptance = {
  decision_reason?: string;
  recovery_reason?: string;
  verification_criteria?: {criterion:string;status:"passed"|"failed";evidence:string}[];
+  criterion_review?: { criterion: string; status: "passed" | "failed" | "missing_evidence"; evidence?: string }[];
   remediation_task_id?: string;
   can_decide: boolean;
   evidence?: string[];
@@ -1668,6 +1670,13 @@ export type AgentTaskDetail = {
 	execution_block?: { code: string; message: string; recorded_at: string };
 	execution_budget?: { used: number; limit: number; successful_deliveries: number; attention_attempts: number };
   acceptance?: AgentTaskAcceptance;
+  merge?: {
+    head_sha: string;
+    review_run_id: string;
+    state: "ready" | "retry" | "needs_attention" | "merged";
+    provider_sha?: string;
+    updated_at: string;
+  };
   task: AgentTask;
   target_branch?: string;
   plans: AgentTaskPlan[];

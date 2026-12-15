@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,6 +23,7 @@ const maxResponseBytes = 512 << 10
 
 const (
 	maxGitLabPipelines       = 5
+	maxGitLabMRPipelinePage  = 100
 	maxGitLabJobsPerPipeline = 20
 )
 
@@ -70,9 +72,9 @@ func (c Client) Fetch(ctx context.Context, job domain.ReviewJob) (Snapshot, erro
 	snapshot := Snapshot{Provider: job.Provider, Repository: job.Repository, HeadSHA: strings.ToLower(job.HeadSHA), State: "observed", ObservedAt: &observedAt, Checks: []domain.ProviderCheck{}}
 	switch job.Provider {
 	case domain.ProviderGitHub:
-		err = c.github(ctx, base, job.Repository, snapshot.HeadSHA, token, &snapshot)
+		err = c.github(ctx, base, job, snapshot.HeadSHA, token, &snapshot)
 	case domain.ProviderGitLab:
-		err = c.gitlab(ctx, base, job.Repository, snapshot.HeadSHA, token, &snapshot)
+		err = c.gitlab(ctx, base, job, snapshot.HeadSHA, token, &snapshot)
 	default:
 		err = fmt.Errorf("provider checks are unsupported for %q", job.Provider)
 	}
@@ -106,12 +108,14 @@ func (c Client) validBase(provider domain.Provider, raw string) (string, error) 
 	return strings.TrimSuffix(parsed.String(), "/"), nil
 }
 
-func (c Client) github(ctx context.Context, base, repository, sha, token string, snapshot *Snapshot) error {
-	parts := strings.Split(repository, "/")
+func (c Client) github(ctx context.Context, base string, job domain.ReviewJob, sha, token string, snapshot *Snapshot) error {
+	parts := strings.Split(job.Repository, "/")
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" || parts[0] == "." || parts[1] == "." || parts[0] == ".." || parts[1] == ".." {
 		return fmt.Errorf("GitHub repository is invalid")
 	}
-	path := "/repos/" + url.PathEscape(parts[0]) + "/" + url.PathEscape(parts[1]) + "/commits/" + sha
+	repositoryPath := "/repos/" + url.PathEscape(parts[0]) + "/" + url.PathEscape(parts[1])
+	path := repositoryPath + "/commits/" + sha
+	pullURL, _ := url.Parse(base + repositoryPath + "/pulls/" + strconv.Itoa(job.ReviewNumber))
 	var runs struct {
 		TotalCount int `json:"total_count"`
 		CheckRuns  []struct {
@@ -130,6 +134,12 @@ func (c Client) github(ctx context.Context, base, repository, sha, token string,
 			App        struct {
 				ID int64 `json:"id"`
 			} `json:"app"`
+			PullRequests []struct {
+				Number int    `json:"number"`
+				URL    string `json:"url"`
+				Head   struct{ SHA, Ref string }
+				Base   struct{ Ref string }
+			} `json:"pull_requests"`
 		} `json:"check_runs"`
 	}
 	if err := c.getJSON(ctx, base+path+"/check-runs?per_page=100", token, domain.ProviderGitHub, &runs); err != nil {
@@ -153,11 +163,19 @@ func (c Client) github(ctx context.Context, base, repository, sha, token string,
 		if run.App.ID > 0 && c.OwnGitHubAppID > 0 {
 			if run.App.ID == c.OwnGitHubAppID {
 				origin = "open_review"
-			} else {
+			} else if !strings.EqualFold(strings.TrimSpace(run.Name), domain.OpenReviewAnalysisCheckName) {
 				origin = "independent"
 			}
 		}
 		check := domain.ProviderCheck{Kind: "check_run", Name: bounded(run.Name, 180), State: bounded(state, 40), URL: safeHTTPSURL(run.HTMLURL), Origin: origin}
+		for _, pr := range run.PullRequests {
+			if job.ReviewNumber > 0 && pr.Number == job.ReviewNumber && strings.EqualFold(pr.Head.SHA, sha) &&
+				(job.HeadRef == "" || pr.Head.Ref == job.HeadRef) && (job.BaseRef == "" || pr.Base.Ref == job.BaseRef) &&
+				matchesGitHubPullURL(pr.URL, pullURL) {
+				check.ReviewNumber = job.ReviewNumber
+				break
+			}
+		}
 		if c.CollectFailureDiagnostics && origin == "independent" && state == "failure" {
 			diagnostic := run.Output.Title + "\n" + run.Output.Summary + "\n" + run.Output.Text
 			if run.ID > 0 && run.Output.AnnotationsCount > 0 && run.Output.AnnotationsCount <= 20 {
@@ -204,7 +222,7 @@ func (c Client) github(ctx context.Context, base, repository, sha, token string,
 			break
 		}
 		origin := "independent"
-		if strings.EqualFold(strings.TrimSpace(status.Context), "Open Review / Analysis") {
+		if strings.EqualFold(strings.TrimSpace(status.Context), domain.OpenReviewAnalysisCheckName) {
 			// Combined statuses omit the GitHub App ID. A same-named context
 			// cannot prove independent CI or ownership of our check.
 			origin = "unclassified"
@@ -214,30 +232,65 @@ func (c Client) github(ctx context.Context, base, repository, sha, token string,
 	return nil
 }
 
-func (c Client) gitlab(ctx context.Context, base, repository, sha, token string, snapshot *Snapshot) error {
+func matchesGitHubPullURL(raw string, want *url.URL) bool {
+	parsed, err := url.Parse(raw)
+	return err == nil && want != nil && parsed.User == nil && parsed.RawQuery == "" && parsed.Fragment == "" &&
+		parsed.Scheme == want.Scheme && strings.EqualFold(parsed.Host, want.Host) && strings.EqualFold(parsed.Path, want.Path)
+}
+
+func (c Client) gitlab(ctx context.Context, base string, review domain.ReviewJob, sha, token string, snapshot *Snapshot) error {
+	repository := review.Repository
 	if len(strings.Split(repository, "/")) < 2 || strings.Contains(repository, "..") || strings.Trim(repository, "/") != repository {
 		return fmt.Errorf("GitLab repository is invalid")
 	}
 	var pipelines []struct {
 		ID     int64  `json:"id"`
 		SHA    string `json:"sha"`
+		Ref    string `json:"ref"`
 		Status string `json:"status"`
 		WebURL string `json:"web_url"`
 	}
 	projectPath := base + "/projects/" + url.PathEscape(repository)
-	endpoint := projectPath + "/pipelines?sha=" + sha + "&per_page=5"
+	pageLimit := maxGitLabPipelines
+	endpoint := fmt.Sprintf("%s/pipelines?sha=%s&per_page=%d", projectPath, sha, pageLimit)
+	// Keep ordinary review observations on their existing project-level read.
+	// Agent acceptance requires an MR-scoped proof instead.
+	agentMR := review.ReviewNumber > 0 && strings.HasPrefix(review.HeadRef, "agent/")
+	if agentMR {
+		// The project-wide exact-SHA list cannot distinguish MRs that share
+		// a head. The MR list is historical, so discard other SHAs before
+		// reading jobs and keep both page and job reads bounded.
+		pageLimit = maxGitLabMRPipelinePage
+		endpoint = fmt.Sprintf("%s/merge_requests/%d/pipelines?per_page=%d", projectPath, review.ReviewNumber, pageLimit)
+	}
 	if err := c.getJSON(ctx, endpoint, token, domain.ProviderGitLab, &pipelines); err != nil {
 		return err
 	}
-	if len(pipelines) >= maxGitLabPipelines {
+	if len(pipelines) >= pageLimit {
 		snapshot.Truncated = true
 	}
+	matchingPipelines := 0
 	for index, pipeline := range pipelines {
-		if index >= maxGitLabPipelines {
+		if index >= pageLimit {
 			break
 		}
-		if pipeline.ID < 1 || !strings.EqualFold(pipeline.SHA, sha) {
+		if pipeline.ID < 1 || !commitSHA.MatchString(pipeline.SHA) {
 			return fmt.Errorf("GitLab pipeline did not match the reviewed commit")
+		}
+		if !strings.EqualFold(pipeline.SHA, sha) {
+			if !agentMR {
+				return fmt.Errorf("GitLab pipeline did not match the reviewed commit")
+			}
+			continue
+		}
+		if agentMR && strings.HasPrefix(pipeline.Ref, "refs/merge-requests/") &&
+			!strings.HasPrefix(pipeline.Ref, fmt.Sprintf("refs/merge-requests/%d/", review.ReviewNumber)) {
+			return fmt.Errorf("GitLab pipeline did not match the reviewed merge request")
+		}
+		matchingPipelines++
+		if matchingPipelines > maxGitLabPipelines {
+			snapshot.Truncated = true
+			break
 		}
 		// GitLab external-status pipelines may consist solely of Open Review's
 		// own merge-gate status. The pipeline API does not prove independence.
@@ -248,7 +301,8 @@ func (c Client) gitlab(ctx context.Context, base, repository, sha, token string,
 			Status   string `json:"status"`
 			WebURL   string `json:"web_url"`
 			Pipeline struct {
-				ID int64 `json:"id"`
+				ID  int64  `json:"id"`
+				SHA string `json:"sha"`
 			} `json:"pipeline"`
 		}
 		jobsURL := fmt.Sprintf("%s/pipelines/%d/jobs?per_page=%d", projectPath, pipeline.ID, maxGitLabJobsPerPipeline)
@@ -262,15 +316,20 @@ func (c Client) gitlab(ctx context.Context, base, repository, sha, token string,
 			if jobIndex >= maxGitLabJobsPerPipeline {
 				break
 			}
-			if job.ID < 1 || (job.Pipeline.ID > 0 && job.Pipeline.ID != pipeline.ID) {
+			if job.ID < 1 || (job.Pipeline.ID > 0 && job.Pipeline.ID != pipeline.ID) ||
+				(job.Pipeline.SHA != "" && !strings.EqualFold(job.Pipeline.SHA, sha)) {
 				return fmt.Errorf("GitLab job did not match the observed pipeline")
 			}
 			name := bounded(job.Name, 180)
 			origin := "unclassified"
-			if name != "" && !strings.EqualFold(name, "Open Review / Analysis") {
+			if name != "" && !strings.EqualFold(name, domain.OpenReviewAnalysisCheckName) {
 				origin = "independent"
 			}
 			check := domain.ProviderCheck{Kind: "job", Name: fmt.Sprintf("Pipeline #%d / %s", pipeline.ID, name), State: bounded(job.Status, 40), URL: safeHTTPSURL(job.WebURL), Origin: origin}
+			if agentMR && job.Pipeline.ID == pipeline.ID && strings.EqualFold(job.Pipeline.SHA, sha) {
+				check.ReviewNumber = review.ReviewNumber
+				check.Name = name // Frozen required check names must survive new pipeline IDs.
+			}
 			if c.CollectFailureDiagnostics && origin == "independent" && job.Status == "failed" && jobIndex < 5 {
 				diagnostic, err := c.getText(ctx, fmt.Sprintf("%s/jobs/%d/trace", projectPath, job.ID), token, domain.ProviderGitLab)
 				if err == nil {

@@ -252,6 +252,7 @@ function PolicyForm({
   const [maxAttempts, setMaxAttempts] = useState(1);
   const [workflowEnabled, setWorkflowEnabled] = useState(false);
  const [requireCriterionEvidence,setRequireCriterionEvidence]=useState(true);
+  const [autoMergeLowRisk, setAutoMergeLowRisk] = useState(false);
   const [repairCycles, setRepairCycles] = useState(2);
   const [taskAttempts, setTaskAttempts] = useState(3);
   const [requiredChecks, setRequiredChecks] = useState("");
@@ -328,6 +329,7 @@ function PolicyForm({
     setMaxAttempts(existing?.max_attempts ?? 1);
     setWorkflowEnabled(existing?.workflow?.enabled ?? false);
  setRequireCriterionEvidence(existing?.workflow ? existing.workflow.require_criterion_evidence===true : true);
+    setAutoMergeLowRisk(existing?.workflow?.auto_merge_low_risk === true);
     setRepairCycles(existing?.workflow?.max_repair_cycles ?? 2);
     setTaskAttempts(existing?.workflow?.max_task_attempts ?? 3);
     setRequiredChecks(existing?.workflow?.required_checks?.join(", ") ?? "");
@@ -389,6 +391,10 @@ function PolicyForm({
         setMessage(t("Wait for the exact repository policy revision before saving."));
         return;
       }
+      if (autoMergeLowRisk && workflowEnabled && mode === "manual" && (!requireCriterionEvidence || !requiredChecks.split(",").some(value => value.trim()))) {
+        setMessage(t("Low-risk auto-merge requires criterion evidence and named independent CI checks."));
+        return;
+      }
       try {
         const response = await fetch(
           `/api/tenants/${encodeURIComponent(org)}/agent-task-policies`,
@@ -400,7 +406,7 @@ function PolicyForm({
               api_base_url: baseURL,
               repository,
               mode,
-              workflow: workflowEnabled && mode === "manual" ? {enabled:true,require_criterion_evidence:requireCriterionEvidence,max_repair_cycles:repairCycles,max_task_attempts:taskAttempts,required_checks:requiredChecks.split(",").map(value=>value.trim()).filter(Boolean)} : {enabled:false,max_repair_cycles:0,max_task_attempts:0},
+              workflow: workflowEnabled && mode === "manual" ? {enabled:true,auto_merge_low_risk:autoMergeLowRisk,require_criterion_evidence:requireCriterionEvidence,max_repair_cycles:repairCycles,max_task_attempts:taskAttempts,required_checks:requiredChecks.split(",").map(value=>value.trim()).filter(Boolean)} : {enabled:false,max_repair_cycles:0,max_task_attempts:0},
 max_attempts: maxAttempts,
               max_execution_seconds: maxExecutionSeconds,
               max_feedback_cycles: mode === "manual" ? maxFeedbackCycles : 0,
@@ -507,11 +513,14 @@ max_attempts: maxAttempts,
         <legend className="px-1 text-sm font-semibold"><span className="flex items-center gap-2">{t("Task delivery workflow")}{workflowEnabled ? <HelpHint label={t("Task delivery workflow")}>{t("New tasks require a deployment-approved verification profile. Initial and repair plans still need owner/admin approval. Blocking findings, diagnosed code CI failures and owner acceptance feedback prepare repair tasks automatically. A blank CI list requires at least one independent check and all observed independent checks to pass. Existing task budgets stay frozen.")}</HelpHint> : null}</span></legend>
         <label className="flex items-center gap-3 text-sm"><input type="checkbox" checked={workflowEnabled} disabled={disabled || pending || mode !== "manual"} onChange={event=>setWorkflowEnabled(event.target.checked)} />{t("Auto-plan, verify and repair, re-review, then human acceptance")}</label>
         {workflowEnabled ? <>
-          <div className="flex items-center gap-2"><label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={requireCriterionEvidence} disabled={disabled || pending} onChange={event=>setRequireCriterionEvidence(event.target.checked)} />{t("Require independent evidence for every acceptance criterion")}</label><HelpHint label={t("Require independent evidence for every acceptance criterion")}>{t("The fixed verifier must report a passing result for each criterion. A general test-suite pass alone cannot satisfy this option.")}</HelpHint></div>
+          <div className="flex items-center gap-2"><label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={requireCriterionEvidence} disabled={disabled || pending} onChange={event=>{ setRequireCriterionEvidence(event.target.checked); if (!event.target.checked) setAutoMergeLowRisk(false); }} />{t("Require independent evidence for every acceptance criterion")}</label><HelpHint label={t("Require independent evidence for every acceptance criterion")}>{t("The fixed verifier must report a passing result for each criterion. A general test-suite pass alone cannot satisfy this option.")}</HelpHint></div>
           <label className="grid gap-1 text-xs">{t("Verification repair cycles")}<input className="luminous-focus h-10 rounded-lg border border-[var(--ls-line)] px-3" type="number" min={0} max={3} value={repairCycles} disabled={disabled || pending} onChange={event=>setRepairCycles(Number(event.target.value))} /></label>
           <label className="grid gap-1 text-xs">{t("Total attempts across plans and feedback")}<input className="luminous-focus h-10 rounded-lg border border-[var(--ls-line)] px-3" type="number" min={1} max={5} value={taskAttempts} disabled={disabled || pending} onChange={event=>setTaskAttempts(Number(event.target.value))} /></label>
-          <label className="grid gap-1 text-xs">{t("Required independent CI checks, separated by commas")}<input className="luminous-focus h-10 rounded-lg border border-[var(--ls-line)] px-3" value={requiredChecks} maxLength={1800} disabled={disabled || pending} onChange={event=>setRequiredChecks(event.target.value)} placeholder="CI / tests, CI / build" /></label>
+          <label className="grid gap-1 text-xs">{t("Required independent CI checks, separated by commas")}<input className="luminous-focus h-10 rounded-lg border border-[var(--ls-line)] px-3" value={requiredChecks} maxLength={1800} disabled={disabled || pending} onChange={event=>{ setRequiredChecks(event.target.value); if (!event.target.value.split(",").some(value => value.trim())) setAutoMergeLowRisk(false); }} placeholder="CI / tests, CI / build" /></label>
+
         </> : null}
+          <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={autoMergeLowRisk && workflowEnabled && mode === "manual"} disabled={disabled || pending || !workflowEnabled || mode !== "manual" || !requireCriterionEvidence || !requiredChecks.split(",").some(value => value.trim())} onChange={event=>setAutoMergeLowRisk(event.target.checked)} />{t("Automatically merge verified low-risk changes")}</label>
+          <p className="text-xs text-[var(--ls-text-secondary)]">{t("Low-risk auto-merge requires criterion evidence and named independent CI checks.")}</p>
       </fieldset>
       <select
         aria-label={t("Agent executor profile")}
@@ -1711,6 +1720,9 @@ function AcceptanceControls({ detail, disabled, onChanged, org }: {
   const [pending, startTransition] = useTransition();
   const acceptance = detail.acceptance;
   if (!acceptance) return null;
+  const originalReview = new Map(acceptance.criterion_review?.map((row, index) => [row.criterion, { ...row, number: index + 1 }]));
+  const verifierReady = !detail.task.workflow?.require_criterion_evidence || acceptance.criteria.every(criterion =>
+    acceptance.verification_criteria?.some(result => result.criterion === criterion && result.status === "passed"));
   const canDecide = acceptance.can_decide === true;
   const decide = (decision: "accepted" | "changes_requested") => startTransition(async () => {
     setError(undefined);
@@ -1743,6 +1755,15 @@ function AcceptanceControls({ detail, disabled, onChanged, org }: {
     <section className="space-y-3 rounded-xl border border-[var(--ls-line)] bg-[var(--ls-surface-muted)] p-4">
       <h3 className="text-sm font-semibold">{t("Requirement acceptance · ")}{status(acceptance.state)}</h3>
       <p className="break-all font-mono text-[11px] text-[var(--ls-text-tertiary)]">{t("Commit ")}{acceptance.head_sha}</p>
+      {detail.merge ? <div className="flex flex-wrap items-center gap-2 text-xs" aria-live="polite">
+        <span className="rounded-full bg-[var(--ls-surface)] px-2.5 py-1">{t({
+          ready: "Automatic merge queued",
+          retry: "Rechecking merge conditions",
+          needs_attention: "Automatic merge needs attention",
+          merged: "Provider confirmed merge",
+        }[detail.merge.state])}</span>
+        {detail.merge.provider_sha ? <code title={detail.merge.provider_sha}>{detail.merge.provider_sha.slice(0, 12)}</code> : null}
+      </div> : null}
       <p className="text-xs leading-5 text-[var(--ls-text-secondary)]">{acceptance.decision ? acceptance.reason : t(acceptance.reason ?? "")}</p>
       {acceptance.decision && acceptance.state!==acceptance.decision ? <p className="text-xs">{t("Recorded decision: ")}{status(acceptance.decision)} · {acceptance.decision_reason}{t(". Current checks must recover before it is effective.")}</p> : null}
       {acceptance.recovery_reason ? <p className="text-xs">{acceptance.recovery_reason}</p> : null}
@@ -1751,23 +1772,30 @@ function AcceptanceControls({ detail, disabled, onChanged, org }: {
         try {const response=await fetch(`/api/tenants/${encodeURIComponent(org)}/agent-tasks/${encodeURIComponent(detail.task.id)}/retry-checks`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({revision:acceptance.revision})});if(!response.ok){setError(await mutationError(response,t("Check observation is not retryable.")));return}onChanged(t("Independent CI refresh queued. No coding Agent was started."))}catch{setError(t("Check refresh could not be queued."))}
       })}>{t("Refresh independent CI")}</button> : null}
       <p className="text-xs leading-5 text-[var(--ls-text-secondary)]">
-        {t(" Draft delivery is separate from requirement completion. Verify each criterion at this commit; owner or administrator approval is required. ")}</p>
-      {acceptance.criteria.map((criterion, index) => (
-        <label className="grid gap-1 text-xs" key={`${acceptance.head_sha}:${index}`}>
-          <span>{index + 1}. {criterion}</span>
-          {acceptance.verification_criteria?.filter(result=>result.criterion===criterion).map(result=><p key={result.criterion} className="font-normal text-[var(--ls-text-secondary)]">{t("Independent verifier: ")}{status(result.status)} · {result.evidence}</p>)}
-          {canDecide ? (
-            <textarea
-              className="luminous-focus min-h-20 rounded-lg border border-[var(--ls-line)] p-2"
-              maxLength={2000} value={evidence[index] ?? ""} disabled={disabled || pending}
-              onChange={event => setEvidence(values => ({ ...values, [index]: event.target.value }))}
-              placeholder={t("Test result or observation supporting this criterion")}
-            />
-          ) : acceptance.evidence?.[index] ? (
-            <p className="font-normal text-[var(--ls-text-secondary)]">{acceptance.evidence[index]}</p>
-          ) : null}
-        </label>
-      ))}
+        {detail.merge ? t("This merge decision uses the independent evidence for the commit shown above.") : t("Verify each requirement against the evidence for this commit.")}</p>
+      <p className="text-xs text-[var(--ls-text-secondary)]">{t("Independent CI must match this PR or MR and commit. Workspace acceptance does not replace GitHub or GitLab approvals or merge rules.")}</p>
+      {acceptance.criteria.map((criterion, index) => {
+        const row = originalReview.get(criterion);
+        const proof = row ?? acceptance.verification_criteria?.find(result => result.criterion === criterion);
+        return (
+          <label className="grid gap-1 text-xs" key={`${acceptance.head_sha}:${index}`}>
+            <span>{row ? t("Original criterion {number}", { number: row.number }) : index + 1} · {criterion}</span>
+            {proof ? <p className="font-normal text-[var(--ls-text-secondary)]">
+              {t("Independent verifier: ")}{status(proof.status)}{proof.evidence ? ` · ${proof.evidence}` : ""}
+            </p> : null}
+            {canDecide ? (
+              <textarea
+                className="luminous-focus min-h-20 rounded-lg border border-[var(--ls-line)] p-2"
+                maxLength={2000} value={evidence[index] ?? ""} disabled={disabled || pending}
+                onChange={event => setEvidence(values => ({ ...values, [index]: event.target.value }))}
+                placeholder={t("Test result or observation supporting this criterion")}
+              />
+            ) : acceptance.evidence?.[index] ? (
+              <p className="font-normal text-[var(--ls-text-secondary)]">{acceptance.evidence[index]}</p>
+            ) : null}
+          </label>
+        );
+      })}
       {canDecide ? (
         <>
           <label className="grid gap-1 text-xs">{t("Decision reason ")}<textarea className="luminous-focus min-h-20 rounded-lg border border-[var(--ls-line)] p-2"
@@ -1776,7 +1804,7 @@ function AcceptanceControls({ detail, disabled, onChanged, org }: {
           </label>
           <div className="flex flex-wrap gap-2">
             <button className="luminous-focus rounded-lg border border-[var(--ls-line)] px-3 py-2 text-xs"
-              disabled={disabled || pending || acceptance.state !== "awaiting_acceptance" || reason.trim().length < 3 || acceptance.criteria.some((_, index) => (evidence[index] ?? "").trim().length < 3)}
+              disabled={disabled || pending || !verifierReady || acceptance.state !== "awaiting_acceptance" || reason.trim().length < 3 || acceptance.criteria.some((_, index) => (evidence[index] ?? "").trim().length < 3)}
               onClick={() => decide("accepted")}>{t("Accept requirements")}</button>
             <button className="luminous-focus rounded-lg border border-[var(--ls-line)] px-3 py-2 text-xs"
               disabled={disabled || pending || reason.trim().length < 3}

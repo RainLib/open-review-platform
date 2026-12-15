@@ -91,10 +91,25 @@ func codingModelFailure(err error, broker *modelBroker) error {
 	return &modelBudgetExhaustionError{cause: err, requests: requests, reservedTokens: tokens, requestBytes: bytes}
 }
 
+type workspacePreparationFailure struct{ cause error }
+
+func (e *workspacePreparationFailure) Error() string {
+	return "workspace dependency preparation failed"
+}
+func (e *workspacePreparationFailure) Unwrap() error { return e.cause }
+
 func executionFailureResult(err error) (string, string) {
-	var handoff *orcaDeliveryFailure
+	var delivery *orcaDeliveryFailure
+	if errors.As(err, &delivery) {
+		return "agent_orca_delivery_failed", "Orca did not return an applicable candidate for this attempt. Inspect the retained Run, Dispatch and worktree before retrying. No direct coding fallback was started."
+	}
+	var workspace *workspacePreparationFailure
+	if errors.As(err, &workspace) {
+		return "agent_adapter_workspace_dependency_unavailable", "A required sibling dependency snapshot could not be prepared at its pinned commit. No coding or publication was started."
+	}
+	var handoff *orcaHandoffFailure
 	if errors.As(err, &handoff) {
-		return "agent_orca_handoff_failed", "Orca did not return an applicable candidate for this attempt. Inspect the retained Run, Dispatch and worktree before retrying. No direct coding fallback was started."
+		return "agent_adapter_orca_handoff_failed", "The approved Orca handoff did not return an applicable patch. Inspect the original dispatch and its candidate before approving another attempt. No delivery was published."
 	}
 	var scope *campaignDeploymentScopeFailure
 	if errors.As(err, &scope) {

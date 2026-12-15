@@ -110,7 +110,9 @@
   --sidebar-ring: oklch(0.708 0 0);
 }
 
-* {
+/* The legacy shell supplies a dark default. Luminous borders use theme tokens
+   and Tailwind utilities, including controls in focused or invalid states. */
+:where(:not(.luminous-console, .luminous-console *)) {
   border-color: rgb(39 39 42);
 }
 

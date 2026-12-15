@@ -3,16 +3,20 @@
 import { Fragment, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+import { Popover } from "radix-ui";
 import {
   Bell,
   Building2,
   CircleAlert,
   ChevronDown,
   CircleGauge,
+  CircleUserRound,
+  Columns3,
   Crosshair,
   GitPullRequest,
   Languages,
   ListChecks,
+  ListTree,
   MessagesSquare,
   LogOut,
   Monitor,
@@ -73,12 +77,13 @@ const railItems = [
   { key: "reviews", label: "pullRequests", icon: GitPullRequest },
   { key: "agent-work", label: "agentWork", icon: SquareTerminal },
   { key: "agent-campaigns", label: "agentCampaigns", icon: SquareTerminal },
+  { key: "work-plans", label: "workPlans", icon: Columns3 },
   { key: "rules", label: "policyStudio", icon: ShieldCheck },
   { key: "connect", label: "operate", icon: Settings2 },
   { key: "settings/members", label: "enterprise", icon: Building2 },
 ] as const;
 
-const mobileItems = [railItems[2], railItems[1], railItems[3], railItems[4], railItems[5]];
+const mobileItems = [railItems[2], railItems[1], railItems[3], railItems[4], railItems[5], railItems[6]];
 
 export function LuminousConsoleShell({
   children,
@@ -104,7 +109,7 @@ export function LuminousConsoleShell({
   const [commandQuery, setCommandQuery] = useState("");
   const commandTriggerRef = useRef<HTMLButtonElement>(null);
   const commandReturnFocusRef = useRef<HTMLElement | null>(null);
-  const title = org.charAt(0).toUpperCase() + org.slice(1);
+  const title = workspaces.find((workspace) => workspace.slug === org)?.name || org;
   const visibleWorkspaces = workspaces.some((workspace) => workspace.slug === org)
     ? workspaces
     : [{ name: title, role: "member", slug: org }, ...workspaces];
@@ -163,6 +168,8 @@ export function LuminousConsoleShell({
   }
 
   const ThemeIcon = theme === "light" ? Sun : theme === "dark" ? Moon : Monitor;
+  const themeName = language === "zh-CN" ? { system: "跟随系统", light: "浅色", dark: "深色" }[theme] : { system: "System", light: "Light", dark: "Dark" }[theme];
+  const accountLabel = language === "zh-CN" ? "账户选项" : "Account options";
 
   return (
     <div className={cn("luminous-console", `luminous-theme-${theme}`)}>
@@ -172,7 +179,7 @@ export function LuminousConsoleShell({
       >
         {t("skip")}
       </a>
-      <header aria-hidden={commandOpen || undefined} className="luminous-frosted sticky top-0 z-40 flex h-14 items-center border-b border-[var(--ls-line)] px-3 sm:px-5">
+      <header aria-hidden={commandOpen || undefined} className="sticky top-0 z-40 flex h-14 items-center gap-2 bg-[var(--ls-canvas)] px-3 sm:gap-3 sm:px-5">
         <Link
           className="luminous-focus flex min-w-0 shrink-0 items-center gap-2.5 rounded-lg"
           href={`/${org}/home`}
@@ -185,11 +192,10 @@ export function LuminousConsoleShell({
           </span>
         </Link>
 
-        <span className="mx-4 hidden h-6 w-px bg-[var(--ls-line)] sm:block" />
         <details className="group relative min-w-0">
-          <summary className="luminous-focus flex min-w-0 cursor-pointer list-none items-center gap-2 rounded-lg px-1 py-1.5 text-sm text-[var(--ls-text)] transition hover:bg-[var(--ls-surface-muted)] sm:px-2 [&::-webkit-details-marker]:hidden">
+          <summary title={title} className="luminous-focus flex min-w-0 cursor-pointer list-none items-center gap-2 rounded-xl px-1 py-1.5 text-sm text-[var(--ls-text-secondary)] transition hover:bg-[var(--ls-surface)] sm:px-2 [&::-webkit-details-marker]:hidden">
             <Building2 className="hidden size-4 shrink-0 text-[var(--ls-text-secondary)] sm:block" />
-            <span className="min-w-0 max-w-28 truncate">{title}</span>
+            <span className="min-w-0 max-w-24 truncate sm:max-w-52">{title}</span>
             <ChevronDown className="size-3.5 shrink-0 text-[var(--ls-text-tertiary)] transition group-open:rotate-180" />
           </summary>
           <div className="luminous-frosted absolute left-0 top-[calc(100%+12px)] z-50 w-[min(18rem,calc(100vw-3.5rem))] overflow-hidden rounded-[14px] border border-[var(--ls-line-strong)] p-1.5 shadow-[var(--ls-shadow-float)]">
@@ -255,27 +261,16 @@ export function LuminousConsoleShell({
               <option value="zh-CN">中文</option>
             </select>
           </label>
-          <button
-            aria-haspopup="dialog"
-            aria-label={t("search")}
-            className="luminous-focus hidden h-9 w-[min(34vw,360px)] items-center gap-2 rounded-[10px] border border-[var(--ls-line-strong)] bg-[var(--ls-surface)] px-3 text-sm text-[var(--ls-text-tertiary)] shadow-[var(--ls-shadow-control)] md:flex"
-            onClick={openCommandPalette}
-            ref={commandTriggerRef}
-            type="button"
-          >
-            <Search className="size-4" />
-            <span className="truncate">{t("search")}</span>
-            <kbd className="ml-auto rounded border border-[var(--ls-line)] px-1.5 py-0.5 text-[10px]">⌘ K</kbd>
-          </button>
-          <button
-            aria-label={`${t("theme")}: ${theme}`}
-            className="luminous-focus grid size-9 place-items-center rounded-[10px] text-[var(--ls-text-secondary)] transition hover:bg-[var(--ls-surface-muted)] hover:text-[var(--ls-text)]"
-            onClick={cycleTheme}
-            title={`${t("theme")}: ${theme}`}
-            type="button"
-          >
-            <ThemeIcon className="size-4" />
-          </button>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button aria-haspopup="dialog" aria-label={t("search")}
+                className="luminous-focus grid size-9 place-items-center rounded-full text-[var(--ls-text-secondary)] transition hover:bg-[var(--ls-surface)]"
+                onClick={openCommandPalette} ref={commandTriggerRef} type="button">
+                <Search aria-hidden="true" className="size-[18px]" />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent sideOffset={6}>{t("search")} <kbd>⌘ K</kbd></TooltipContent>
+          </Tooltip>
           <Link
             aria-label={t("notifications")}
             className="luminous-focus grid size-9 place-items-center rounded-[10px] text-[var(--ls-text-secondary)] transition hover:bg-[var(--ls-surface-muted)] hover:text-[var(--ls-text)]"
@@ -284,30 +279,39 @@ export function LuminousConsoleShell({
           >
             <Bell className="size-4" />
           </Link>
-          <span className="grid size-8 place-items-center rounded-full bg-[var(--ls-accent-soft)] text-xs font-semibold text-[var(--ls-accent)]">
-            RL
-          </span>
-          <form action="/api/auth/logout" method="post">
-            <input name="next" type="hidden" value="/" />
-            <button
-              aria-label={t("signOut")}
-              className="luminous-focus grid size-9 place-items-center rounded-[10px] text-[var(--ls-text-tertiary)] transition hover:bg-[var(--ls-surface-muted)] hover:text-[var(--ls-text)]"
-              type="submit"
-            >
-              <LogOut className="size-4" />
-            </button>
-          </form>
+          <Popover.Root>
+            <Popover.Trigger asChild>
+              <button aria-label={accountLabel} title={accountLabel} type="button"
+                className="luminous-focus grid size-9 place-items-center rounded-full bg-[var(--ls-accent-soft)] text-[var(--ls-accent)]">
+                <CircleUserRound className="size-[19px]" aria-hidden="true" />
+              </button>
+            </Popover.Trigger>
+            <Popover.Content align="end" sideOffset={8} collisionPadding={12} aria-label={accountLabel}
+              className="z-50 w-52 rounded-2xl bg-[var(--ls-surface)] p-1.5 text-sm text-[var(--ls-text)] shadow-[var(--ls-shadow-float)]">
+              <button type="button" onClick={cycleTheme}
+                className="luminous-focus flex min-h-10 w-full items-center gap-2.5 rounded-xl px-3 hover:bg-[var(--ls-surface-muted)]">
+                <ThemeIcon className="size-4" aria-hidden="true" />{t("theme")}
+                <span className="ml-auto text-xs text-[var(--ls-text-secondary)]">{themeName}</span>
+              </button>
+              <form action="/api/auth/logout" method="post">
+                <input name="next" type="hidden" value="/" />
+                <button type="submit" className="luminous-focus flex min-h-10 w-full items-center gap-2.5 rounded-xl px-3 hover:bg-[var(--ls-surface-muted)]">
+                  <LogOut className="size-4" aria-hidden="true" />{t("signOut")}
+                </button>
+              </form>
+            </Popover.Content>
+          </Popover.Root>
         </div>
       </header>
 
       <aside
         aria-hidden={commandOpen || undefined}
         className={cn(
-          "luminous-frosted fixed inset-y-14 left-0 z-30 hidden border-r border-[var(--ls-line)] transition-[width] duration-200 md:flex md:flex-col md:gap-2 md:px-3 md:py-5",
+          "group/rail fixed inset-y-14 left-0 z-30 hidden bg-[var(--ls-canvas)] transition-[width] duration-200 md:flex md:flex-col md:gap-2 md:px-3 md:py-5",
           sidebarExpanded ? "w-56" : "w-16",
         )}
       >
-        <Tooltip open={sidebarExpanded ? false : undefined}>
+        <Tooltip>
           <TooltipTrigger asChild>
             <button
               aria-controls="console-sidebar-navigation"
@@ -315,16 +319,17 @@ export function LuminousConsoleShell({
               aria-label={sidebarExpanded ? t("collapse") : t("expand")}
               className={cn(
                 "luminous-focus flex h-10 items-center rounded-[11px] text-[var(--ls-text-secondary)] transition hover:bg-[var(--ls-surface-muted)] hover:text-[var(--ls-text)]",
-                sidebarExpanded ? "justify-between px-3" : "justify-center",
+                sidebarExpanded
+                  ? "absolute right-3 top-5 z-10 w-9 justify-center [@media(hover:hover)_and_(pointer:fine)]:opacity-0 group-hover/rail:opacity-100 focus-visible:opacity-100"
+                  : "justify-center",
               )}
               onClick={toggleSidebar}
               type="button"
             >
-              {sidebarExpanded ? <span className="text-xs font-semibold uppercase tracking-wider">{t("navigation")}</span> : null}
               {sidebarExpanded ? <PanelLeftClose className="size-[18px]" /> : <PanelLeftOpen className="size-[18px]" />}
             </button>
           </TooltipTrigger>
-          <TooltipContent side="right" sideOffset={12}>{t("expand")}</TooltipContent>
+          <TooltipContent side="right" sideOffset={8}>{sidebarExpanded ? t("collapse") : t("expand")}</TooltipContent>
         </Tooltip>
         <nav aria-label="Workspace navigation" className="flex flex-col gap-2" id="console-sidebar-navigation">
           {railItems.map((item, index) => {
@@ -333,7 +338,7 @@ export function LuminousConsoleShell({
             const Icon = item.icon;
             return (
               <Fragment key={item.key}>
-                {sidebarExpanded && (index === 1 || index === 5) ? <p className="px-3 pb-1 pt-4 text-[10px] font-medium tracking-wide text-[var(--ls-text-tertiary)]">{index === 1 ? (language === "zh-CN" ? "工作区" : "Workspace") : (language === "zh-CN" ? "管理" : "Manage")}</p> : null}
+                {sidebarExpanded && (index === 1 || item.key === "rules") ? <p className="px-3 pb-1 pt-4 text-[10px] font-medium tracking-wide text-[var(--ls-text-tertiary)]">{index === 1 ? (language === "zh-CN" ? "工作区" : "Workspace") : (language === "zh-CN" ? "管理" : "Manage")}</p> : null}
               <Tooltip open={sidebarExpanded ? false : undefined}>
                 <TooltipTrigger asChild>
                   <Link
@@ -342,13 +347,13 @@ export function LuminousConsoleShell({
                     className={cn(
                       "luminous-focus relative flex h-10 items-center rounded-[11px] transition",
                       sidebarExpanded ? "gap-3 px-3" : "justify-center",
+                      sidebarExpanded && index === 0 && "mr-11",
                       active
                         ? "bg-[var(--ls-accent-soft)] text-[var(--ls-accent)]"
-                        : "text-[var(--ls-text-tertiary)] hover:bg-[var(--ls-surface-muted)] hover:text-[var(--ls-text)]",
+                        : "text-[var(--ls-text-secondary)] hover:bg-[var(--ls-surface)] hover:text-[var(--ls-text)]",
                     )}
                     href={href}
                   >
-                    {active ? <span className="absolute -left-3 h-5 w-0.5 rounded-full bg-[var(--ls-accent)]" /> : null}
                     <Icon className="size-[18px] shrink-0" />
                     {sidebarExpanded ? <span className="truncate text-sm font-medium">{t(item.label)}</span> : null}
                   </Link>
@@ -384,7 +389,7 @@ export function LuminousConsoleShell({
         />
       ) : null}
 
-      <nav aria-hidden={commandOpen || undefined} aria-label="Mobile navigation" className="luminous-frosted fixed inset-x-0 bottom-0 z-40 grid grid-cols-5 border-t border-[var(--ls-line)] px-2 pb-[max(.5rem,env(safe-area-inset-bottom))] pt-2 md:hidden">
+      <nav aria-hidden={commandOpen || undefined} aria-label="Mobile navigation" className="luminous-frosted fixed inset-x-0 bottom-0 z-40 grid grid-cols-6 border-t border-[var(--ls-line)] px-2 pb-[max(.5rem,env(safe-area-inset-bottom))] pt-2 md:hidden">
         {mobileItems.map((item) => {
           const href = `/${org}/${item.key}`;
           const active = pathname.startsWith(href) || (item.key === "issues" && pathname.startsWith(`/${org}/provider-issues`));
@@ -393,7 +398,7 @@ export function LuminousConsoleShell({
             <Link
               aria-current={active ? "page" : undefined}
               className={cn(
-                "luminous-focus flex flex-col items-center gap-1 rounded-[10px] py-1.5 text-[10px] font-medium",
+                "luminous-focus flex flex-col items-center gap-1 rounded-[10px] py-1.5 text-center text-[10px] font-medium",
                 active ? "text-[var(--ls-accent)]" : "text-[var(--ls-text-tertiary)]",
               )}
               href={href}
@@ -455,6 +460,7 @@ function commandItemsFor(org: string, language: UiLanguage): CommandItem[] {
     { label: label("Pull requests", "合并请求"), description: label("Review decisions and revision-bound evidence", "审核结论和版本关联证据"), href: route("/reviews"), icon: GitPullRequest },
     { label: label("Work queue", "工作队列"), description: label("Running and needs-attention review runs", "执行中及需要人工处理的审核"), href: route("/tasks?tab=running"), icon: CircleGauge },
     { label: label("Agent work", "Agent 任务"), description: label("Issue-to-PR admission, classification, plans, and approvals", "Issue 到 PR 的准入、分类、计划与审批"), href: route("/agent-work"), icon: SquareTerminal },
+    { label: label("Plans & board", "计划与看板"), description: label("Work plans, delivery status and dependencies", "跨仓工作计划、交付状态与依赖"), href: route("/work-plans"), icon: ListTree },
     { label: label("CLI reviews", "CLI 审核"), description: label("Review admission and reproducible CLI evidence", "CLI 审核准入与可复现证据"), href: route("/cli-reviews"), icon: SquareTerminal },
     { label: label("Review commands", "审核命令"), description: label("Provider comment commands and Console shortcuts", "平台评论命令和控制台快捷操作"), href: route("/review-commands"), icon: SquareTerminal },
     { label: label("Review settings", "审核设置"), description: label("Scope, prompts, summaries, and lifecycle messages", "审核范围、提示词、摘要和状态消息"), href: route("/review-config/general"), icon: ShieldCheck },

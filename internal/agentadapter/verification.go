@@ -18,19 +18,21 @@ import (
 	"time"
 
 	"github.com/RainLib/open-review-platform/internal/domain"
+	"github.com/RainLib/open-review-platform/internal/workspacedeps"
 )
 
 // VerificationProfile is deployment-owned, never derived from an Issue,
 // approved plan, repository file or coding model output. Its command runs as
 // argv (not a shell string) in a second, networkless pinned container.
 type VerificationProfile struct {
-	Provider                domain.Provider `json:"provider"`
-	APIBaseURL              string          `json:"api_base_url"`
-	Repository              string          `json:"repository"`
-	ImageID                 string          `json:"image_id"`
-	Argv                    []string        `json:"argv"`
-	CriterionReportRequired bool            `json:"criterion_report_required,omitempty"`
-	TimeoutSeconds          int             `json:"timeout_seconds"`
+	Provider                domain.Provider          `json:"provider"`
+	APIBaseURL              string                   `json:"api_base_url"`
+	Repository              string                   `json:"repository"`
+	ImageID                 string                   `json:"image_id"`
+	Argv                    []string                 `json:"argv"`
+	CriterionReportRequired bool                     `json:"criterion_report_required,omitempty"`
+	TimeoutSeconds          int                      `json:"timeout_seconds"`
+	WorkspaceDependencies   []workspacedeps.Snapshot `json:"workspace_dependencies,omitempty"`
 }
 
 type verificationProfileFile struct {
@@ -43,6 +45,21 @@ type VerificationEvidence struct {
 	ProfileSHA256 string
 	OutputSHA256  string
 	OutputBytes   int64
+}
+
+func prepareAttemptWorkspace(root string, profile *VerificationProfile) (string, []workspacedeps.Pin, error) {
+	if profile == nil || len(profile.WorkspaceDependencies) == 0 {
+		return root, nil, nil
+	}
+	if err := workspacedeps.Stage(root, profile.WorkspaceDependencies); err != nil {
+		return "", nil, err
+	}
+	// Leased users may traverse the attempt root but cannot replace a
+	// dependency. Ownership is transferred only for the writable checkout.
+	if err := os.Chmod(root, 0o711); err != nil {
+		return "", nil, err
+	}
+	return filepath.Join(root, workspacedeps.CheckoutName), workspacedeps.Pins(profile.WorkspaceDependencies), nil
 }
 
 func loadVerificationProfile(path string, submission Submission) (*VerificationProfile, error) {
@@ -115,7 +132,7 @@ func (profile VerificationProfile) valid() error {
 			return fmt.Errorf("verification argv contains an invalid argument")
 		}
 	}
-	return nil
+	return workspacedeps.Validate(profile.WorkspaceDependencies)
 }
 
 func (profile VerificationProfile) evidenceHash() (string, error) {
@@ -141,12 +158,8 @@ func (pipeline Pipeline) runVerification(ctx context.Context, workspace string, 
 	if err != nil || strings.TrimSpace(verifiedImage) != profile.ImageID {
 		return VerificationEvidence{}, fmt.Errorf("approved verification image is unavailable or changed")
 	}
-	relative, err := filepath.Rel(pipeline.WorkspaceRoot, workspace)
-	if err != nil || relative == "." || strings.HasPrefix(relative, "..") || filepath.Base(relative) != relative {
-		return VerificationEvidence{}, fmt.Errorf("verification workspace is outside the private root")
-	}
-	if actual, err := filepath.EvalSymlinks(workspace); err != nil || actual != workspace {
-		return VerificationEvidence{}, fmt.Errorf("verification workspace is not an exact directory")
+	if err := validateSandboxWorkspace(pipeline.WorkspaceRoot, workspace); err != nil {
+		return VerificationEvidence{}, err
 	}
 	identity, release, err := pipeline.ExecutorIdentityPool.acquire(ctx)
 	if err != nil {
@@ -169,10 +182,15 @@ func (pipeline Pipeline) runVerification(ctx context.Context, workspace string, 
 	name := "openreview-agent-" + hex.EncodeToString(random)
 	mount := "type=volume,src=" + pipeline.DockerSandbox.WorkspaceVolume + ",dst=" + pipeline.WorkspaceRoot
 	if pipeline.sharedVerification || pipeline.OrcaDelivery != nil {
-		if !validAgentWorkspaceName(relative) || strings.ContainsAny(workspace, ",\r\n") {
+		relative, err := filepath.Rel(pipeline.WorkspaceRoot, workspace)
+		if err != nil {
+			return VerificationEvidence{}, err
+		}
+		attemptRoot := strings.Split(relative, string(filepath.Separator))[0]
+		if !validAgentWorkspaceName(attemptRoot) || strings.ContainsAny(workspace, ",\r\n") {
 			return VerificationEvidence{}, fmt.Errorf("invalid verification mount")
 		}
-		mount = "type=volume,src=" + pipeline.DockerSandbox.WorkspaceVolume + ",volume-subpath=" + relative + ",dst=" + workspace
+		mount = "type=volume,src=" + pipeline.DockerSandbox.WorkspaceVolume + ",volume-subpath=" + attemptRoot + ",dst=" + filepath.Join(pipeline.WorkspaceRoot, attemptRoot)
 	}
 	args := []string{
 		"run", "--interactive", "--pull", "never", "--name", name,
