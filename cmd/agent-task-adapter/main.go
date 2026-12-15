@@ -18,7 +18,7 @@ import (
 
 	"github.com/RainLib/open-review-platform/internal/agentadapter"
 	"github.com/RainLib/open-review-platform/internal/agentcredentials"
-	"github.com/RainLib/open-review-platform/internal/orcaexec"
+	"github.com/RainLib/open-review-platform/internal/orcafleet"
 )
 
 func main() {
@@ -133,12 +133,12 @@ func main() {
 		if !containerSandbox || credentialBrokerURL == "" || allowAdapterHTTP || allowGitLabHTTP || os.Getenv("AGENT_ADAPTER_SHARED_PATCH_INSTALLATION") != "" {
 			log.Fatal("Orca requires isolated Docker validation, HTTPS task-bound broker and no direct coding pool")
 		}
-		pipeline.OrcaHandoff, err = orcaexec.OpenQueue(exchange, route)
+		pipeline.OrcaDelivery, err = orcafleet.OpenQueue(exchange, route)
 		if err != nil {
 			log.Fatal(err)
 		}
 		pipeline.DockerSandbox.DockerBinary = executorBinary
-		if !strings.EqualFold(environment, "development") && pipeline.OrcaHandoff.Route().Environment == "local" {
+		if !strings.EqualFold(environment, "development") && pipeline.OrcaDelivery.Route().Environment == "local" {
 			log.Fatal("production Orca workers require a dedicated paired environment separate from the trusted exchange")
 		}
 		if err = pipeline.ValidateOrca(); err != nil {

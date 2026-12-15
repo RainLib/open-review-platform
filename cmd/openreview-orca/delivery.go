@@ -7,24 +7,15 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"os/signal"
+
 	"path/filepath"
-	"syscall"
 
 	"github.com/RainLib/open-review-platform/internal/agentadapter"
-	"github.com/RainLib/open-review-platform/internal/orcaexec"
+	"github.com/RainLib/open-review-platform/internal/orcafleet"
 	"github.com/google/uuid"
 )
 
-func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	if err := run(ctx, os.Args[1:]); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
-}
-func run(ctx context.Context, args []string) error {
+func runDelivery(ctx context.Context, args []string) error {
 	if len(args) == 0 {
 		return fmt.Errorf("usage: openreview-orca verifier|check|serve|status|recover|pause|resume [flags]")
 	}
@@ -50,14 +41,14 @@ func run(ctx context.Context, args []string) error {
 		}
 		return err
 	}
-	q, err := orcaexec.OpenQueue(*exchange, *route)
+	q, err := orcafleet.OpenQueue(*exchange, *route)
 	if err != nil {
 		return err
 	}
 	if action == "pause" {
 		return q.Pause()
 	}
-	c, err := orcaexec.NewClientForEnvironment(*binary, q.Route().Environment)
+	c, err := orcafleet.NewClientForEnvironment(*binary, q.Route().Environment)
 	if err != nil {
 		return err
 	}

@@ -92,7 +92,7 @@ func codingModelFailure(err error, broker *modelBroker) error {
 }
 
 func executionFailureResult(err error) (string, string) {
-	var handoff *orcaHandoffFailure
+	var handoff *orcaDeliveryFailure
 	if errors.As(err, &handoff) {
 		return "agent_orca_handoff_failed", "Orca did not return an applicable candidate for this attempt. Inspect the retained Run, Dispatch and worktree before retrying. No direct coding fallback was started."
 	}

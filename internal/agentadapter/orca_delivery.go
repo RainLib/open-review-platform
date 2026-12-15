@@ -8,43 +8,43 @@ import (
 	"time"
 
 	"github.com/RainLib/open-review-platform/internal/domain"
-	"github.com/RainLib/open-review-platform/internal/orcaexec"
+	"github.com/RainLib/open-review-platform/internal/orcafleet"
 )
 
 type orcaBindingKey struct{}
-type orcaHandoffFailure struct{ cause error }
+type orcaDeliveryFailure struct{ cause error }
 
-func (e *orcaHandoffFailure) Error() string {
+func (e *orcaDeliveryFailure) Error() string {
 	return "approved Orca handoff did not return an applicable candidate"
 }
-func (e *orcaHandoffFailure) Unwrap() error { return e.cause }
+func (e *orcaDeliveryFailure) Unwrap() error { return e.cause }
 
-func orcaRepository(submission Submission) orcaexec.Repository {
-	return orcaexec.Repository{Provider: submission.Task.Provider, APIBase: submission.Task.APIBaseURL, Name: submission.Task.Repository}
+func deliveryRepository(submission Submission) orcafleet.Repository {
+	return orcafleet.Repository{Provider: submission.Task.Provider, APIBase: submission.Task.APIBaseURL, Name: submission.Task.Repository}
 }
 
-func (pipeline Pipeline) importOrcaCandidate(ctx context.Context, workspace string, submission Submission, deadline time.Time) error {
-	ticket := orcaexec.Ticket{
-		Repository: orcaRepository(submission), AttemptID: submission.AttemptID,
+func (pipeline Pipeline) importDeliveryCandidate(ctx context.Context, workspace string, submission Submission, deadline time.Time) error {
+	ticket := orcafleet.Ticket{
+		Repository: deliveryRepository(submission), AttemptID: submission.AttemptID,
 		Origin: submission.Task.OriginKind, Number: submission.Task.OriginNumber, Revision: submission.Task.OriginRevision,
 		BaseRef: submission.Task.SourceBaseRef, BaseSHA: strings.ToLower(submission.Task.SourceBaseSHA),
 		PlanSHA: strings.ToLower(submission.Plan.SHA256), Plan: submission.Plan.Summary,
 		Criteria: submission.Plan.AcceptanceCriteria, Agent: submission.Task.ExecutorProfile, Deadline: deadline.UTC(),
 	}
-	patch, err := pipeline.OrcaHandoff.AwaitPatch(ctx, ticket, func(r orcaexec.Receipt) error {
+	patch, err := pipeline.OrcaDelivery.AwaitPatch(ctx, ticket, func(r orcafleet.Receipt) error {
 		o := &domain.OrcaDispatch{Run: r.Run, Task: r.Task, Dispatch: r.Dispatch}
 		return requirePublicationLease(context.WithValue(ctx, orcaBindingKey{}, o), "orca-dispatched")
 	})
 	if err != nil {
-		return &orcaHandoffFailure{cause: err}
+		return &orcaDeliveryFailure{cause: err}
 	}
-	if err := pipeline.applyOrcaCandidate(ctx, workspace, patch); err != nil {
-		return &orcaHandoffFailure{cause: err}
+	if err := pipeline.applyDeliveryCandidate(ctx, workspace, patch); err != nil {
+		return &orcaDeliveryFailure{cause: err}
 	}
 	return nil
 }
 
-func (pipeline Pipeline) applyOrcaCandidate(ctx context.Context, workspace string, patch []byte) error {
+func (pipeline Pipeline) applyDeliveryCandidate(ctx context.Context, workspace string, patch []byte) error {
 	if pipeline.MaxDiffBytes > 0 && int64(len(patch)) > pipeline.MaxDiffBytes {
 		return fmt.Errorf("candidate exceeded adapter diff budget")
 	}
@@ -69,10 +69,10 @@ func (pipeline Pipeline) applyOrcaCandidate(ctx context.Context, workspace strin
 // An Orca adapter serves one scope exclusively, including repair and recovery.
 // Never fall through to a local model when the bridge is unavailable.
 func (p Pipeline) ValidateOrca() error {
-	if p.OrcaHandoff == nil {
+	if p.OrcaDelivery == nil {
 		return nil
 	}
-	r := p.OrcaHandoff.Route()
+	r := p.OrcaDelivery.Route()
 	profiles, err := readVerificationProfiles(p.VerificationProfileFile)
 	if err != nil || len(profiles) != 1 || p.Shared != nil || p.ExecutorKind != r.Agent || p.CredentialSource == nil || p.DockerSandbox == nil || p.ExecutorIdentityPool == nil || p.GitHubToken != "" || p.GitLabToken != "" || p.GitLabAllowHTTP || len(p.AllowedPaths) == 0 || p.CodeModelBroker.APIBaseURL != "" || p.CodeModelBroker.APIKey != "" || p.ClaudeModelBroker.APIBaseURL != "" || p.ClaudeModelBroker.APIKey != "" {
 		return fmt.Errorf("Orca requires a dedicated single-repository adapter, isolated verifier and scoped credentials without local coding")
@@ -81,7 +81,7 @@ func (p Pipeline) ValidateOrca() error {
 }
 
 func (p Pipeline) checkVerifier(v VerificationProfile) error {
-	r := p.OrcaHandoff.Route()
+	r := p.OrcaDelivery.Route()
 	h, err := v.evidenceHash()
 	if err != nil || h != r.Verifier || !v.CriterionReportRequired || v.ImageID != p.DockerSandbox.ImageID || v.Provider != r.Provider || v.APIBaseURL != r.APIBase || v.Repository != r.Name {
 		return fmt.Errorf("Orca independent verification binding changed")
@@ -90,9 +90,9 @@ func (p Pipeline) checkVerifier(v VerificationProfile) error {
 }
 
 func (p Pipeline) checkOrcaTask(s Submission) error {
-	r := p.OrcaHandoff.Route()
-	if r.Repository != orcaRepository(s) || s.Task.InstallationID != r.Installation || s.Task.ExecutorProfile != r.Agent || s.Task.OriginKind != "issue" || s.Task.Campaign != nil || s.Task.Feedback != nil || !s.Limits.Workflow.Enabled || !s.Limits.Workflow.RequireCriterionEvidence || len(s.Plan.AcceptanceCriteria) == 0 {
-		return &orcaHandoffFailure{fmt.Errorf("Orca route does not cover this installation, repository, task or plan")}
+	r := p.OrcaDelivery.Route()
+	if r.Repository != deliveryRepository(s) || s.Task.InstallationID != r.Installation || s.Task.ExecutorProfile != r.Agent || s.Task.OriginKind != "issue" || s.Task.Campaign != nil || s.Task.Feedback != nil || !s.Limits.Workflow.Enabled || !s.Limits.Workflow.RequireCriterionEvidence || len(s.Plan.AcceptanceCriteria) == 0 {
+		return &orcaDeliveryFailure{fmt.Errorf("Orca route does not cover this installation, repository, task or plan")}
 	}
 	return nil
 }
@@ -106,12 +106,12 @@ func VerificationDigest(file string) (string, error) {
 }
 
 func (p Pipeline) CheckDispatchReady() error {
-	if p.OrcaHandoff == nil {
+	if p.OrcaDelivery == nil {
 		return nil
 	}
 	entries, err := readVerificationProfiles(p.VerificationProfileFile)
 	if err != nil || len(entries) != 1 || p.checkVerifier(entries[0]) != nil {
 		return fmt.Errorf("verification binding changed")
 	}
-	return p.OrcaHandoff.Ready()
+	return p.OrcaDelivery.Ready()
 }

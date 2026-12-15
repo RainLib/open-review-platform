@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/RainLib/open-review-platform/internal/domain"
-	"github.com/RainLib/open-review-platform/internal/orcaexec"
+	"github.com/RainLib/open-review-platform/internal/orcafleet"
 	"github.com/google/uuid"
 )
 
@@ -54,17 +54,17 @@ esac
 	if err != nil {
 		t.Fatal(err)
 	}
-	route := orcaexec.Route{Repository: orcaRepository(*s), Run: "run_fixture", OrcaRepo: "project", Environment: "isolated", Coordinator: "coordinator", Model: "model-one", Agent: "codex", Installation: s.Task.InstallationID, Verifier: verifier, WorktreeRoot: "/worktrees"}
+	route := orcafleet.Route{Repository: deliveryRepository(*s), Run: "run_fixture", OrcaRepo: "project", Environment: "isolated", Coordinator: "coordinator", Model: "model-one", Agent: "codex", Installation: s.Task.InstallationID, Verifier: verifier, WorktreeRoot: "/worktrees"}
 	raw, _ := json.Marshal(route)
 	exchange := filepath.Join(root, "exchange")
 	if err := os.Mkdir(exchange, 0700); err != nil {
 		t.Fatal(err)
 	}
-	q, err := orcaexec.OpenQueue(exchange, write("route.json", string(raw), 0600))
+	q, err := orcafleet.OpenQueue(exchange, write("route.json", string(raw), 0600))
 	if err != nil {
 		t.Fatal(err)
 	}
-	p.OrcaHandoff = q
+	p.OrcaDelivery = q
 	name := "openreview-" + s.AttemptID
 	mount := filepath.Join(root, "mirror")
 	if err := os.MkdirAll(filepath.Join(mount, name), 0700); err != nil {
@@ -91,7 +91,7 @@ worker-show)
 *) exit 2 ;;
 esac
 `), 0700)
-	client, err := orcaexec.NewClientForEnvironment(cli, route.Environment)
+	client, err := orcafleet.NewClientForEnvironment(cli, route.Environment)
 	if err != nil {
 		t.Fatal(err)
 	}

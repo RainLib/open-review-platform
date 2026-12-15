@@ -168,7 +168,7 @@ func (pipeline Pipeline) runVerification(ctx context.Context, workspace string, 
 	}
 	name := "openreview-agent-" + hex.EncodeToString(random)
 	mount := "type=volume,src=" + pipeline.DockerSandbox.WorkspaceVolume + ",dst=" + pipeline.WorkspaceRoot
-	if pipeline.sharedVerification || pipeline.OrcaHandoff != nil {
+	if pipeline.sharedVerification || pipeline.OrcaDelivery != nil {
 		if !validAgentWorkspaceName(relative) || strings.ContainsAny(workspace, ",\r\n") {
 			return VerificationEvidence{}, fmt.Errorf("invalid verification mount")
 		}

@@ -1,7 +1,7 @@
-// Package orcaexec exchanges approved, attempt-scoped patch requests with
+// Package orcafleet exchanges approved, attempt-scoped patch requests with
 // operators on an Orca host. It does not own provider credentials, Git
 // publication, approval, or acceptance.
-package orcaexec
+package orcafleet
 
 import (
 	"bytes"

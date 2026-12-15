@@ -25,7 +25,7 @@ import (
 	"github.com/RainLib/open-review-platform/internal/agenttasksource"
 	"github.com/RainLib/open-review-platform/internal/domain"
 	"github.com/RainLib/open-review-platform/internal/httpguard"
-	"github.com/RainLib/open-review-platform/internal/orcaexec"
+	"github.com/RainLib/open-review-platform/internal/orcafleet"
 	"github.com/google/uuid"
 )
 
@@ -34,7 +34,7 @@ import (
 // ephemeral workspace root, a fixed executor binary, scoped provider tokens,
 // and an explicit path allowlist.
 type Pipeline struct {
-	OrcaHandoff               *orcaexec.Queue
+	OrcaDelivery               *orcafleet.Queue
 	Shared                    *SharedPatches
 	sharedVerification        bool
 	WorkspaceRoot             string
@@ -89,7 +89,7 @@ func (pipeline Pipeline) Execute(ctx context.Context, jobID string, submission S
 		return ExecutionResult{}, fmt.Errorf("invalid frozen workflow policy")
 	}
 	pipeline.sharedVerification = pipeline.sharedTask(submission)
-	if pipeline.OrcaHandoff != nil {
+	if pipeline.OrcaDelivery != nil {
 		if err := pipeline.checkOrcaTask(submission); err != nil {
 			return ExecutionResult{}, err
 		}
@@ -160,7 +160,7 @@ func (pipeline Pipeline) Execute(ctx context.Context, jobID string, submission S
 	if pipeline.ExecutorKind == "claude" {
 		modelConfig = pipeline.ClaudeModelBroker
 	}
-	if pipeline.OrcaHandoff == nil && modelConfig.APIBaseURL != "" && !pipeline.sharedVerification {
+	if pipeline.OrcaDelivery == nil && modelConfig.APIBaseURL != "" && !pipeline.sharedVerification {
 		if pipeline.DockerSandbox != nil {
 			pipeline.jobModelBroker, err = startModelBrokerOn(ctx, modelConfig, "0.0.0.0:0", pipeline.DockerSandbox.AdapterHost)
 		} else {
@@ -171,11 +171,11 @@ func (pipeline Pipeline) Execute(ctx context.Context, jobID string, submission S
 		}
 		defer pipeline.jobModelBroker.Close()
 	}
-	if pipeline.OrcaHandoff != nil {
+	if pipeline.OrcaDelivery != nil {
 		if err = requirePublicationLease(ctx, "pre-orca-dispatch"); err != nil {
 			return ExecutionResult{}, err
 		}
-		err = pipeline.importOrcaCandidate(ctx, workspace, submission, deadline)
+		err = pipeline.importDeliveryCandidate(ctx, workspace, submission, deadline)
 	} else if submission.Task.OriginKind == "campaign" && submission.Task.Campaign != nil && submission.Task.Campaign.Mode == "replace" {
 		err = applyCampaignReplacement(workspace, *submission.Task.Campaign)
 	} else {
@@ -419,7 +419,7 @@ func (pipeline Pipeline) valid() error {
 		if pipeline.ExecutorKind == "claude" {
 			selectedBroker = pipeline.ClaudeModelBroker
 		}
-		if pipeline.ExecutorIdentityPool == nil || (pipeline.OrcaHandoff == nil && selectedBroker.APIBaseURL == "") {
+		if pipeline.ExecutorIdentityPool == nil || (pipeline.OrcaDelivery == nil && selectedBroker.APIBaseURL == "") {
 			return fmt.Errorf("container sandbox requires a leased executor identity and model broker")
 		}
 		if err := pipeline.DockerSandbox.valid(pipeline.WorkspaceRoot); err != nil {
@@ -1090,11 +1090,11 @@ func (pipeline Pipeline) draftDescription(submission Submission, headSHA string,
 // feedback attempt recovers only its exact original Draft at the new head and
 // only while its triggering comment is still unchanged. Neither path writes.
 func (pipeline Pipeline) ReconcilePublication(ctx context.Context, jobID string, submission Submission, checkpoint PublicationCheckpoint) (ExecutionResult, error) {
-	if pipeline.OrcaHandoff != nil {
+	if pipeline.OrcaDelivery != nil {
 		if err := pipeline.checkOrcaTask(submission); err != nil {
 			return ExecutionResult{}, err
 		}
-		if checkpoint.VerificationProfileSHA256 != pipeline.OrcaHandoff.Route().Verifier {
+		if checkpoint.VerificationProfileSHA256 != pipeline.OrcaDelivery.Route().Verifier {
 			return ExecutionResult{}, fmt.Errorf("Orca checkpoint verifier changed")
 		}
 	}
@@ -1289,7 +1289,7 @@ func (pipeline Pipeline) createDraftPullRequest(ctx context.Context, submission 
 			return existing, nil
 		}
 	}
-	if pipeline.OrcaHandoff != nil && err == nil {
+	if pipeline.OrcaDelivery != nil && err == nil {
 		confirmed, found, lookupErr := pipeline.findDraftPullRequest(ctx, client, listEndpoint, token, submission, headSHA)
 		if lookupErr != nil || !found || confirmed != draft {
 			return draftChange{}, fmt.Errorf("Orca publication not confirmed by unique Draft readback")
