@@ -46,12 +46,14 @@ func (source *countingCredentialSource) Resolve(ctx context.Context, scope Repos
 func TestPipelineExecutePublishesOnlyValidatedDraftChange(t *testing.T) {
 	for _, scenario := range []struct {
 		name               string
+		orca               bool
 		campaignMode       string
 		changedIssue       bool
 		changedClone       bool
 		checkpointRejected bool
 		branchOccupied     bool
 	}{
+		{name: "orca_managed", orca: true},
 		{name: "draft_created"},
 		{name: "campaign_replace", campaignMode: "replace"},
 		{name: "campaign_base_changed", campaignMode: "replace", changedIssue: true},
@@ -98,7 +100,13 @@ func TestPipelineExecutePublishesOnlyValidatedDraftChange(t *testing.T) {
 
 			var issueReads, draftCreates atomic.Int32
 			var server *httptest.Server
-			server = httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			start := httptest.NewServer
+			if scenario.orca {
+				start = httptest.NewTLSServer
+			}
+			var savedDraft atomic.Value
+			var readBack atomic.Int32
+			server = start(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 				switch request.URL.EscapedPath() {
 				case "/api/v4/projects/team%2Fproject/repository/branches/main":
 					readNumber := issueReads.Add(1)
@@ -137,6 +145,11 @@ func TestPipelineExecutePublishesOnlyValidatedDraftChange(t *testing.T) {
 						return
 					}
 					if request.Method == http.MethodGet {
+						if d := savedDraft.Load(); d != nil {
+							readBack.Add(1)
+							_ = json.NewEncoder(writer).Encode([]any{d})
+							return
+						}
 						_, _ = writer.Write([]byte("[]"))
 						return
 					}
@@ -150,7 +163,7 @@ func TestPipelineExecutePublishesOnlyValidatedDraftChange(t *testing.T) {
 						TargetBranch string `json:"target_branch"`
 						Description  string `json:"description"`
 					}
-					if err := json.NewDecoder(request.Body).Decode(&input); err != nil || !strings.HasPrefix(input.Title, "[Draft]") || input.SourceBranch != "agent/test-task" || input.TargetBranch != "main" || !strings.Contains(input.Description, testAgentDraftMarker()) || !strings.Contains(input.Description, "1 changed file(s)") || !strings.Contains(input.Description, "<code>README.md</code>") || !strings.Contains(input.Description, "## Verification") || (scenario.campaignMode == "" && !strings.Contains(input.Description, "not attested by this adapter")) {
+					if err := json.NewDecoder(request.Body).Decode(&input); err != nil || !strings.HasPrefix(input.Title, "[Draft]") || input.SourceBranch != "agent/test-task" || input.TargetBranch != "main" || !strings.Contains(input.Description, testAgentDraftMarker()) || !strings.Contains(input.Description, "1 changed file(s)") || !strings.Contains(input.Description, "<code>README.md</code>") || !strings.Contains(input.Description, "## Verification") || (!scenario.orca && scenario.campaignMode == "" && !strings.Contains(input.Description, "not attested by this adapter")) {
 						http.Error(writer, "invalid Draft MR", http.StatusBadRequest)
 						return
 					}
@@ -162,12 +175,14 @@ func TestPipelineExecutePublishesOnlyValidatedDraftChange(t *testing.T) {
 					headSHA := strings.TrimSpace(string(output))
 					draftCreates.Add(1)
 					writer.Header().Set("Content-Type", "application/json")
-					_ = json.NewEncoder(writer).Encode(map[string]any{
+					draft := map[string]any{
 						"web_url": server.URL + "/team/project/-/merge_requests/7", "description": input.Description,
 						"iid": 7, "draft": true, "state": "opened", "sha": headSHA,
 						"source_branch": input.SourceBranch, "target_branch": input.TargetBranch,
 						"source_project_id": 4, "target_project_id": 4,
-					})
+					}
+					savedDraft.Store(draft)
+					_ = json.NewEncoder(writer).Encode(draft)
 				default:
 					http.NotFound(writer, request)
 				}
@@ -246,7 +261,7 @@ func TestPipelineExecutePublishesOnlyValidatedDraftChange(t *testing.T) {
 				WorkspaceRoot: workspaceRoot, ExecutorKind: "codex", CodexBinary: agentBinary, GitBinary: gitBinary,
 				AllowedPaths: []string{"README.md"}, CredentialSource: credentialSource, GitLabAllowHTTP: true,
 			}
-			if scenario.campaignMode != "" {
+			if scenario.campaignMode != "" || scenario.orca {
 				// The deterministic replacement does not invoke a coding child.
 				// Keep the production sandbox contract intact; the verifier hook
 				// below checks the patch in this provider fixture, not in Docker.
@@ -275,6 +290,10 @@ func TestPipelineExecutePublishesOnlyValidatedDraftChange(t *testing.T) {
 					t.Fatal(err)
 				}
 				pipeline.VerificationProfileFile = profilePath
+				if scenario.orca {
+					pipeline.HTTPClient = server.Client()
+					setupOrcaFixture(t, &pipeline, &submission)
+				}
 				pipeline.verifyCommand = func(_ context.Context, workspace string, _ VerificationProfile) (VerificationEvidence, error) {
 					body, err := os.ReadFile(filepath.Join(workspace, "README.md"))
 					if err != nil {
@@ -287,7 +306,8 @@ func TestPipelineExecutePublishesOnlyValidatedDraftChange(t *testing.T) {
 					if !strings.Contains(string(body), expected) {
 						return VerificationEvidence{}, &verificationFailure{exit: 1, output: "documentation assertion failed"}
 					}
-					return VerificationEvidence{ProfileSHA256: strings.Repeat("d", 64), OutputSHA256: strings.Repeat("e", 64), OutputBytes: 12, Criteria: []domain.AgentCriterionResult{{Criterion: submission.Plan.AcceptanceCriteria[0], Status: "passed", Evidence: "Independent fixture checked updated README content"}}}, nil
+					hash, _ := profile.evidenceHash()
+					return VerificationEvidence{ProfileSHA256: hash, OutputSHA256: strings.Repeat("e", 64), OutputBytes: 12, Criteria: []domain.AgentCriterionResult{{Criterion: submission.Plan.AcceptanceCriteria[0], Status: "passed", Evidence: "Independent fixture checked updated README content"}}}, nil
 				}
 			}
 			var checkpoints []string
@@ -340,7 +360,14 @@ func TestPipelineExecutePublishesOnlyValidatedDraftChange(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || result.PullRequestNumber != 7 || result.PullRequestURL != server.URL+"/team/project/-/merge_requests/7" || result.BranchName != "agent/test-task" || result.HeadSHA == baseSHA || draftCreates.Load() != 1 || issueReads.Load() != 2 || credentialSource.calls != 2 || strings.Join(checkpoints, ",") != "pre-credential-refresh,pre-push,pre-draft" {
+			expectedGuards := "pre-credential-refresh,pre-push,pre-draft"
+			if scenario.orca {
+				expectedGuards = "pre-orca-dispatch,orca-dispatched," + expectedGuards
+				if readBack.Load() != 1 {
+					t.Fatalf("expected unique Orca Draft readback, got %d: %v", readBack.Load(), err)
+				}
+			}
+			if err != nil || result.PullRequestNumber != 7 || result.PullRequestURL != server.URL+"/team/project/-/merge_requests/7" || result.BranchName != "agent/test-task" || result.HeadSHA == baseSHA || draftCreates.Load() != 1 || issueReads.Load() != 2 || credentialSource.calls != 2 || strings.Join(checkpoints, ",") != expectedGuards {
 				t.Fatalf("complete adapter chain failed: result=%+v reads=%d creates=%d checkpoints=%q err=%v", result, issueReads.Load(), draftCreates.Load(), checkpoints, err)
 			}
 			if retained == nil || retained.HeadSHA != result.HeadSHA || retained.PatchSHA256 != result.PatchSHA256 || retained.ChangedFileCount != result.ChangedFileCount || retained.DiffBytes != result.DiffBytes {

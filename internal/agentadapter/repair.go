@@ -22,7 +22,7 @@ func (failure *verificationFailure) Error() string {
 
 func (pipeline Pipeline) verifyAndRepair(ctx context.Context, workspace string, submission Submission, profile VerificationProfile, gitConfig [sha256.Size]byte, files []string, diffBytes int64, patchSHA string) (*VerificationEvidence, []string, int64, string, error) {
 	budget := 0
-	if submission.Limits.Workflow.Enabled {
+	if submission.Limits.Workflow.Enabled && pipeline.OrcaHandoff == nil {
 		budget = submission.Limits.Workflow.MaxRepairCycles
 	}
 	pipeline.verificationCriteria = submission.Plan.AcceptanceCriteria

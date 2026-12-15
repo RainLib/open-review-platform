@@ -1,0 +1,44 @@
+# Dedicated adapter on the trusted delivery host. The paired Orca server
+# receives neither the private exchange nor the publishing credentials.
+services:
+  agent-task-adapter:
+    environment:
+      ENVIRONMENT: production
+      AGENT_ADAPTER_EXECUTOR: ${AGENT_ADAPTER_EXECUTOR:?set the route agent}
+      AGENT_ADAPTER_SANDBOX_KIND: docker
+      AGENT_ADAPTER_SANDBOX_IMAGE_ID: ${AGENT_ADAPTER_SANDBOX_IMAGE_ID:?set the pinned verifier image ID}
+      AGENT_ADAPTER_ORCA_EXCHANGE: /orca-exchange
+      AGENT_ADAPTER_ORCA_ROUTE: /run/secrets/orca-route.json
+      AGENT_ADAPTER_VERIFICATION_PROFILES_FILE: /run/secrets/agent-verification-profiles.json
+      AGENT_ADAPTER_CREDENTIAL_BROKER_URL: ${AGENT_ADAPTER_CREDENTIAL_BROKER_URL:?set the task-bound HTTPS broker URL}
+      AGENT_ADAPTER_ALLOWED_PATHS: ${AGENT_ADAPTER_ALLOWED_PATHS:?set the approved paths}
+      AGENT_TASK_ADAPTER_ALLOW_HTTP: "false"
+      AGENT_ADAPTER_GITLAB_ALLOW_HTTP: "false"
+      AGENT_ADAPTER_CODEX_MODEL_API_BASE_URL: ""
+      AGENT_ADAPTER_CODEX_MODEL_API_KEY: ""
+      AGENT_ADAPTER_CODEX_MODEL: ""
+      AGENT_ADAPTER_CLAUDE_MODEL_API_BASE_URL: ""
+      AGENT_ADAPTER_CLAUDE_MODEL_API_KEY: ""
+      AGENT_ADAPTER_CLAUDE_MODEL: ""
+      AGENT_ADAPTER_GITHUB_TOKEN: ""
+      AGENT_ADAPTER_GITLAB_TOKEN: ""
+      AGENT_ADAPTER_CREDENTIALS_FILE: ""
+      AGENT_ADAPTER_SHARED_PATCH_INSTALLATION: ""
+    volumes:
+      - type: bind
+        source: ${AGENT_ADAPTER_ORCA_EXCHANGE:?set a private exchange path}
+        target: /orca-exchange
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${AGENT_ADAPTER_ORCA_ROUTE:?set the private Orca route file}
+        target: /run/secrets/orca-route.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${AGENT_ADAPTER_VERIFICATION_PROFILES_HOST_PATH:?set the private verification catalog}
+        target: /run/secrets/agent-verification-profiles.json
+        read_only: true
+        bind:
+          create_host_path: false

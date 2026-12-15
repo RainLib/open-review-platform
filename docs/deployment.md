@@ -66,6 +66,13 @@ once for each release. The migration lock prevents concurrent application.
 
 ## Agent task adapter
 
+For a dedicated [Orca-managed deployment](runbooks/orca-delivery.md), use
+`docker-compose.agent-orca.yml` with the base Compose file. The bridge runs
+independently of the developer desktop. Orca owns the coding runtime and
+model configuration. The adapter needs only the isolated verifier and the
+task-bound publication broker. The direct CLI and model setup below applies
+to standalone coding adapters.
+
 Run `agent-task-runner` on the private PostgreSQL/RabbitMQ network. It may call
 only a separately deployed HTTPS adapter through `AGENT_TASK_ADAPTER_URL` (the
 disposable development HTTP exception is described below); the

@@ -3,6 +3,7 @@ package domain
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -132,10 +133,14 @@ type AgentTaskPlan struct {
 }
 
 type AgentTaskDetail struct {
-	ExecutionBlock  *AgentTaskExecutionBlock  `json:"execution_block,omitempty"`
-	ExecutionBudget *AgentTaskExecutionBudget `json:"execution_budget,omitempty"`
-	Acceptance      *AgentTaskAcceptance      `json:"acceptance,omitempty"`
-	Task            AgentTask                 `json:"task"`
+	Handoff           *AgentHandoff             `json:"handoff,omitempty"`
+	Sessions          []AgentSession            `json:"sessions,omitempty"`
+	AnalysisAvailable bool                      `json:"analysis_available,omitempty"`
+	ManageSessions    bool                      `json:"manage_sessions,omitempty"`
+	ExecutionBlock    *AgentTaskExecutionBlock  `json:"execution_block,omitempty"`
+	ExecutionBudget   *AgentTaskExecutionBudget `json:"execution_budget,omitempty"`
+	Acceptance        *AgentTaskAcceptance      `json:"acceptance,omitempty"`
+	Task              AgentTask                 `json:"task"`
 	// The review target is the Issue's frozen base branch. For feedback tasks,
 	// source_base_ref is the Draft head instead and must never be used as target.
 	TargetBranch           string                           `json:"target_branch,omitempty"`
@@ -229,35 +234,54 @@ type AgentTaskPlanPermissions struct {
 // isolated coding-agent adapter. It intentionally records no prompt,
 // provider credential, workspace path, or model transcript. Those values are
 // either separately encrypted/artifacted in later stages or never persisted.
+type OrcaDispatch struct {
+	Run      string `json:"run_id"`
+	Task     string `json:"task_id"`
+	Dispatch string `json:"dispatch_id"`
+}
+
+var orcaIdentifier = regexp.MustCompile("^[a-zA-Z0-9_-]{1,128}$")
+
+func (o OrcaDispatch) Valid() bool {
+	for _, pair := range [][2]string{{o.Run, "run_"}, {o.Task, "task_"}, {o.Dispatch, "ctx_"}} {
+		suffix, ok := strings.CutPrefix(pair[0], pair[1])
+		if !ok || !orcaIdentifier.MatchString(suffix) {
+			return false
+		}
+	}
+	return true
+}
+
 type AgentTaskAttempt struct {
-	ID                        uuid.UUID  `json:"id"`
-	TaskID                    uuid.UUID  `json:"task_id"`
-	PlanID                    uuid.UUID  `json:"plan_id"`
-	TaskRevision              int        `json:"task_revision"`
-	PlanRevision              int        `json:"plan_revision"`
-	Attempt                   int        `json:"attempt"`
-	State                     string     `json:"state"`
-	WorkerID                  string     `json:"worker_id,omitempty"`
-	AdapterJobID              string     `json:"adapter_job_id,omitempty"`
-	LockedUntil               *time.Time `json:"locked_until,omitempty"`
-	DeadlineAt                *time.Time `json:"deadline_at,omitempty"`
-	ErrorCode                 string     `json:"error_code,omitempty"`
-	ErrorMessage              string     `json:"error_message,omitempty"`
-	ResultSummary             string     `json:"result_summary,omitempty"`
-	BranchName                string     `json:"branch_name,omitempty"`
-	HeadSHA                   string     `json:"head_sha,omitempty"`
-	PullRequestURL            string     `json:"pull_request_url,omitempty"`
-	PullRequestNumber         int        `json:"pull_request_number,omitempty"`
-	PatchSHA256               string     `json:"patch_sha256,omitempty"`
-	ChangedFileCount          int        `json:"changed_file_count,omitempty"`
-	DiffBytes                 int64      `json:"diff_bytes,omitempty"`
-	VerificationProfileSHA256 string     `json:"verification_profile_sha256,omitempty"`
-	VerificationOutputSHA256  string     `json:"verification_output_sha256,omitempty"`
-	VerificationOutputBytes   int64      `json:"verification_output_bytes,omitempty"`
-	CreatedAt                 time.Time  `json:"created_at"`
-	StartedAt                 *time.Time `json:"started_at,omitempty"`
-	FinishedAt                *time.Time `json:"finished_at,omitempty"`
-	UpdatedAt                 time.Time  `json:"updated_at"`
+	Orca                      *OrcaDispatch `json:"orca,omitempty"`
+	ID                        uuid.UUID     `json:"id"`
+	TaskID                    uuid.UUID     `json:"task_id"`
+	PlanID                    uuid.UUID     `json:"plan_id"`
+	TaskRevision              int           `json:"task_revision"`
+	PlanRevision              int           `json:"plan_revision"`
+	Attempt                   int           `json:"attempt"`
+	State                     string        `json:"state"`
+	WorkerID                  string        `json:"worker_id,omitempty"`
+	AdapterJobID              string        `json:"adapter_job_id,omitempty"`
+	LockedUntil               *time.Time    `json:"locked_until,omitempty"`
+	DeadlineAt                *time.Time    `json:"deadline_at,omitempty"`
+	ErrorCode                 string        `json:"error_code,omitempty"`
+	ErrorMessage              string        `json:"error_message,omitempty"`
+	ResultSummary             string        `json:"result_summary,omitempty"`
+	BranchName                string        `json:"branch_name,omitempty"`
+	HeadSHA                   string        `json:"head_sha,omitempty"`
+	PullRequestURL            string        `json:"pull_request_url,omitempty"`
+	PullRequestNumber         int           `json:"pull_request_number,omitempty"`
+	PatchSHA256               string        `json:"patch_sha256,omitempty"`
+	ChangedFileCount          int           `json:"changed_file_count,omitempty"`
+	DiffBytes                 int64         `json:"diff_bytes,omitempty"`
+	VerificationProfileSHA256 string        `json:"verification_profile_sha256,omitempty"`
+	VerificationOutputSHA256  string        `json:"verification_output_sha256,omitempty"`
+	VerificationOutputBytes   int64         `json:"verification_output_bytes,omitempty"`
+	CreatedAt                 time.Time     `json:"created_at"`
+	StartedAt                 *time.Time    `json:"started_at,omitempty"`
+	FinishedAt                *time.Time    `json:"finished_at,omitempty"`
+	UpdatedAt                 time.Time     `json:"updated_at"`
 }
 
 // AgentTaskAttemptTarget is the minimum immutable handoff delivered to an
@@ -428,6 +452,7 @@ func (snapshot AgentTaskSourceSnapshot) Valid() bool {
 // delivery ID is still persisted because a valid HMAC can be retried or
 // duplicated by a transport; terminal state changes must remain idempotent.
 type AgentTaskAdapterEvent struct {
+	Orca                      *OrcaDispatch          `json:"orca,omitempty"`
 	VerificationCriteria      []AgentCriterionResult `json:"verification_criteria,omitempty"`
 	AttemptID                 uuid.UUID              `json:"attempt_id"`
 	AdapterJobID              string                 `json:"adapter_job_id"`
@@ -448,6 +473,9 @@ type AgentTaskAdapterEvent struct {
 }
 
 func (event AgentTaskAdapterEvent) Valid() bool {
+	if event.Orca != nil && (event.Kind != "heartbeat" || !event.Orca.Valid()) {
+		return false
+	}
 	if !ValidCriterionResults(event.VerificationCriteria) || (len(event.VerificationCriteria) > 0 && ((event.Kind != "publication_checkpoint" && event.Kind != "completed") || event.VerificationProfileSHA256 == "")) {
 		return false
 	}

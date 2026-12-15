@@ -829,6 +829,19 @@ func TestAgentTasksAreDisabledByDefaultAndRequirePolicyPlanApproval(t *testing.T
 	if heartbeat, duplicate, err := postgres.RecordAgentTaskAdapterEvent(ctx, domain.AgentTaskAdapterEvent{AttemptID: completionAttempt.ID, AdapterJobID: completionJobID, DeliveryID: "adapter-heartbeat-44", Kind: "heartbeat"}, time.Minute); err != nil || duplicate || heartbeat.State != "running" || heartbeat.LockedUntil == nil {
 		t.Fatalf("adapter heartbeat=%#v duplicate=%v error=%v", heartbeat, duplicate, err)
 	}
+	native := domain.AgentTaskAdapterEvent{AttemptID: completionAttempt.ID, AdapterJobID: completionJobID, DeliveryID: "orca-44", Kind: "heartbeat", Orca: &domain.OrcaDispatch{Run: "run_44", Task: "task_44", Dispatch: "ctx_44"}}
+	if _, _, err := postgres.RecordAgentTaskAdapterEvent(ctx, native, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	native.Orca.Dispatch = "ctx_different"
+	native.DeliveryID = "orca-44-conflict"
+	if _, _, err := postgres.RecordAgentTaskAdapterEvent(ctx, native, time.Minute); !errors.Is(err, ErrInvalidAgentTask) {
+		t.Fatalf("replaced Orca Dispatch: %v", err)
+	}
+	observed, e := postgres.GetAgentTask(ctx, "owner", tenantSlug, completionTask.ID)
+	if e != nil || len(observed.Attempts) == 0 || observed.Attempts[0].Orca == nil || observed.Attempts[0].Orca.Dispatch != "ctx_44" {
+		t.Fatalf("missing Orca correlation: %v", e)
+	}
 	checkpointEvent := domain.AgentTaskAdapterEvent{AttemptID: completionAttempt.ID, AdapterJobID: completionJobID, DeliveryID: "adapter-checkpoint-44", Kind: "publication_checkpoint", BranchName: completionTask.ExecutionBranch, HeadSHA: "0123456789abcdef0123456789abcdef01234567", PatchSHA256: strings.Repeat("a", 64), ChangedFileCount: 2, DiffBytes: 512, VerificationProfileSHA256: strings.Repeat("c", 64), VerificationOutputSHA256: strings.Repeat("d", 64), VerificationOutputBytes: 42}
 	if checked, duplicate, err := postgres.RecordAgentTaskAdapterEvent(ctx, checkpointEvent, time.Minute); err != nil || duplicate || checked.State != "running" || checked.PullRequestURL != "" {
 		t.Fatalf("pre-push checkpoint was treated as a result: attempt=%#v duplicate=%v error=%v", checked, duplicate, err)

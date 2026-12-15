@@ -25,6 +25,7 @@ import (
 	"github.com/RainLib/open-review-platform/internal/agenttasksource"
 	"github.com/RainLib/open-review-platform/internal/domain"
 	"github.com/RainLib/open-review-platform/internal/httpguard"
+	"github.com/RainLib/open-review-platform/internal/orcaexec"
 	"github.com/google/uuid"
 )
 
@@ -33,6 +34,9 @@ import (
 // ephemeral workspace root, a fixed executor binary, scoped provider tokens,
 // and an explicit path allowlist.
 type Pipeline struct {
+	OrcaHandoff               *orcaexec.Queue
+	Shared                    *SharedPatches
+	sharedVerification        bool
 	WorkspaceRoot             string
 	ExecutorKind              string // codex or claude
 	CodexBinary               string
@@ -83,6 +87,24 @@ func (pipeline Pipeline) Execute(ctx context.Context, jobID string, submission S
 	}
 	if !submission.Limits.Workflow.Valid() || (submission.Task.Campaign != nil && (!submission.Limits.Workflow.Enabled || !submission.Limits.Workflow.RequireCriterionEvidence)) {
 		return ExecutionResult{}, fmt.Errorf("invalid frozen workflow policy")
+	}
+	pipeline.sharedVerification = pipeline.sharedTask(submission)
+	if pipeline.OrcaHandoff != nil {
+		if err := pipeline.checkOrcaTask(submission); err != nil {
+			return ExecutionResult{}, err
+		}
+		if err := pipeline.CheckDispatchReady(); err != nil {
+			return ExecutionResult{}, err
+		}
+		if verificationProfile == nil || pipeline.checkVerifier(*verificationProfile) != nil {
+			return ExecutionResult{}, fmt.Errorf("Orca verifier unavailable")
+		}
+		if err := pipeline.CheckSandboxReady(ctx); err != nil {
+			return ExecutionResult{}, err
+		}
+	}
+	if pipeline.sharedVerification && (verificationProfile == nil || !verificationProfile.CriterionReportRequired || pipeline.DockerSandbox == nil || !submission.Limits.Workflow.Enabled || !submission.Limits.Workflow.RequireCriterionEvidence) {
+		return ExecutionResult{}, fmt.Errorf("shared coding requires a sandbox and independent criterion verification")
 	}
 	if submission.Limits.Workflow.Enabled && verificationProfile == nil {
 		return ExecutionResult{}, fmt.Errorf("complete workflow requires approved repository verification")
@@ -138,7 +160,7 @@ func (pipeline Pipeline) Execute(ctx context.Context, jobID string, submission S
 	if pipeline.ExecutorKind == "claude" {
 		modelConfig = pipeline.ClaudeModelBroker
 	}
-	if modelConfig.APIBaseURL != "" {
+	if pipeline.OrcaHandoff == nil && modelConfig.APIBaseURL != "" && !pipeline.sharedVerification {
 		if pipeline.DockerSandbox != nil {
 			pipeline.jobModelBroker, err = startModelBrokerOn(ctx, modelConfig, "0.0.0.0:0", pipeline.DockerSandbox.AdapterHost)
 		} else {
@@ -149,7 +171,12 @@ func (pipeline Pipeline) Execute(ctx context.Context, jobID string, submission S
 		}
 		defer pipeline.jobModelBroker.Close()
 	}
-	if submission.Task.OriginKind == "campaign" && submission.Task.Campaign != nil && submission.Task.Campaign.Mode == "replace" {
+	if pipeline.OrcaHandoff != nil {
+		if err = requirePublicationLease(ctx, "pre-orca-dispatch"); err != nil {
+			return ExecutionResult{}, err
+		}
+		err = pipeline.importOrcaCandidate(ctx, workspace, submission, deadline)
+	} else if submission.Task.OriginKind == "campaign" && submission.Task.Campaign != nil && submission.Task.Campaign.Mode == "replace" {
 		err = applyCampaignReplacement(workspace, *submission.Task.Campaign)
 	} else {
 		err = pipeline.runAgent(ctx, workspace, submission)
@@ -240,6 +267,9 @@ func (pipeline Pipeline) Execute(ctx context.Context, jobID string, submission S
 		checkpoint.VerificationOutputBytes = verification.OutputBytes
 	}
 	if err = retainPublicationCheckpoint(ctx, checkpoint); err != nil {
+		return ExecutionResult{}, err
+	}
+	if err = pipeline.CheckDispatchReady(); err != nil {
 		return ExecutionResult{}, err
 	}
 	// Push the exact validated commit, not a mutable local branch ref. Ignore
@@ -362,6 +392,9 @@ func (pipeline Pipeline) verifyOrigin(ctx context.Context, submission Submission
 }
 
 func (pipeline Pipeline) valid() error {
+	if err := pipeline.ValidateOrca(); err != nil {
+		return err
+	}
 	if !filepath.IsAbs(pipeline.WorkspaceRoot) || len(pipeline.AllowedPaths) == 0 || (pipeline.ExecutorKind != "codex" && pipeline.ExecutorKind != "claude") {
 		return fmt.Errorf("adapter workspace root, fixed executor kind, and non-empty allowed paths are required")
 	}
@@ -386,7 +419,7 @@ func (pipeline Pipeline) valid() error {
 		if pipeline.ExecutorKind == "claude" {
 			selectedBroker = pipeline.ClaudeModelBroker
 		}
-		if pipeline.ExecutorIdentityPool == nil || selectedBroker.APIBaseURL == "" {
+		if pipeline.ExecutorIdentityPool == nil || (pipeline.OrcaHandoff == nil && selectedBroker.APIBaseURL == "") {
 			return fmt.Errorf("container sandbox requires a leased executor identity and model broker")
 		}
 		if err := pipeline.DockerSandbox.valid(pipeline.WorkspaceRoot); err != nil {
@@ -620,6 +653,9 @@ func (pipeline Pipeline) verifyGitState(ctx context.Context, workspace string, e
 }
 
 func (pipeline Pipeline) runAgent(ctx context.Context, workspace string, submission Submission) error {
+	if pipeline.sharedTask(submission) {
+		return pipeline.runSharedPatch(ctx, workspace, submission)
+	}
 	if pipeline.ExecutorIdentityPool != nil {
 		identity, release, err := pipeline.ExecutorIdentityPool.acquire(ctx)
 		if err != nil {
@@ -1054,6 +1090,14 @@ func (pipeline Pipeline) draftDescription(submission Submission, headSHA string,
 // feedback attempt recovers only its exact original Draft at the new head and
 // only while its triggering comment is still unchanged. Neither path writes.
 func (pipeline Pipeline) ReconcilePublication(ctx context.Context, jobID string, submission Submission, checkpoint PublicationCheckpoint) (ExecutionResult, error) {
+	if pipeline.OrcaHandoff != nil {
+		if err := pipeline.checkOrcaTask(submission); err != nil {
+			return ExecutionResult{}, err
+		}
+		if checkpoint.VerificationProfileSHA256 != pipeline.OrcaHandoff.Route().Verifier {
+			return ExecutionResult{}, fmt.Errorf("Orca checkpoint verifier changed")
+		}
+	}
 	if (submission.Task.OriginKind != "issue" && submission.Task.OriginKind != "pull_request" && submission.Task.OriginKind != "campaign") || !validPublicationCheckpoint(checkpoint) {
 		return ExecutionResult{}, fmt.Errorf("publication checkpoint is not recoverable")
 	}
@@ -1195,6 +1239,9 @@ func (pipeline Pipeline) createDraftPullRequest(ctx context.Context, submission 
 			return existing, nil
 		}
 	}
+	if err := pipeline.CheckDispatchReady(); err != nil {
+		return draftChange{}, err
+	}
 	body, _ := json.Marshal(payload)
 	request, err := http.NewRequestWithContext(ctx, method, endpoint, strings.NewReader(string(body)))
 	if err != nil {
@@ -1241,6 +1288,13 @@ func (pipeline Pipeline) createDraftPullRequest(ctx context.Context, submission 
 		if existing, found, lookupErr := pipeline.findDraftPullRequest(ctx, client, listEndpoint, token, submission, headSHA); lookupErr == nil && found {
 			return existing, nil
 		}
+	}
+	if pipeline.OrcaHandoff != nil && err == nil {
+		confirmed, found, lookupErr := pipeline.findDraftPullRequest(ctx, client, listEndpoint, token, submission, headSHA)
+		if lookupErr != nil || !found || confirmed != draft {
+			return draftChange{}, fmt.Errorf("Orca publication not confirmed by unique Draft readback")
+		}
+		return confirmed, nil
 	}
 	return draft, err
 }

@@ -402,6 +402,10 @@ func (service *Service) probe(writer http.ResponseWriter, request *http.Request)
 		writer.WriteHeader(http.StatusNoContent)
 		return
 	}
+	if guard, ok := service.executor.(interface{ CheckDispatchReady() error }); ok && guard.CheckDispatchReady() != nil {
+		writeServiceError(writer, http.StatusServiceUnavailable, "dispatch route unavailable")
+		return
+	}
 	if err := service.checkExecutionReadiness(request.Context()); err != nil {
 		code, summary := executionFailureResult(err)
 		writeServiceError(writer, http.StatusServiceUnavailable, code+": "+summary)
@@ -677,6 +681,7 @@ func (service *Service) run(ctx context.Context, job *serviceJob) {
 			AttemptID: parseAdapterUUID(job.submission.AttemptID), AdapterJobID: job.id,
 			DeliveryID: "adapter:" + job.id + ":" + checkpoint, Kind: "heartbeat",
 		}
+		event.Orca, _ = checkCtx.Value(orcaBindingKey{}).(*domain.OrcaDispatch)
 		if err := service.callback(checkCtx, job, event); err != nil {
 			job.cancel()
 			return fmt.Errorf("control-plane lease is unavailable before %s: %w", checkpoint, err)

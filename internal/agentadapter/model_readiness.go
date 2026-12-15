@@ -18,6 +18,9 @@ func (pipeline Pipeline) CheckExecutionReady(ctx context.Context) error {
 	if err := pipeline.CheckSandboxReady(ctx); err != nil {
 		return err
 	}
+	if pipeline.OrcaHandoff != nil {
+		return pipeline.CheckDispatchReady()
+	}
 	config := pipeline.CodeModelBroker
 	if pipeline.ExecutorKind == "claude" {
 		config = pipeline.ClaudeModelBroker

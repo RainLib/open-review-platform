@@ -18,6 +18,7 @@ import (
 
 	"github.com/RainLib/open-review-platform/internal/agentadapter"
 	"github.com/RainLib/open-review-platform/internal/agentcredentials"
+	"github.com/RainLib/open-review-platform/internal/orcaexec"
 )
 
 func main() {
@@ -127,7 +128,23 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if pipeline.ExecutorKind == "codex" {
+	exchange, route := os.Getenv("AGENT_ADAPTER_ORCA_EXCHANGE"), os.Getenv("AGENT_ADAPTER_ORCA_ROUTE")
+	if exchange != "" || route != "" {
+		if !containerSandbox || credentialBrokerURL == "" || allowAdapterHTTP || allowGitLabHTTP || os.Getenv("AGENT_ADAPTER_SHARED_PATCH_INSTALLATION") != "" {
+			log.Fatal("Orca requires isolated Docker validation, HTTPS task-bound broker and no direct coding pool")
+		}
+		pipeline.OrcaHandoff, err = orcaexec.OpenQueue(exchange, route)
+		if err != nil {
+			log.Fatal(err)
+		}
+		pipeline.DockerSandbox.DockerBinary = executorBinary
+		if !strings.EqualFold(environment, "development") && pipeline.OrcaHandoff.Route().Environment == "local" {
+			log.Fatal("production Orca workers require a dedicated paired environment separate from the trusted exchange")
+		}
+		if err = pipeline.ValidateOrca(); err != nil {
+			log.Fatal(err)
+		}
+	} else if pipeline.ExecutorKind == "codex" {
 		if pipeline.CodeModelBroker.APIBaseURL == "" {
 			log.Fatal("Codex executor requires a job-scoped model broker; configure AGENT_ADAPTER_CODEX_MODEL_API_BASE_URL, AGENT_ADAPTER_CODEX_MODEL_API_KEY and AGENT_ADAPTER_CODEX_MODEL")
 		}
@@ -160,6 +177,12 @@ func main() {
 		log.Fatalf("adapter workspace volume is already owned: %v", err)
 	}
 	defer func() { _ = workspaceLock.Close() }()
+	if installation := strings.TrimSpace(os.Getenv("AGENT_ADAPTER_SHARED_PATCH_INSTALLATION")); installation != "" {
+		if err := pipeline.EnableSharedPatches(installation, strings.TrimSpace(os.Getenv("AGENT_ADAPTER_SHARED_PATCH_REPOSITORY")), splitCSV(os.Getenv("AGENT_ADAPTER_SHARED_PATCH_FILES")), intEnv("AGENT_ADAPTER_SHARED_PATCH_CAPACITY", 4)); err != nil {
+			log.Fatal(err)
+		}
+		defer pipeline.CloseSharedPatches()
+	}
 	service, err := agentadapter.NewService(agentadapter.ServiceConfig{
 		Secret: os.Getenv("AGENT_TASK_ADAPTER_SECRET"), CallbackURL: strings.TrimSpace(os.Getenv("AGENT_TASK_CALLBACK_URL")), AllowHTTP: allowAdapterHTTP,
 		HeartbeatEvery: durationEnv("AGENT_ADAPTER_HEARTBEAT_INTERVAL", 30*time.Second), RequestMaxSkew: time.Minute,

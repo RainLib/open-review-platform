@@ -1586,6 +1586,7 @@ export type AgentTaskPlanSections = {
 };
 
 export type AgentTaskAttempt = {
+  orca?: { run_id: string; task_id: string; dispatch_id: string };
   id: string;
   task_id: string;
   plan_id: string;
@@ -1637,7 +1638,33 @@ export type AgentTaskPublicationCheckpoint = {
   recorded_at: string;
 };
 
+export type AgentSession = {
+  parent_session_id?: string;
+  question?: { id: string; question: string; expires_at: string };
+  id: string;
+  node: string;
+  controller: "codex" | "orca";
+  plan_id?: string;
+  observation?: string;
+  online?: boolean;
+  observed_at?: string;
+  detached: boolean;
+  turns?: {
+    id: string;
+    purpose: "analysis" | "verification" | "answer" | "followup";
+    instruction?: string;
+    retry_of?: string;
+    created_at: string;
+    state: string;
+    result?: string;
+  }[];
+};
+
 export type AgentTaskDetail = {
+  handoff?: { actor: string; previous_state: string; created_at: string };
+  sessions?: AgentSession[];
+  analysis_available?: boolean;
+  manage_sessions?: boolean;
 	execution_block?: { code: string; message: string; recorded_at: string };
 	execution_budget?: { used: number; limit: number; successful_deliveries: number; attention_attempts: number };
   acceptance?: AgentTaskAcceptance;

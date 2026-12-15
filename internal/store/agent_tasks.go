@@ -521,6 +521,30 @@ func (s *PostgresStore) GetAgentTask(ctx context.Context, actor, tenantSlug stri
 		return domain.AgentTaskDetail{}, err
 	}
 	attemptRows.Close()
+	if len(detail.Attempts) > 0 {
+		rows, err := s.pool.Query(ctx, `SELECT d.attempt_id,d.run_id,d.task_id,d.dispatch_id FROM agent_orca_dispatches d JOIN agent_task_attempts a ON a.id=d.attempt_id WHERE a.task_id=$1`, taskID)
+		if err != nil {
+			return domain.AgentTaskDetail{}, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id uuid.UUID
+			var o domain.OrcaDispatch
+			if err := rows.Scan(&id, &o.Run, &o.Task, &o.Dispatch); err != nil {
+				return domain.AgentTaskDetail{}, err
+			}
+			for i := range detail.Attempts {
+				if detail.Attempts[i].ID == id {
+					detail.Attempts[i].Orca = &o
+					break
+				}
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return domain.AgentTaskDetail{}, err
+		}
+		rows.Close()
+	}
 	publicationRows, err := s.pool.Query(ctx, `
 		SELECT checkpoint.attempt_id,checkpoint.attempt_number,checkpoint.adapter_job_id,
 		       checkpoint.branch_name,checkpoint.head_sha,checkpoint.patch_sha256,
@@ -626,7 +650,8 @@ func (s *PostgresStore) GetAgentTask(ctx context.Context, actor, tenantSlug stri
 			detail.PlanPermissions.ApproveBlockReason = "execution_budget_exhausted"
 		}
 	}
-	return detail, nil
+	err = s.loadAgentSessions(ctx, &detail, role)
+	return detail, err
 }
 
 func agentTaskPlanPermissions(detail domain.AgentTaskDetail, role, actor string, allowSelfApproval bool) domain.AgentTaskPlanPermissions {
@@ -801,6 +826,13 @@ func approveAgentTaskPlanTx(ctx context.Context, tx pgx.Tx, tenantID uuid.UUID, 
 		return domain.AgentTaskPlan{}, ErrInvalidAgentTaskPlan
 	}
 	if task.State != "awaiting_approval" {
+		return domain.AgentTaskPlan{}, ErrConflict
+	}
+	var waiting bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM agent_session_questions WHERE plan_id=$1 AND state='open' AND expires_at>now())`, planID).Scan(&waiting); err != nil {
+		return domain.AgentTaskPlan{}, err
+	}
+	if waiting {
 		return domain.AgentTaskPlan{}, ErrConflict
 	}
 	if err := checkAgentWorkflowBudgetTx(ctx, tx, task); err != nil {
@@ -1948,6 +1980,20 @@ func (s *PostgresStore) RecordAgentTaskAdapterEvent(ctx context.Context, event d
 		return domain.AgentTaskAttempt{}, false, ErrAgentTaskClaimLost
 	}
 	if event.Kind == "heartbeat" {
+		if o := event.Orca; o != nil {
+			_, err = tx.Exec(ctx, `INSERT INTO agent_orca_dispatches(attempt_id,run_id,task_id,dispatch_id)
+ VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`, attempt.ID, o.Run, o.Task, o.Dispatch)
+			if err != nil {
+				return domain.AgentTaskAttempt{}, false, err
+			}
+			var matches bool
+			if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM agent_orca_dispatches WHERE attempt_id=$1 AND run_id=$2 AND task_id=$3 AND dispatch_id=$4)`, attempt.ID, o.Run, o.Task, o.Dispatch).Scan(&matches); err != nil {
+				return domain.AgentTaskAttempt{}, false, err
+			}
+			if !matches {
+				return domain.AgentTaskAttempt{}, false, ErrInvalidAgentTask
+			}
+		}
 		interval := fmt.Sprintf("%f seconds", lease.Seconds())
 		attempt, err = scanAgentTaskAttempt(tx.QueryRow(ctx, `UPDATE agent_task_attempts SET locked_until=LEAST(now()+$2::interval,COALESCE(deadline_at,now()+$2::interval)),updated_at=now() WHERE id=$1 AND (deadline_at IS NULL OR deadline_at >= now()) RETURNING `+agentTaskAttemptColumns, event.AttemptID, interval))
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -2237,7 +2283,9 @@ func (s *PostgresStore) ProcessAgentTaskFeedback(ctx context.Context, event doma
 // records an idempotent receipt before replying. It does not plan, invoke a
 // model, create a worktree, or grant any write capability.
 func (s *PostgresStore) ProcessAgentTaskCommand(ctx context.Context, event domain.AgentTaskCommandEvent, command, normalized string) (domain.AgentTaskCommandOutcome, error) {
-	if !event.Valid() || (command != "implement" && command != "cancel" && command != "status" && command != "approve" && command != "invalid") {
+	action, safe, coord := domain.ParseSessionCommand(event.Body)
+	coord = coord && command == action.Action && normalized == safe
+	if !event.Valid() || (!coord && command != "implement" && command != "cancel" && command != "status" && command != "approve" && command != "invalid") {
 		return domain.AgentTaskCommandOutcome{}, ErrInvalidAgentTask
 	}
 	planSHA := ""
@@ -2291,6 +2339,70 @@ func (s *PostgresStore) ProcessAgentTaskCommand(ctx context.Context, event domai
 		return reject("your workspace role is not allowed to request Agent tasks")
 	}
 	issueRevisions := agentIssueCommandRevisions(event)
+	if coord {
+		if role != "owner" && role != "admin" {
+			return reject("a mapped workspace owner or admin is required")
+		}
+		task, e := findIssueAgentTaskTx(ctx, tx, installation.TenantID, installation.ID, event.Repository, event.IssueNumber, issueRevisions, true)
+		if errors.Is(e, pgx.ErrNoRows) || errors.Is(e, ErrConflict) {
+			return reject("the task does not match the current Issue revision")
+		}
+		if e != nil {
+			return domain.AgentTaskCommandOutcome{}, e
+		}
+		var duplicate bool
+		e = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM agent_task_interactions WHERE tenant_id=$1 AND provider=$2 AND repository=$3 AND issue_number=$4 AND comment_external_id=$5 AND result='accepted' AND command IN ('answer','followup','takeover','analyze'))`, installation.TenantID, event.Provider, event.Repository, event.IssueNumber, event.CommentExternalID).Scan(&duplicate)
+		if e != nil {
+			return domain.AgentTaskCommandOutcome{}, e
+		}
+		if duplicate {
+			return domain.AgentTaskCommandOutcome{Duplicate: true}, nil
+		}
+		action.RequestID = interactionID
+		if command == "takeover" {
+			if strings.Fields(event.Body)[2] != task.ID.String() {
+				return reject("task ID does not match")
+			}
+		} else if command != "analyze" {
+			e = tx.QueryRow(ctx, `SELECT s.id,s.plan_id FROM agent_sessions s WHERE s.task_id=$1 AND (s.id=$2 OR EXISTS(SELECT FROM agent_session_questions q JOIN agent_session_turns v ON v.id=q.source_turn WHERE v.session_id=s.id AND q.id=$3))`, task.ID, action.SessionID, action.QuestionID).Scan(&action.SessionID, &action.PlanID)
+			if errors.Is(e, pgx.ErrNoRows) {
+				return reject("unknown question or session for this task")
+			}
+			if e != nil {
+				return domain.AgentTaskCommandOutcome{}, e
+			}
+		}
+		var receipt domain.SessionReceipt
+		if command == "analyze" {
+			action.Action = "analysis"
+			receipt, e = enqueueAnalysisTx(ctx, tx, actorSubject, task.ID, action)
+		} else {
+			receipt, e = coordinateTx(ctx, tx, actorSubject, task.ID, action)
+		}
+		if errors.Is(e, ErrConflict) || errors.Is(e, ErrInvalidAgentTask) {
+			return reject("stale revision, closed question, exhausted budget or no compatible node. Check Agent Work.")
+		}
+		if e != nil {
+			return domain.AgentTaskCommandOutcome{}, e
+		}
+		if _, e = tx.Exec(ctx, `UPDATE agent_task_interactions SET result='accepted',task_id=$2 WHERE id=$1`, interactionID, task.ID); e != nil {
+			return domain.AgentTaskCommandOutcome{}, e
+		}
+		if _, e = tx.Exec(ctx, `INSERT INTO audit_events(tenant_id,actor_subject,action,target,metadata) VALUES($1,$2,$3,$4,$5)`, task.TenantID, actorSubject, "agent_session."+command, task.ID.String(), receipt); e != nil {
+			return domain.AgentTaskCommandOutcome{}, e
+		}
+		body := "Read-only request accepted for session `" + receipt.SessionID.String() + "`. Queued turn: `" + receipt.TurnID.String() + "`. No scope or approval change."
+		if command == "takeover" {
+			body = "Human takeover recorded. Automation revoked. Reconcile the branch, Draft and any in-flight provider writes before editing."
+		}
+		if e = queueAgentTaskInteractionResponse(ctx, tx, installation, event, interactionID, body, domain.InteractionReactionEyes, nil); e != nil {
+			return domain.AgentTaskCommandOutcome{}, e
+		}
+		if e = tx.Commit(ctx); e != nil {
+			return domain.AgentTaskCommandOutcome{}, e
+		}
+		return domain.AgentTaskCommandOutcome{Accepted: true, TaskID: &task.ID, Reason: command}, nil
+	}
 	if command == "approve" {
 		if role != "owner" && role != "admin" {
 			return reject("only a mapped workspace owner or admin can approve an Agent plan")
@@ -2333,6 +2445,9 @@ func (s *PostgresStore) ProcessAgentTaskCommand(ctx context.Context, event domai
 			return reject("plan authors require another owner/admin to approve unless the workspace owner enables Agent plan self-approval")
 		}
 		approved, err := approveAgentTaskPlanTx(ctx, tx, installation.TenantID, actorSubject, role, task, plan.ID, domain.AgentTaskPlanApprovalInput{Revision: plan.Revision})
+		if errors.Is(err, ErrConflict) {
+			return reject("resolve any open clarification and verify the current plan before approval")
+		}
 		if err != nil {
 			return domain.AgentTaskCommandOutcome{}, fmt.Errorf("approve agent task from provider command: %w", err)
 		}
@@ -2509,6 +2624,9 @@ func agentTaskJEVVerdict(classification domain.AgentTaskClassification) string {
 
 func agentTaskStatusComment(task domain.AgentTask, attempt domain.AgentTaskAttempt, pendingPlan *domain.AgentTaskPlan, taskURL string) string {
 	body := "### Agent task status\n\nTask `" + task.ID.String() + "` is **" + task.State + "** for this exact Issue revision."
+	if agentTaskStateCancellable(task.State) {
+		body += fmt.Sprintf("\n\nManual takeover revokes automation. A mapped owner or admin can take over with `@openreview takeover %s %d`.", task.ID, task.Revision)
+	}
 	if task.SourceState == "ready" {
 		body += "\n\n- Immutable source: `" + task.SourceBaseRef + "` @ `" + task.SourceBaseSHA + "`"
 	} else if task.SourceState == "pending" {
@@ -2518,6 +2636,7 @@ func agentTaskStatusComment(task domain.AgentTask, attempt domain.AgentTaskAttem
 	}
 	if pendingPlan != nil && pendingPlan.State == "awaiting_approval" && task.State == "awaiting_approval" {
 		body += fmt.Sprintf("\n\n- Plan revision: **%d**, awaiting owner/admin approval\n- Exact plan SHA-256: `%s`\n- After reviewing the full plan and evidence in Open Review, a mapped owner/admin may comment `@openreview approve %s`.", pendingPlan.Revision, pendingPlan.PlanSHA256, pendingPlan.PlanSHA256)
+		body += "\n- If a read-only node is enabled, request analysis with `@openreview analyze " + pendingPlan.ID.String() + "`."
 	}
 	if attempt.ID == uuid.Nil {
 		body += "\n\nNo execution lease has been claimed. No coding Agent, branch, or pull request has been created."

@@ -2781,6 +2781,11 @@ func TestGitHubIssueAgentControlCommandsRouteWithoutStartingAReview(t *testing.T
 	}{
 		{name: "status", body: "@openreview status", command: "status"},
 		{name: "stop aliases cancellation", body: "@openreview stop", command: "cancel"},
+		{name: "start analysis", body: "@openreview analyze " + uuid.NewString(), command: "analyze"},
+		{name: "session answer", body: "@openreview answer " + uuid.NewString() + " 保留三年", command: "answer"},
+		{name: "session followup", body: "@openreview followup " + uuid.NewString() + " confirm", command: "followup"},
+		{name: "manual takeover", body: "@openreview takeover " + taskID.String() + " 4", command: "takeover"},
+		{name: "malformed answer", body: "@openreview answer bad answer", command: "invalid"},
 		{name: "approve exact digest", body: "@openreview approve " + strings.Repeat("ab", 32), command: "approve"},
 	}
 	for _, testCase := range cases {
@@ -4232,4 +4237,25 @@ func githubSignature(secret string, body []byte) string {
 	mac := hmac.New(sha256.New, []byte(secret))
 	_, _ = mac.Write(body)
 	return fmt.Sprintf("sha256=%x", mac.Sum(nil))
+}
+
+func TestGitLabIssueQuestionReplyRoutesToAgentTask(t *testing.T) {
+	secret, digest := "gitlab-secret", uuid.NewString()
+	body := []byte(fmt.Sprintf(`{"object_kind":"note","project":{"id":123,"path_with_namespace":"acme/api","http_url":"https://gitlab.example/acme/api.git"},"issue":{"iid":19,"updated_at":"2026-09-22T01:02:03Z"},"object_attributes":{"action":"create","id":100,"note":%q,"noteable_type":"Issue"},"user":{"id":7}}`, "@openreview answer "+digest+" use the default"))
+	recording := &recordingStore{agentTaskCommandOutcome: domain.AgentTaskCommandOutcome{Accepted: true}}
+	server := New(recording, nil, "", secret)
+	mux := http.NewServeMux()
+	server.Register(mux)
+	request := httptest.NewRequest(http.MethodPost, "/v1/webhooks/gitlab", bytes.NewReader(body))
+	request.Header.Set("X-Gitlab-Event", "Note Hook")
+	request.Header.Set("X-Gitlab-Event-UUID", "delivery-agent-approval-gitlab")
+	request.Header.Set("X-Gitlab-Token", secret)
+	response := httptest.NewRecorder()
+	mux.ServeHTTP(response, request)
+	if response.Code != http.StatusAccepted || recording.agentTaskCommand != "answer" || recording.agentTaskCommandNormalized != "@openreview answer "+digest+" <text>" || recording.agentTaskCommandEvent.Provider != domain.ProviderGitLab {
+		t.Fatalf("GitLab reply status=%d body=%s command=%q normalized=%q", response.Code, response.Body.String(), recording.agentTaskCommand, recording.agentTaskCommandNormalized)
+	}
+	if recording.interactionCalled {
+		t.Fatal("GitLab Issue reply must not start a merge-request review")
+	}
 }

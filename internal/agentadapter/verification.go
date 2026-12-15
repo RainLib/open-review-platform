@@ -167,13 +167,20 @@ func (pipeline Pipeline) runVerification(ctx context.Context, workspace string, 
 		return VerificationEvidence{}, fmt.Errorf("create verification container identity: %w", err)
 	}
 	name := "openreview-agent-" + hex.EncodeToString(random)
+	mount := "type=volume,src=" + pipeline.DockerSandbox.WorkspaceVolume + ",dst=" + pipeline.WorkspaceRoot
+	if pipeline.sharedVerification || pipeline.OrcaHandoff != nil {
+		if !validAgentWorkspaceName(relative) || strings.ContainsAny(workspace, ",\r\n") {
+			return VerificationEvidence{}, fmt.Errorf("invalid verification mount")
+		}
+		mount = "type=volume,src=" + pipeline.DockerSandbox.WorkspaceVolume + ",volume-subpath=" + relative + ",dst=" + workspace
+	}
 	args := []string{
 		"run", "--interactive", "--pull", "never", "--name", name,
 		"--label", sandboxOwnerLabel + "=" + pipeline.DockerSandbox.WorkspaceVolume,
 		"--network", "none", "--read-only", "--cap-drop", "ALL",
 		"--security-opt", "no-new-privileges:true", "--pids-limit", "256",
 		"--memory", "4g", "--cpus", "2", "--user", fmt.Sprintf("%d:%d", identity.uid, identity.gid),
-		"--mount", "type=volume,src=" + pipeline.DockerSandbox.WorkspaceVolume + ",dst=" + pipeline.WorkspaceRoot,
+		"--mount", mount,
 		"--tmpfs", "/tmp:rw,nosuid,size=268435456", "--workdir", workspace,
 		"--env", "HOME=/tmp", "--entrypoint", profile.Argv[0], profile.ImageID,
 	}

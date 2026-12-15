@@ -51,7 +51,9 @@ export function AgentWorkManager({
   const [notice, setNotice] = useState<Notice>();
   const [pending, startTransition] = useTransition();
   const isOperational = data.source === "live" || data.source === "partial";
-  const watching = isOperational && agentTaskNeedsLiveRefresh(data.tasks, data.selected?.task);
+  const watching = isOperational && (agentTaskNeedsLiveRefresh(data.tasks, data.selected?.task) ||
+    data.selected?.sessions?.some(s => (s.controller === "orca" && !s.detached) ||
+      s.question || s.turns?.some(turn => ["queued", "running", "stopping"].includes(turn.state))));
   const emptyQueueStage = agentTaskEmptyQueueStage(data);
 
   const refresh = () => startTransition(() => router.refresh());
@@ -797,6 +799,16 @@ function TaskInspector({
   const originGuidance = agentTaskOriginGuidance(detail.task.origin_kind);
   const admissionEvidence = classification ? agentAdmissionEvidence(classification.evaluation) : undefined;
   const newestPlan = detail.plans[0];
+  const conversation = detail.sessions?.find(
+    (session) => session.controller === "codex" && session.plan_id === newestPlan?.id,
+  );
+  const sessionKey = [
+    detail.task.id,
+    detail.task.revision,
+    conversation?.id,
+    conversation?.turns?.[0]?.id,
+    conversation?.question?.id,
+  ].join("/");
   const admissionBlocked =
     classification !== undefined && classification.decision !== "requires_human";
   const sourceReady =
@@ -869,6 +881,10 @@ function TaskInspector({
         </TabStateRouter>
       </div>
       <div className="space-y-5 p-4 sm:p-5">
+        {view !== "execution" && detail.sessions?.some(s => s.question) &&
+          <button className="luminous-focus rounded-lg border border-amber-500/40 p-3 text-sm" type="button" onClick={() => setView("execution")}>
+            {t("Waiting for clarification")}
+          </button>}
 		{detail.execution_budget ? (
 		  <section className="rounded-[12px] border border-[var(--ls-line)] bg-[var(--ls-surface-muted)] p-4">
 			<h3 className="text-sm font-semibold text-[var(--ls-text)]">{t("Execution budget · ")}{detail.execution_budget.used}/{detail.execution_budget.limit}</h3>
@@ -964,7 +980,8 @@ function TaskInspector({
         )}
         </div>
         <div id="task-panel-execution" role="tabpanel" aria-labelledby="task-tab-execution" hidden={view!=="execution"} className="space-y-5">
-		<AttemptHistory attempts={detail.attempts} checkpoints={detail.publication_checkpoints ?? []} />
+		<TaskSessions key={sessionKey} detail={detail} org={org} disabled={disabled} onChanged={onChanged} />
+        <AttemptHistory attempts={detail.attempts} checkpoints={detail.publication_checkpoints ?? []} />
 
         </div>
         <div id="task-panel-source" role="tabpanel" aria-labelledby="task-tab-source" hidden={view!=="source"} className="space-y-5">
@@ -1290,6 +1307,14 @@ function AttemptSummary({
           {t(" Execution deadline · ")}{formatTime(attempt.deadline_at, language)}
         </p>
       ) : null}
+      {attempt.orca ? (
+        <div className="mt-3 rounded-lg border border-[var(--ls-border)] p-3">
+          <p className="text-xs font-semibold">{t("Managed by Orca")}</p>
+          <p className="mt-1 break-all font-mono text-xs text-[var(--ls-text-secondary)]">
+            {attempt.orca.run_id} · {attempt.orca.task_id} · {attempt.orca.dispatch_id}
+          </p>
+        </div>
+      ) : null}
       {attempt.adapter_job_id ? (
         <p className="mt-2 break-all font-mono text-[11px] text-[var(--ls-text-tertiary)]">
           {t(" adapter job · ")}{attempt.adapter_job_id}
@@ -1581,6 +1606,7 @@ function PlanControls({
 function agentPlanBlockMessage(reason: string | undefined, action: "create" | "approve", originKind: AgentTask["origin_kind"]): string {
   const guidance = agentTaskOriginGuidance(originKind);
   switch (reason) {
+    case "question_open": return "Answer the pending question in Execution history or replace the plan.";
     case "reviewer_role_required": return "A workspace reviewer, admin, or owner must write the plan.";
     case "owner_admin_required": return "Only a workspace owner or admin may approve the plan.";
     case "source_not_ready": return guidance.planSource;
@@ -1769,4 +1795,134 @@ function AcceptanceControls({ detail, disabled, onChanged, org }: {
       {error ? <p role="alert" className="text-xs text-[var(--ls-danger-text)]">{error}</p> : null}
     </section>
   );
+}
+
+function TaskSessions({detail, org, disabled, onChanged}: {
+  detail: AgentTaskDetail;
+  org: string;
+  disabled: boolean;
+  onChanged: (message: string) => void;
+}) {
+  const t = useWorkflowText();
+  const status = useWorkflowStatus();
+  const language = useUiLanguage();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(false);
+  const sessions = detail.sessions ?? [];
+  const plan = detail.plans[0];
+  const pending = sessions.some(s => s.turns?.some(turn => ["queued", "running", "stopping"].includes(turn.state)));
+  const [message, setMessage] = useState("");
+  const [taking, setTaking] = useState(false);
+  const current = sessions.find(s => s.controller === "codex" && s.plan_id === plan?.id);
+  const question = current?.question;
+  const takeover = detail.manage_sessions && ["received","awaiting_approval","execution_queued","executing","needs_attention"].includes(detail.task.state);
+  if (!sessions.length && !detail.analysis_available && !takeover && !detail.handoff) return null;
+  const button = "luminous-focus rounded-lg border border-[var(--ls-line-strong)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--ls-surface-muted)] disabled:opacity-50";
+  async function update(action: "analysis" | "verification" | "interrupt" | "detach" | "takeover" | "answer" | "followup", session_id?: string, turn_id?: string) {
+    setBusy(true);
+    setError(false);
+    try {
+      const response = await fetch(
+        `/api/tenants/${encodeURIComponent(org)}/agent-tasks/${encodeURIComponent(detail.task.id)}/sessions`,
+        { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({action, request_id: crypto.randomUUID(), plan_id: plan?.id, session_id, turn_id,
+            revision: detail.task.revision, question_id: action === "answer" ? question?.id : undefined,
+            text: action === "answer" || action === "followup" ? message.trim() : undefined}) },
+      );
+      if (!response.ok) setError(true);
+      else {
+        setTaking(false);
+        setMessage("");
+        onChanged(t("Session updated"));
+      }
+    } catch {
+      setError(true);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <section className="space-y-3 rounded-xl border border-[var(--ls-line)] p-4 text-sm">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="font-semibold">{t("Read-only analysis and sessions")}</h3>
+        {detail.analysis_available && !question && plan && (
+          <button className={button} type="button" disabled={disabled || busy || pending} onClick={() => update("analysis")}>{t("Analyze plan")}</button>
+        )}
+      </div>
+      {detail.analysis_available && <p className="text-xs leading-5 text-[var(--ls-text-secondary)]">{t("The analysis uses the pending plan and its evidence. It cannot approve a plan or change code.")}</p>}
+      {error && <p role="alert" className="text-[var(--ls-warning-text)]">{t("Could not update the session. Refresh and check the plan and node.")}</p>}
+      {detail.handoff && (
+        <div className="space-y-2 rounded-lg bg-[var(--ls-surface-muted)] p-3">
+          <strong>{t("Taken over by {actor}", {actor: detail.handoff.actor})}</strong>
+          <p className="text-xs">{status(detail.handoff.previous_state)} · {formatTime(detail.handoff.created_at, language)}</p>
+          <code className="block break-all text-xs">{detail.task.execution_branch} · {detail.attempts[0]?.head_sha || detail.task.source_base_sha}</code>
+          <p>{t("Check the branch and Draft for in-flight writes before editing.")}</p>
+        </div>
+      )}
+      {question && <div role="status" className="space-y-1 border-l-2 border-amber-500 pl-3">
+        <strong>{t("Waiting for clarification")}</strong>
+        <p className="break-words">{question.question}</p>
+        <p className="text-xs">{t("Reply before {time}", {time: formatTime(question.expires_at, language)})}</p>
+      </div>}
+      {current && detail.analysis_available && !pending && current.turns?.[0]?.state === "completed" && (
+        <form className="space-y-2" onSubmit={e => {e.preventDefault(); void update(question ? "answer" : "followup", current.id);}}>
+          <label className="block text-xs font-medium">{question ? t("Your answer") : t("Ask a follow-up")}
+            <textarea value={message} onChange={e => setMessage(e.target.value)} maxLength={2000} required rows={2}
+              className="mt-2 block w-full rounded-lg border border-[var(--ls-line-strong)] bg-[var(--ls-surface)] p-2 text-sm" />
+          </label>
+          <button type="submit" disabled={busy || disabled || !message.trim() || new TextEncoder().encode(message).length > 2000} className={button}>
+            {question ? t("Answer and continue") : t("Ask a follow-up")}
+          </button>
+        </form>
+      )}
+      {takeover && <div className="border-t border-[var(--ls-line)] pt-3">
+        {!taking ? <button className={button} type="button" disabled={busy || disabled} onClick={() => setTaking(true)}>{t("Take over manually")}</button> :
+          <div className="space-y-2">
+            <p>{t("Taking over cancels this task and revokes automated execution. Check for any Draft already published.")}</p>
+            <div className="flex gap-2">
+              <button className={button} type="button" disabled={busy || disabled} onClick={() => update("takeover")}>{t("Confirm takeover")}</button>
+              <button className={button} type="button" disabled={busy} onClick={() => setTaking(false)}>{t("Close")}</button>
+            </div>
+          </div>}
+      </div>}
+      {sessions.map(s => (
+        <article key={s.id} className="space-y-2 border-t border-[var(--ls-line)] pt-3">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <strong>{s.controller === "orca" ? t("Orca observation") : "Codex"}</strong>
+            <code className="break-all">{s.node} · {s.id.slice(0, 8)}</code>
+            {s.parent_session_id && <span>{t("Continued from {id}", {id: s.parent_session_id.slice(0,8)})}</span>}
+            {s.plan_id && s.plan_id !== plan?.id && <span>{t("Previous plan")}</span>}
+            {s.controller === "orca" && <>
+              <span>{s.detached ? t("Tracking stopped") : status(s.observation ?? "unknown")}</span>
+              {s.observed_at && <time>{formatTime(s.observed_at, language)}</time>}
+              {detail.manage_sessions && !s.detached && <button type="button" className={button} disabled={disabled || busy} onClick={() => update("detach", s.id)}>{t("Stop tracking")}</button>}
+            </>}
+            {detail.analysis_available && !question && s.online && s.plan_id === plan?.id && s.turns?.[0]?.state === "completed" &&
+              <button type="button" className={button} disabled={disabled || busy || pending} onClick={() => update("verification", s.id)}>{t("Review in this thread")}</button>}
+          </div>
+          {s.turns?.map(turn => (
+            <div key={turn.id} className="rounded-lg bg-[var(--ls-surface-muted)] p-3">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span>{turn.purpose === "analysis" ? t("Plan analysis") : turn.purpose === "answer" ? t("Clarification") : turn.purpose === "followup" ? t("Follow-up") : t("Analysis review")}</span>
+                <strong>{status(turn.state)}</strong>
+                <time>{formatTime(turn.created_at, language)}</time>
+                {detail.manage_sessions && ["queued", "running"].includes(turn.state) &&
+                  <button type="button" className={button} disabled={disabled || busy} onClick={() => update("interrupt", s.id, turn.id)}>{t("Stop this turn")}</button>}
+              </div>
+              {turn.instruction && <p className="mt-2 break-words font-medium">{turn.instruction}</p>}
+              {turn.result && <p className="mt-2 whitespace-pre-wrap break-words text-sm leading-6">{analysisText(turn.result)}</p>}
+            </div>
+          ))}
+        </article>
+      ))}
+    </section>
+  );
+}
+
+function analysisText(result: string) {
+  try {
+    const data = JSON.parse(result);
+    if (typeof data?.question === "string" && typeof data?.analysis === "string") return [data.analysis, data.question].join("\n");
+  } catch { /* Plain-text results need no conversion. */ }
+  return result;
 }

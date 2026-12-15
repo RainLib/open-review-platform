@@ -288,6 +288,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/tenants/{slug}/agent-tasks/{taskID}/plans/{planID}/approve", s.approveAgentTaskPlan)
 	mux.HandleFunc("POST /v1/tenants/{slug}/agent-tasks/{taskID}/cancel", s.cancelAgentTask)
 	mux.HandleFunc("POST /v1/tenants/{slug}/agent-tasks/{taskID}/acceptance", s.decideAgentTaskAcceptance)
+	mux.HandleFunc("POST /v1/tenants/{slug}/agent-tasks/{taskID}/sessions", s.manageAgentSession)
 	mux.HandleFunc("POST /v1/tenants/{slug}/agent-tasks/{taskID}/retry-checks", s.retryAgentTaskChecks)
 	mux.HandleFunc("POST /v1/tenants/{slug}/rule-exceptions", s.createRuleException)
 	mux.HandleFunc("GET /v1/tenants/{slug}/rule-exceptions", s.listRuleExceptions)
@@ -5733,6 +5734,9 @@ func (s *Server) providerAgentTaskComment(ctx context.Context, w http.ResponseWr
 	}
 	if parseErr != nil || (parsed.Kind != interaction.Implement && parsed.Kind != interaction.Approve && parsed.Kind != interaction.Cancel && parsed.Kind != interaction.Stop && parsed.Kind != interaction.Status) || ((parsed.Kind == interaction.Cancel || parsed.Kind == interaction.Stop || parsed.Kind == interaction.Status) && parsed.Target != "") {
 		command, normalized = "invalid", strings.TrimSpace(event.Body)
+	}
+	if action, safe, ok := domain.ParseSessionCommand(event.Body); ok {
+		command, normalized = action.Action, safe
 	}
 	outcome, err := s.store.ProcessAgentTaskCommand(ctx, event, command, normalized)
 	if errors.Is(err, store.ErrUnknownInstallation) {
