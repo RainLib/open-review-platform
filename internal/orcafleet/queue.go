@@ -72,6 +72,7 @@ var sha = regexp.MustCompile("^[a-f0-9]{40}([a-f0-9]{24})?$")
 // Ticket contains no provider or callback credentials. It is created by the
 // sandbox adapter only after its ordinary signed Start gate.
 type Ticket struct {
+	Diagnostics   string                        `json:"repair_diagnostics,omitempty"`
 	Run           string                        `json:"required_run,omitempty"`
 	ContextPaths  []string                      `json:"context_paths,omitempty"`
 	Prerequisites []domain.WorkPlanPrerequisite `json:"prerequisites,omitempty"`
@@ -93,7 +94,7 @@ type Ticket struct {
 func (t Ticket) valid() bool {
 	id, err := uuid.Parse(t.AttemptID)
 	return err == nil && id != uuid.Nil && id.String() == t.AttemptID && t.Repository.valid() &&
-		t.Origin == "issue" && t.Number > 0 && (t.Run == "" || domain.ValidOrcaRunID(t.Run)) && domain.ValidWorkPlanPrerequisites(t.Prerequisites) &&
+		(t.Origin == "issue" && t.Diagnostics == "" || t.Origin == "pull_request" && t.BaseSHA == t.Revision && strings.HasPrefix(t.BaseRef, "agent/") && len(t.Diagnostics) <= 12000) && t.Number > 0 && (t.Run == "" || domain.ValidOrcaRunID(t.Run)) && domain.ValidWorkPlanPrerequisites(t.Prerequisites) &&
 		len(t.Revision) > 0 && len(t.Revision) <= 200 && len(t.BaseRef) > 0 && len(t.BaseRef) <= 500 &&
 		!strings.ContainsAny(t.Revision+t.BaseRef, "\x00\r\n") && sha.MatchString(t.BaseSHA) &&
 		strings.TrimSpace(t.Plan) != "" && len(t.Plan) <= 96<<10 && digest([]byte(t.Plan)) == t.PlanSHA &&
@@ -147,6 +148,8 @@ func (q *Queue) AwaitPatch(ctx context.Context, t Ticket, bind func(Receipt) err
 	if err := publish(dir, TicketFile, t); err != nil {
 		return nil, fmt.Errorf("write approved Orca ticket: %w", err)
 	}
+	var boundReceipt Receipt
+	var nextPoll time.Time
 	bound := false
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
@@ -184,7 +187,14 @@ func (q *Queue) AwaitPatch(ctx context.Context, t Ticket, bind func(Receipt) err
 			if err = bind(r); err != nil {
 				return nil, err
 			}
+			boundReceipt = r
 			bound = true
+		}
+		if bound && q.enabled() && time.Now().After(nextPoll) && exists(dir, currentQuestion) {
+			if err := pollQuestion(ctx, dir, t, boundReceipt); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return nil, err
+			}
+			nextPoll = time.Now().Add(2 * time.Second)
 		}
 		if exists(dir, "worker-failed.json") {
 			return nil, fmt.Errorf("Orca worker did not succeed")

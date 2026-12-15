@@ -12,7 +12,7 @@ import (
 
 // The repository policy row is already locked. Labels revoke only automation
 // owned by that policy, never an employee's manual request or a Work Plan.
-func observeIssueTx(ctx context.Context, tx pgx.Tx, inst domain.Installation, e domain.ProviderIssueEvent, label string, admit bool) (bool, error) {
+func observeIssueTx(ctx context.Context, tx pgx.Tx, inst domain.Installation, e domain.ProviderIssueEvent, label string, admit, parent bool) (bool, error) {
 	var shadow, claimLive bool
 	err := tx.QueryRow(ctx, `SELECT i.shadow OR i.installation_id<>$5,coalesce(i.reconcile AND i.installation_id=$5 AND i.claim_id=$6 AND i.next_poll>now(),false) FROM agent_issue_intake i JOIN agent_task_policies p ON p.id=i.policy_id
  WHERE p.tenant_id=$1 AND p.provider=$2 AND p.api_base_url=$3 AND p.repository=$4 FOR SHARE OF i`, inst.TenantID, inst.Provider, inst.APIBaseURL, e.Repository, inst.ID, e.ScanClaimID).Scan(&shadow, &claimLive)
@@ -22,10 +22,10 @@ func observeIssueTx(ctx context.Context, tx pgx.Tx, inst domain.Installation, e 
 	if e.ScanClaimID != uuid.Nil && !claimLive {
 		return false, ErrConflict
 	}
-	if e.Action == "unlabeled" && !strings.EqualFold(e.RemovedLabel, label) {
+	if !parent && e.Action == "unlabeled" && !strings.EqualFold(e.RemovedLabel, label) {
 		return false, nil
 	}
-	if e.IsGitHubLabelAddition() && !strings.EqualFold(e.AddedLabel, label) {
+	if !parent && e.IsGitHubLabelAddition() && !strings.EqualFold(e.AddedLabel, label) {
 		return false, nil
 	}
 	stamp := e.SourceTime

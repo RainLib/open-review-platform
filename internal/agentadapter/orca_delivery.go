@@ -35,6 +35,9 @@ func (pipeline Pipeline) importDeliveryCandidate(ctx context.Context, workspace 
 		ticket.Run = b.RunID
 		ticket.ContextPaths = b.ContextPaths
 	}
+	if f := submission.Task.Feedback; f != nil && f.Internal() {
+		ticket.Diagnostics = f.SystemInstruction
+	}
 	ticket.Prerequisites = submission.Task.WorkPlanPrerequisites
 	patch, err := pipeline.OrcaDelivery.AwaitPatch(ctx, ticket, func(r orcafleet.Receipt) error {
 		o := &domain.OrcaDispatch{Node: r.Node, Run: r.Run, Task: r.Task, Dispatch: r.Dispatch}
@@ -96,7 +99,12 @@ func (p Pipeline) checkVerifier(v VerificationProfile) error {
 
 func (p Pipeline) checkOrcaTask(s Submission) error {
 	r := p.OrcaDelivery.Route()
-	if r.Repository != deliveryRepository(s) || s.Task.InstallationID != r.Installation || s.Task.ExecutorProfile != r.Agent || s.Task.OriginKind != "issue" || s.Task.Campaign != nil || s.Task.Feedback != nil || !s.Limits.Workflow.Enabled || !s.Limits.Workflow.RequireCriterionEvidence || len(s.Plan.AcceptanceCriteria) == 0 {
+	originOK := s.Task.OriginKind == "issue" && s.Task.Feedback == nil
+	if s.Task.OriginKind == "pull_request" && s.Task.Feedback != nil && s.Task.Feedback.ExecutionValid() && s.Task.OriginRevision == s.Task.SourceBaseSHA && s.Task.OriginNumber > 0 {
+		_, err := publicationBranchLease(s)
+		originOK = err == nil && s.Task.Feedback.TargetBranch != s.Task.BranchName
+	}
+	if r.Repository != deliveryRepository(s) || s.Task.InstallationID != r.Installation || s.Task.ExecutorProfile != r.Agent || !originOK || s.Task.Campaign != nil || !s.Limits.Workflow.Enabled || !s.Limits.Workflow.RequireCriterionEvidence || len(s.Plan.AcceptanceCriteria) == 0 {
 		return &orcaDeliveryFailure{fmt.Errorf("Orca route does not cover this installation, repository, task or plan")}
 	}
 	return nil

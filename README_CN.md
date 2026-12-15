@@ -85,6 +85,8 @@ flowchart LR
 
 [Orca 多节点运维手册](docs/runbooks/orca-fleet.md) 说明 Issue 影子准入、漏投补偿、节点选机、并发和预算管理、排空及故障恢复。
 
+[Orca 跨仓协作手册](docs/runbooks/orca-collaboration.md) 说明父单规划、子单分流、业务问答、Draft 返工、跨仓验收和员工接管。
+
 通过 [Agent 会话与节点运维手册](docs/runbooks/agent-sessions.md) 配置 Orca 会话跟踪、Codex 多 Thread 分析与跨节点恢复。管理员可在 GitHub、GitLab Issue 或控制台追问、答复与接管。按仓库启用共享补丁生成后，每项任务仍使用独立工作区和验证容器。
 
 ```mermaid

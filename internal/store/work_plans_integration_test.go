@@ -352,6 +352,17 @@ func testWorkPlanCoordinatesNativeIssues(t *testing.T, orcaRun string) {
 	if err = s.ClaimAgentTaskAdapterStart(ctx, second.ID, startJob); err != nil {
 		t.Fatalf("identical, freshly verified head did not open the start gate: %v", err)
 	}
+	pulse := domain.AgentTaskAdapterEvent{AttemptID: second.ID, AdapterJobID: startJob, DeliveryID: "upstream-current", Kind: "heartbeat"}
+	if _, _, err = s.RecordAgentTaskAdapterEvent(ctx, pulse, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	exec(`UPDATE agent_task_acceptances SET provider_head_sha=$2 WHERE task_id=$1`, root.ID, strings.Repeat("0", 40))
+	for _, key := range []string{"upstream-current", "pre-push"} {
+		pulse.DeliveryID = key
+		if _, _, err = s.RecordAgentTaskAdapterEvent(ctx, pulse, time.Minute); !errors.Is(err, ErrAgentTaskClaimLost) {
+			t.Fatal("changed upstream still permitted downstream lease", err)
+		}
+	}
 }
 
 func TestWorkPlanHumanRoutingPersistsAndReplayCannotAdmit(t *testing.T) {
@@ -436,6 +447,40 @@ func TestWorkPlanHumanRoutingPersistsAndReplayCannotAdmit(t *testing.T) {
 		t.Fatalf("human replay scheduled: %d %v", queued, err)
 	}
 
+	review := domain.InboundEvent{Provider: "github", APIBaseURL: "https://api.github.com", InstallationExternalID: "fixture", Repository: "team/repo", ReviewNumber: 72, CloneURL: "https://github.com/team/repo.git", HeadRef: "employee/change", HeadSHA: strings.Repeat("b", 40), BaseRef: "main", BaseSHA: strings.Repeat("a", 40), DeliveryID: uuid.NewString(), EventName: "agent_delivery", Payload: json.RawMessage(`{}`), ReceivedAt: time.Now(), TriggerKind: "manual", ActorKind: "system", ActorSubject: "operator", IsDraft: true}
+	job, _, err := s.Enqueue(ctx, review)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt := domain.HumanReceipt{RequestID: uuid.New(), PlanSHA: plan.PlanSHA, Number: 72, HeadSHA: review.HeadSHA, Evidence: []string{"Checked exported headers in the approved fixture"}}
+	submit := func() error {
+		return s.RecordHumanDelivery(ctx, "operator", "human-route", plan.ID, got.Items[0].ID, receipt)
+	}
+	if !errors.Is(submit(), ErrConflict) {
+		t.Fatal("accepted unreviewed delivery")
+	}
+	exec(`UPDATE review_runs SET state='completed',finished_at=now() WHERE legacy_job_id=$1`, job.ID)
+	exec(`UPDATE review_jobs SET state='succeeded' WHERE id=$1`, job.ID)
+	exec(`INSERT INTO review_merge_gate_decisions(run_id,enabled,threshold,conclusion,blocking_findings,finding_count,configuration_content_sha256,origin_scope_kind,origin_revision,evaluation_version) SELECT id,true,'high','success',0,0,$2,'default',0,'fixture' FROM review_runs WHERE legacy_job_id=$1`, job.ID, strings.Repeat("f", 64))
+	if err = submit(); err != nil {
+		t.Fatal(err)
+	}
+	if err = submit(); err != nil {
+		t.Fatal("receipt replay", err)
+	}
+	current, err := s.GetWorkPlan(ctx, "operator", "human-route", plan.ID)
+	if err != nil || current.Items[0].HumanDelivery == nil || !current.Items[0].HumanDelivery.Current || current.Items[0].HumanDelivery.URL != "https://github.com/team/repo/pull/72" || current.Items[1].DependenciesReady {
+		t.Fatal("human evidence not scoped", err)
+	}
+	review.HeadSHA = strings.Repeat("c", 40)
+	review.DeliveryID = uuid.NewString()
+	if _, _, err = s.Enqueue(ctx, review); err != nil {
+		t.Fatal(err)
+	}
+	current, err = s.GetWorkPlan(ctx, "operator", "human-route", plan.ID)
+	if err != nil || current.Items[0].HumanDelivery == nil || current.Items[0].HumanDelivery.Current {
+		t.Fatal("stale receipt", err)
+	}
 	// Removing coding policy must still allow an employee-only plan to publish
 	// an assigned Issue on the verified repository.
 	exec(`DELETE FROM agent_task_policies WHERE tenant_id=$1`, tenant)

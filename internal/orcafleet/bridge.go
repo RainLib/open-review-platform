@@ -144,11 +144,11 @@ func (c *Client) advance(ctx context.Context, q *Queue, mount, dir string) error
 	if !q.enabled() {
 		return nil
 	}
-	// A reference links the native worktree back to the original Issue.
+	// A reference links the native worktree to the Issue or original Draft.
 	// It is added only after the immutable placement has been observed.
 	if !exists(dir, "issue-linked.json") {
 		var result struct{}
-		if err := c.call(ctx, "", []string{"reference", "add", q.route.issue(t.Number), "--worktree", "id:" + s.Workspace, "--environment", q.route.Environment, "--json"}, &result); err != nil {
+		if err := c.call(ctx, "", []string{"reference", "add", q.route.reference(t), "--worktree", "id:" + s.Workspace, "--environment", q.route.Environment, "--json"}, &result); err != nil {
 			return fmt.Errorf("Orca Issue reference unavailable")
 		}
 		if err := publish(dir, "issue-linked.json", s.Dispatch); err != nil {
@@ -163,6 +163,9 @@ func (c *Client) advance(ctx context.Context, q *Queue, mount, dir string) error
 	}
 	if s.State == "lost" || s.Outcome == "lost" {
 		return fmt.Errorf("Orca worker unavailable")
+	}
+	if waiting, e := c.coordinate(ctx, q, dir, t, s); waiting || e != nil {
+		return e
 	}
 	if s.DispatchState != "completed" || s.State != "succeeded" || s.Outcome != "succeeded" || s.HumanWait != nil && *s.HumanWait {
 		return nil

@@ -159,6 +159,9 @@ func checkGroup(ctx context.Context, route Route, src IntakeSource, token string
 	if group.Parent.InstallationID != src.InstallationID || group.Parent.Repository != src.Repository || len(group.Members) == 0 {
 		return errors.New("aggregate repository is not registered")
 	}
+	if group.PlannerLabel != "" && group.PlannerLabel != src.PlannerLabel {
+		return errors.New("planner label differs from registered aggregate group")
+	}
 	members := map[Repository]bool{}
 	for _, m := range group.Members {
 		members[Repository{m.InstallationID, m.Repository}] = true

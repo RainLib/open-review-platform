@@ -20,6 +20,7 @@ import (
 
 	"github.com/RainLib/open-review-platform/internal/domain"
 	"github.com/RainLib/open-review-platform/internal/httpguard"
+	"github.com/RainLib/open-review-platform/internal/orcafleet"
 	"github.com/google/uuid"
 )
 
@@ -689,6 +690,12 @@ func (service *Service) cancel(writer http.ResponseWriter, request *http.Request
 
 func (service *Service) run(ctx context.Context, job *serviceJob) {
 	defer service.active.Done()
+	ctx = orcafleet.WithQuestionHandler(ctx, func(parent context.Context, r orcafleet.Receipt, q domain.OrcaQuestion) (*domain.OrcaAnswer, error) {
+		event := domain.AgentTaskAdapterEvent{AttemptID: parseAdapterUUID(job.submission.AttemptID), AdapterJobID: job.id, DeliveryID: "question:" + uuid.NewString(), Kind: "heartbeat", Orca: &domain.OrcaDispatch{Node: r.Node, Run: r.Run, Task: r.Task, Dispatch: r.Dispatch}, Question: &q}
+		var answer *domain.OrcaAnswer
+		err := service.callbackWithAnswer(parent, job, event, &answer)
+		return answer, err
+	})
 	heartbeatDone := make(chan struct{})
 	go service.heartbeats(ctx, job, heartbeatDone)
 	ctx = context.WithValue(ctx, publicationLeaseGuardKey{}, publicationLeaseGuard(func(checkCtx context.Context, checkpoint string) error {
@@ -966,6 +973,10 @@ func (service *Service) heartbeats(ctx context.Context, job *serviceJob, done <-
 }
 
 func (service *Service) callback(parent context.Context, job *serviceJob, event domain.AgentTaskAdapterEvent) error {
+	return service.callbackWithAnswer(parent, job, event, nil)
+}
+
+func (service *Service) callbackWithAnswer(parent context.Context, job *serviceJob, event domain.AgentTaskAdapterEvent, answer **domain.OrcaAnswer) error {
 	if event.AttemptID == uuid.Nil || !event.Valid() {
 		return fmt.Errorf("adapter callback event is invalid")
 	}
@@ -990,6 +1001,15 @@ func (service *Service) callback(parent context.Context, job *serviceJob, event 
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return callbackStatusError{StatusCode: response.StatusCode, Status: response.Status}
+	}
+	if answer != nil {
+		var ack struct {
+			Attempt domain.AgentTaskAttempt `json:"attempt"`
+		}
+		if json.NewDecoder(io.LimitReader(response.Body, 65536)).Decode(&ack) != nil || ack.Attempt.ID != event.AttemptID || ack.Attempt.AdapterJobID != job.id || ack.Attempt.State != "running" {
+			return errors.New("question lease not confirmed")
+		}
+		*answer = ack.Attempt.Answer
 	}
 	return nil
 }

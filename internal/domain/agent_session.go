@@ -33,6 +33,7 @@ type AgentTurn struct {
 	FinishedAt  *time.Time `json:"finished_at,omitempty"`
 }
 type SessionAction struct {
+	HandoffID  uuid.UUID `json:"handoff_id"`
 	QuestionID uuid.UUID `json:"question_id"`
 	Text       string    `json:"text"`
 	Revision   int       `json:"revision"`
@@ -65,4 +66,26 @@ type AgentHandoff struct {
 	Actor    string    `json:"actor"`
 	Previous string    `json:"previous_state"`
 	Created  time.Time `json:"created_at"`
+}
+
+// The provider sees only the opaque question id. Native mailbox handles never
+// leave the bridge, and the answer is returned only on a live signed poll.
+type OrcaQuestion struct {
+	ID      uuid.UUID `json:"id"`
+	Text    string    `json:"question"`
+	State   string    `json:"state"`
+	Expires time.Time `json:"expires_at"`
+}
+type OrcaAnswer struct {
+	ID   uuid.UUID `json:"question_id"`
+	Text string    `json:"answer"`
+}
+
+type HandoffRequest struct {
+	ID           uuid.UUID `json:"id"`
+	Actor        string    `json:"requester"`
+	State        string    `json:"state"`
+	Decision     string    `json:"decided_by,omitempty"`
+	Confirmation string    `json:"confirmed_by,omitempty"`
+	Evidence     string    `json:"reconciliation,omitempty"`
 }

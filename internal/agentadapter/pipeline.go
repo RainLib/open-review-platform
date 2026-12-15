@@ -1325,7 +1325,7 @@ func (pipeline Pipeline) createDraftPullRequest(ctx context.Context, submission 
 			return existing, nil
 		}
 	}
-	if pipeline.OrcaDelivery != nil && err == nil {
+	if pipeline.OrcaDelivery != nil && err == nil && listEndpoint != "" {
 		confirmed, found, lookupErr := pipeline.findDraftPullRequest(ctx, client, listEndpoint, token, submission, headSHA)
 		if lookupErr != nil || !found || confirmed != draft {
 			return draftChange{}, fmt.Errorf("Orca publication not confirmed by unique Draft readback")

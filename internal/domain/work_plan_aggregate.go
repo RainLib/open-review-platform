@@ -158,6 +158,7 @@ type WorkPlanRepoRoute struct {
 	Repository     string    `json:"repository"`
 }
 type WorkPlanAggregateGroup struct {
-	Parent  WorkPlanRepoRoute   `json:"parent"`
-	Members []WorkPlanRepoRoute `json:"members"`
+	PlannerLabel string              `json:"planner_label,omitempty"`
+	Parent       WorkPlanRepoRoute   `json:"parent"`
+	Members      []WorkPlanRepoRoute `json:"members"`
 }

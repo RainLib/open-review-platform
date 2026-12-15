@@ -2,6 +2,8 @@
 
 适用范围是一个受信交付主机管理同一安装、同一仓库的多台独立 Orca 执行服务器。不同仓库、租户或发布身份各自部署。编码由 Orca 的服务协调者和原生 Worker 管理。平台掌握计划、审批、租约、独立验证和唯一发布权。员工在桌面查看自己的任务，无需为云任务保持在线。
 
+聚合仓、跨仓依赖、问答和接管按 [Orca 跨仓协作手册](orca-collaboration.md) 配置。
+
 ```mermaid
 flowchart TB
   GH[GitHub 或 GitLab Issue] -->|验签| W[Webhook]

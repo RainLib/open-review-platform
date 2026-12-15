@@ -49,7 +49,7 @@ func TestParentIssueWorkPlanDispatchesRepositoriesIndependently(t *testing.T) {
 	if _, err = s.SaveWorkPlanAggregateGroup(ctx, "owner", slug, registered); err != nil {
 		t.Fatal(err)
 	}
-	if g, err := s.GetWorkPlanAggregateGroup(ctx, "planner", slug, registered.Parent); err != nil || len(g.Members) != 2 {
+	if g, err := s.GetWorkPlanAggregateGroup(ctx, "planner", slug, registered.Parent); err != nil || g.PlannerLabel != "openreview:plan" || len(g.Members) != 2 {
 		t.Fatalf("planner couldn't fetch verified registered routes: %+v %v", g, err)
 	}
 	const criterion = "The repository example uses the agreed value"

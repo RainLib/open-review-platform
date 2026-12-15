@@ -399,3 +399,48 @@ func TestSessionFailover(t *testing.T) {
 		t.Fatal(d.Sessions)
 	}
 }
+
+func TestSessionEmployeeTakeover(t *testing.T) {
+	ctx := t.Context()
+	s, slug, task, _, _, exec, must := sessionFixture(t)
+	in := domain.SessionAction{Action: "request_takeover", Revision: task.Revision, RequestID: uuid.New()}
+	act := func(actor string) error { _, err := s.ManageAgentSession(ctx, actor, slug, task.ID, in); return err }
+	must(act("reviewer"))
+	must(act("reviewer"))
+	req, err := s.GetAgentTask(ctx, "owner", slug, task.ID)
+	must(err)
+	if req.HandoffRequest == nil || req.HandoffRequest.State != "requested" || req.Task.State != task.State {
+		t.Fatal("request changed writer")
+	}
+	in.HandoffID = in.RequestID
+	in.RequestID = uuid.New()
+	in.Action = "approve_takeover"
+	if !errors.Is(act("reviewer"), ErrForbidden) {
+		t.Fatal("reviewer approved own request")
+	}
+	exec(`UPDATE memberships SET active=false,deactivated_at=now(),deactivated_by='owner' WHERE tenant_id=$1 AND subject='reviewer'`, task.TenantID)
+	if !errors.Is(act("owner"), ErrConflict) {
+		t.Fatal("inactive employee")
+	}
+	exec(`UPDATE memberships SET active=true,deactivated_at=NULL,deactivated_by='' WHERE tenant_id=$1 AND subject='reviewer'`, task.TenantID)
+	must(act("owner"))
+	must(act("owner"))
+	req, err = s.GetAgentTask(ctx, "reviewer", slug, task.ID)
+	must(err)
+	if req.Handoff == nil || req.Handoff.Actor != "reviewer" || req.HandoffRequest.State != "reconciling" || req.Task.State != "cancelled" {
+		t.Fatal("automation not revoked")
+	}
+	in.Revision = req.Task.Revision
+	in.RequestID = uuid.New()
+	in.Action = "confirm_takeover"
+	if !errors.Is(act("owner"), ErrInvalidAgentTask) {
+		t.Fatal("missing checks accepted")
+	}
+	in.Text = "Worker stopped, no remote branch or draft, local recovery at approved base."
+	must(act("owner"))
+	req, err = s.GetAgentTask(ctx, "reviewer", slug, task.ID)
+	must(err)
+	if req.HandoffRequest.State != "ready" || req.HandoffRequest.Evidence != in.Text {
+		t.Fatal("missing handoff receipt")
+	}
+}

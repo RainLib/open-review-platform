@@ -136,6 +136,7 @@ type WorkPlanDetail struct {
 }
 
 type WorkPlanItem struct {
+	HumanDelivery       *HumanDelivery    `json:"human_delivery,omitempty"`
 	DecisionRevision    int               `json:"decision_revision"`
 	DecisionHandling    string            `json:"decision_handling,omitempty"`
 	DecisionReason      string            `json:"decision_reason,omitempty"`
@@ -359,3 +360,19 @@ func ValidWorkPlanPrerequisites(all []WorkPlanPrerequisite) bool {
 }
 
 var workPlanCommit = regexp.MustCompile("^[[:xdigit:]]{40}([[:xdigit:]]{24})?$")
+
+type HumanReceipt struct {
+	RequestID uuid.UUID `json:"request_id"`
+	Revision  int       `json:"revision"`
+	PlanSHA   string    `json:"plan_sha256"`
+	Number    int       `json:"number"`
+	HeadSHA   string    `json:"head_sha"`
+	Evidence  []string  `json:"evidence"`
+}
+type HumanDelivery struct {
+	HumanReceipt
+	Actor   string    `json:"actor"`
+	URL     string    `json:"url"`
+	RunID   uuid.UUID `json:"review_run_id"`
+	Current bool      `json:"current_review"`
+}

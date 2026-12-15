@@ -105,7 +105,20 @@ func (s *Server) workPlans(w http.ResponseWriter, r *http.Request) {
 				workPlanError(w, store.ErrNotFound)
 				return
 			}
-			if r.PathValue("action") == "decision" {
+			if r.PathValue("action") == "human-evidence" {
+				var input domain.HumanReceipt
+				if !decodeJSON(w, r, &input) {
+					return
+				}
+				recorder, ok := s.store.(interface {
+					RecordHumanDelivery(context.Context, string, string, uuid.UUID, uuid.UUID, domain.HumanReceipt) error
+				})
+				if !ok {
+					http.Error(w, "human receipts unavailable", http.StatusServiceUnavailable)
+					return
+				}
+				err = recorder.RecordHumanDelivery(ctx, actor, slug, id, itemID, input)
+			} else if r.PathValue("action") == "decision" {
 				var input domain.WorkPlanDecision
 				if !decodeJSON(w, r, &input) {
 					return

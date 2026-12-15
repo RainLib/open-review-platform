@@ -133,6 +133,8 @@ type AgentTaskPlan struct {
 }
 
 type AgentTaskDetail struct {
+	HandoffRequest    *HandoffRequest           `json:"handoff_request,omitempty"`
+	CanRequestHandoff bool                      `json:"can_request_handoff,omitempty"`
 	Handoff           *AgentHandoff             `json:"handoff,omitempty"`
 	Sessions          []AgentSession            `json:"sessions,omitempty"`
 	AnalysisAvailable bool                      `json:"analysis_available,omitempty"`
@@ -266,6 +268,8 @@ func (o OrcaDispatch) Valid() bool {
 }
 
 type AgentTaskAttempt struct {
+	Answer                    *OrcaAnswer   `json:"orca_answer,omitempty"`
+	Question                  *OrcaQuestion `json:"orca_question,omitempty"`
 	Orca                      *OrcaDispatch `json:"orca,omitempty"`
 	ID                        uuid.UUID     `json:"id"`
 	TaskID                    uuid.UUID     `json:"task_id"`
@@ -468,6 +472,7 @@ func (snapshot AgentTaskSourceSnapshot) Valid() bool {
 // delivery ID is still persisted because a valid HMAC can be retried or
 // duplicated by a transport; terminal state changes must remain idempotent.
 type AgentTaskAdapterEvent struct {
+	Question                  *OrcaQuestion          `json:"orca_question,omitempty"`
 	Orca                      *OrcaDispatch          `json:"orca,omitempty"`
 	AggregateProof            *AgentAggregateProof   `json:"aggregate_proof,omitempty"`
 	VerificationCriteria      []AgentCriterionResult `json:"verification_criteria,omitempty"`
@@ -490,6 +495,9 @@ type AgentTaskAdapterEvent struct {
 }
 
 func (event AgentTaskAdapterEvent) Valid() bool {
+	if q := event.Question; q != nil && (event.Orca == nil || q.ID == uuid.Nil || q.Expires.IsZero() || q.State != "open" && q.State != "sent" && q.State != "resumed" || strings.TrimSpace(q.Text) == "" || len(q.Text) > 1800 || strings.ContainsRune(q.Text, 0)) {
+		return false
+	}
 	if event.Orca != nil && (event.Kind != "heartbeat" || !event.Orca.Valid()) {
 		return false
 	}

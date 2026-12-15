@@ -1588,6 +1588,7 @@ export type AgentTaskPlanSections = {
 };
 
 export type AgentTaskAttempt = {
+  orca_question?: { id: string; question: string; expires_at: string; state: string };
   orca?: { node?: string; run_id: string; task_id: string; dispatch_id: string };
   id: string;
   task_id: string;
@@ -1663,6 +1664,8 @@ export type AgentSession = {
 };
 
 export type AgentTaskDetail = {
+  can_request_handoff?: boolean;
+  handoff_request?: { id: string; requester: string; state: string; decided_by?: string; confirmed_by?: string; reconciliation?: string };
   handoff?: { actor: string; previous_state: string; created_at: string };
   sessions?: AgentSession[];
   analysis_available?: boolean;

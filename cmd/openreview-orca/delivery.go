@@ -20,6 +20,7 @@ func runDelivery(ctx context.Context, args []string) error {
 	action := args[0]
 	flags := flag.NewFlagSet(action, flag.ContinueOnError)
 	html := flags.Bool("html", false, "render private node snapshot as HTML")
+	questions := flags.Bool("questions", false, "relay marked Orca business questions")
 	node := flags.String("node", "", "fleet node name")
 	metrics := flags.String("file", "", "fresh resource sample JSON")
 	route := flags.String("route", os.Getenv("AGENT_ADAPTER_ORCA_ROUTE"), "absolute route file")
@@ -88,6 +89,7 @@ func runDelivery(ctx context.Context, args []string) error {
 		fmt.Println("Orca Run and repository confirmed")
 		return nil
 	case "serve":
+		c.Questions = *questions
 		return c.Serve(ctx, q, *mount)
 	case "status", "recover":
 		id, err := uuid.Parse(*attempt)

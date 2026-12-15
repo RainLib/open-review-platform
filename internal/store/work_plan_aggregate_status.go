@@ -113,8 +113,8 @@ func aggregateStatusBody(ctx context.Context, tx pgx.Tx, id uuid.UUID) (string, 
 	fmt.Fprintf(body, "### Aggregate work plan\n\nPlan `%s`\n\n", id)
 	rows, err := tx.Query(ctx, `SELECT i.item_key,i.provider,i.api_base_url,i.repository,COALESCE(i.issue_number,0),
 		i.issue_state,i.error_code,COALESCE(latest.state,''),COALESCE(draft.pull_request_url,''),COALESCE(draft.head_sha,''),
-		work_plan_item_accepted(i.id),COALESCE(a.state,'')
-		FROM work_plan_items i LEFT JOIN agent_tasks root ON root.id=i.agent_task_id
+		work_plan_item_accepted(i.id),COALESCE(a.state,''),COALESCE(h.request_url,''),COALESCE(h.receipt->>'head_sha',''),COALESCE(h.current_review,false), COALESCE(NULLIF(i.decision_handling,''),i.node->>'handling','')
+		FROM work_plan_items i LEFT JOIN work_plan_human_current h ON h.item_id=i.id LEFT JOIN agent_tasks root ON root.id=i.agent_task_id
 		LEFT JOIN LATERAL (SELECT id,state FROM agent_tasks WHERE tenant_id=root.tenant_id AND execution_branch=root.execution_branch
 			ORDER BY created_at DESC,id DESC LIMIT 1) latest ON TRUE
 		LEFT JOIN LATERAL (SELECT att.pull_request_url,att.head_sha FROM agent_task_attempts att JOIN agent_tasks t ON t.id=att.task_id
@@ -131,9 +131,10 @@ func aggregateStatusBody(ctx context.Context, tx pgx.Tx, id uuid.UUID) (string, 
 	for rows.Next() {
 		var key, issueState, errorCode, taskState, draftURL, head, acceptance string
 		var child domain.WorkPlanAggregateSource
-		var accepted bool
+		var accepted, current bool
+		var link, manualSHA, handling string
 		if err = rows.Scan(&key, &child.Provider, &child.APIBaseURL, &child.Repository, &child.Number,
-			&issueState, &errorCode, &taskState, &draftURL, &head, &accepted, &acceptance); err != nil {
+			&issueState, &errorCode, &taskState, &draftURL, &head, &accepted, &acceptance, &link, &manualSHA, &current, &handling); err != nil {
 			return "", nil, err
 		}
 		fmt.Fprintf(body, "- `%s`", key)
@@ -145,6 +146,19 @@ func aggregateStatusBody(ctx context.Context, tx pgx.Tx, id uuid.UUID) (string, 
 			fmt.Fprintf(body, " · Issue %s", safeAgentTaskCommentText(issueState))
 		}
 		switch {
+		case handling == "human" && link != "" && validAgentHeadSHA(manualSHA):
+			fmt.Fprintf(body, " · [Human PR/MR](%s) at `%s`", link, manualSHA)
+			if current {
+				body.WriteString(" · Manual evidence recorded")
+			} else {
+				body.WriteString(" · Manual evidence needs refresh")
+			}
+		case handling == "human" && errorCode == "":
+			body.WriteString(" · Waiting for human delivery evidence")
+		case handling == "returned":
+			body.WriteString(" · Returned for clarification")
+		case handling == "triage":
+			body.WriteString(" · Waiting for routing")
 		case accepted:
 			body.WriteString(" · Accepted")
 		case acceptance == "accepted":

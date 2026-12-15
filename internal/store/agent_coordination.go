@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/RainLib/open-review-platform/internal/domain"
@@ -18,6 +19,9 @@ func coordinateTx(ctx context.Context, tx pgx.Tx, actor string, task uuid.UUID, 
 	var out domain.SessionReceipt
 	if in.RequestID == uuid.Nil {
 		return out, ErrInvalidAgentTask
+	}
+	if in.Action == "answer" && in.SessionID == uuid.Nil {
+		return answerOrcaTx(ctx, tx, actor, task, in)
 	}
 	if in.Action == "takeover" {
 		t, err := scanAgentTask(tx.QueryRow(ctx, `SELECT `+agentTaskColumns+` FROM agent_tasks WHERE id=$1 FOR UPDATE`, task))
@@ -133,6 +137,9 @@ func recordAnalysisTx(ctx context.Context, tx pgx.Tx, task, turn uuid.UUID, stat
 }
 
 func sessionNotice(ctx context.Context, tx pgx.Tx, task, id uuid.UUID, kind, body string) error {
+	if os.Getenv("OPEN_REVIEW_AGENT_BOT_DISABLED") == "true" {
+		return nil
+	}
 	var issue bool
 	if err := tx.QueryRow(ctx, `SELECT origin_kind='issue' FROM agent_tasks WHERE id=$1`, task).Scan(&issue); err != nil {
 		return err

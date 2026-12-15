@@ -141,6 +141,7 @@ services:
       # adapter callbacks; it is never present in Console or provider workers.
       AGENT_TASK_ADAPTER_SECRET: ${AGENT_TASK_ADAPTER_SECRET:-}
       AGENT_TASK_LEASE_DURATION: ${AGENT_TASK_LEASE_DURATION:-2m}
+      OPEN_REVIEW_AGENT_BOT_DISABLED: ${OPEN_REVIEW_AGENT_BOT_DISABLED:-false}
       AGENT_GITHUB_PUBLIC_BASE_URL: ${AGENT_GITHUB_PUBLIC_BASE_URL:-}
       AGENT_GITLAB_PUBLIC_BASE_URL: ${AGENT_GITLAB_PUBLIC_BASE_URL:-}
     depends_on:
@@ -303,6 +304,7 @@ services:
       OPEN_REVIEW_BUILD_VERSION: ${OPEN_REVIEW_BUILD_VERSION:-development}
       AGENT_TASK_RUNNER_ID: ${AGENT_TASK_RUNNER_ID:-agent-task-runner-1}
       AGENT_TASK_LEASE_DURATION: ${AGENT_TASK_LEASE_DURATION:-2m}
+      OPEN_REVIEW_AGENT_BOT_DISABLED: ${OPEN_REVIEW_AGENT_BOT_DISABLED:-false}
       AGENT_TASK_REAPER_INTERVAL: ${AGENT_TASK_REAPER_INTERVAL:-15s}
       # Do not point this at a host CLI. The adapter must be an isolated
       # workload which accepts the signed immutable plan and callbacks.

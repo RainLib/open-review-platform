@@ -101,6 +101,9 @@ func (s *PostgresStore) DecideWorkPlanItem(ctx context.Context, actor, slug stri
 			return err
 		}
 	}
+	if err = queueWorkPlanAggregateStatus(ctx, tx, planID, "routing:"+in.RequestID.String()); err != nil {
+		return err
+	}
 	if err = auditWorkPlan(ctx, tx, tenant, actor, planID, "triage_decision", itemID.String()); err != nil {
 		return err
 	}
@@ -391,8 +394,9 @@ func (s *PostgresStore) GetWorkPlan(ctx context.Context, actor, slug string, pla
 		CASE WHEN a.state='accepted' AND NOT work_plan_item_accepted(i.id) THEN 'stale_acceptance' ELSE COALESCE(a.state,'') END,work_plan_item_ready(i.id),
 		ARRAY(SELECT prerequisite.item_key FROM work_plan_edges e JOIN work_plan_items prerequisite ON prerequisite.id=e.prerequisite_id
 			WHERE e.plan_id=i.plan_id AND e.item_id=i.id AND NOT work_plan_item_accepted(e.prerequisite_id) ORDER BY prerequisite.position),
-		i.error_code,i.decision_revision,i.decision_handling,i.decision_reason,i.decision_actor,i.decision_assignee_id,i.confirmed_assignee_id
-		FROM work_plan_items i LEFT JOIN agent_tasks root ON root.id=i.agent_task_id
+		i.error_code,i.decision_revision,i.decision_handling,i.decision_reason,i.decision_actor,i.decision_assignee_id,i.confirmed_assignee_id,
+ h.receipt || jsonb_build_object('url',h.request_url,'review_run_id',h.review_run_id,'actor',h.actor,'current_review',h.current_review)
+ FROM work_plan_items i LEFT JOIN work_plan_human_current h ON h.item_id=i.id LEFT JOIN agent_tasks root ON root.id=i.agent_task_id
 		LEFT JOIN LATERAL (SELECT t.id,t.state FROM agent_tasks t WHERE t.tenant_id=root.tenant_id AND t.execution_branch=root.execution_branch
 			ORDER BY t.created_at DESC,t.id DESC LIMIT 1) latest ON TRUE
 		LEFT JOIN LATERAL (SELECT att.pull_request_url,att.head_sha FROM agent_task_attempts att JOIN agent_tasks t ON t.id=att.task_id
@@ -407,7 +411,7 @@ func (s *PostgresStore) GetWorkPlan(ctx context.Context, actor, slug string, pla
 	d.Items = []domain.WorkPlanItem{}
 	for rows.Next() {
 		var i domain.WorkPlanItem
-		if err = rows.Scan(&i.ID, &i.Node, &i.Provider, &i.APIBaseURL, &i.IssueState, &i.IssueNumber, &i.IssueURL, &i.AgentTaskID, &i.AgentTaskState, &i.DraftURL, &i.DraftHeadSHA, &i.AcceptanceState, &i.DependenciesReady, &i.BlockedBy, &i.ErrorCode, &i.DecisionRevision, &i.DecisionHandling, &i.DecisionReason, &i.DecisionActor, &i.DecisionAssigneeID, &i.ConfirmedAssigneeID); err != nil {
+		if err = rows.Scan(&i.ID, &i.Node, &i.Provider, &i.APIBaseURL, &i.IssueState, &i.IssueNumber, &i.IssueURL, &i.AgentTaskID, &i.AgentTaskState, &i.DraftURL, &i.DraftHeadSHA, &i.AcceptanceState, &i.DependenciesReady, &i.BlockedBy, &i.ErrorCode, &i.DecisionRevision, &i.DecisionHandling, &i.DecisionReason, &i.DecisionActor, &i.DecisionAssigneeID, &i.ConfirmedAssigneeID, &i.HumanDelivery); err != nil {
 			return d, err
 		}
 		d.Items = append(d.Items, i)

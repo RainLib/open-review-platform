@@ -85,6 +85,8 @@ In [Orca-managed delivery](docs/runbooks/orca-delivery.md), Orca owns the Run, T
 
 See the [Orca fleet runbook](docs/runbooks/orca-fleet.md) for shadow admission, Issue reconciliation, placement, quotas, draining and recovery.
 
+See the [Orca collaboration runbook](docs/runbooks/orca-collaboration.md) for aggregate planning, human assignment, business questions, Draft revisions, cross-repository evidence and handoffs.
+
 The [session runbook](docs/runbooks/agent-sessions.md) covers Orca tracking, concurrent Codex threads, and read-only failover. Admins can ask questions, reply, and take over tasks from GitHub or GitLab Issues and Agent Work. Optional shared patch generation keeps a separate checkout and verifier for each task.
 
 ```mermaid

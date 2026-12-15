@@ -817,6 +817,8 @@ function TaskInspector({
     conversation?.id,
     conversation?.turns?.[0]?.id,
     conversation?.question?.id,
+    detail.attempts?.[0]?.orca_question?.id,
+    detail.handoff_request?.id,
   ].join("/");
   const admissionBlocked =
     classification !== undefined && classification.decision !== "requires_human";
@@ -1841,12 +1843,17 @@ function TaskSessions({detail, org, disabled, onChanged}: {
   const pending = sessions.some(s => s.turns?.some(turn => ["queued", "running", "stopping"].includes(turn.state)));
   const [message, setMessage] = useState("");
   const [taking, setTaking] = useState(false);
+  const [inspection, setInspection] = useState("");
+  const handoff = detail.handoff_request;
   const current = sessions.find(s => s.controller === "codex" && s.plan_id === plan?.id);
-  const question = current?.question;
+  const native = detail.attempts?.[0]?.orca_question;
+  const openNative = native?.state === "open";
+  const question = openNative ? native : current?.question;
+  const zh = language === "zh-CN";
   const takeover = detail.manage_sessions && ["received","awaiting_approval","execution_queued","executing","needs_attention"].includes(detail.task.state);
-  if (!sessions.length && !detail.analysis_available && !takeover && !detail.handoff) return null;
+  if (!sessions.length && !detail.analysis_available && !takeover && !detail.handoff && !native && !detail.can_request_handoff && !handoff) return null;
   const button = "luminous-focus rounded-lg border border-[var(--ls-line-strong)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--ls-surface-muted)] disabled:opacity-50";
-  async function update(action: "analysis" | "verification" | "interrupt" | "detach" | "takeover" | "answer" | "followup", session_id?: string, turn_id?: string) {
+  async function update(action: "request_takeover" | "approve_takeover" | "decline_takeover" | "confirm_takeover" | "analysis" | "verification" | "interrupt" | "detach" | "takeover" | "answer" | "followup", session_id?: string, turn_id?: string) {
     setBusy(true);
     setError(false);
     try {
@@ -1854,8 +1861,8 @@ function TaskSessions({detail, org, disabled, onChanged}: {
         `/api/tenants/${encodeURIComponent(org)}/agent-tasks/${encodeURIComponent(detail.task.id)}/sessions`,
         { method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({action, request_id: crypto.randomUUID(), plan_id: plan?.id, session_id, turn_id,
-            revision: detail.task.revision, question_id: action === "answer" ? question?.id : undefined,
-            text: action === "answer" || action === "followup" ? message.trim() : undefined}) },
+            revision: detail.task.revision, handoff_id: handoff?.id, question_id: action === "answer" ? question?.id : undefined,
+            text: action === "confirm_takeover" ? inspection.trim() : action === "answer" || action === "followup" ? message.trim() : undefined}) },
       );
       if (!response.ok) setError(true);
       else {
@@ -1879,6 +1886,28 @@ function TaskSessions({detail, org, disabled, onChanged}: {
       </div>
       {detail.analysis_available && <p className="text-xs leading-5 text-[var(--ls-text-secondary)]">{t("The analysis uses the pending plan and its evidence. It cannot approve a plan or change code.")}</p>}
       {error && <p role="alert" className="text-[var(--ls-warning-text)]">{t("Could not update the session. Refresh and check the plan and node.")}</p>}
+      {detail.can_request_handoff && (!handoff || handoff.state === "declined") && (
+        <button className={button} type="button" disabled={busy || disabled} onClick={() => update("request_takeover")}>{zh ? "申请人工接管" : "Request takeover"}</button>
+      )}
+      {handoff && <section className="space-y-2 rounded-lg border border-[var(--ls-line)] p-3">
+        <strong>{handoff.requester} · {({
+          requested: zh ? "等待管理员审批，自动化仍在运行" : "Pending approval. Automation remains enabled.",
+          declined: zh ? "接管申请已被拒绝" : "Takeover declined",
+          reconciling: zh ? "已撤权，等待核对在途写入" : "Automation revoked. Check in-flight writes before editing.",
+          ready: zh ? "管理员已确认交接" : "Handoff confirmed by administrator",
+        } as Record<string, string>)[handoff.state]}</strong>
+        {handoff.reconciliation && <p className="break-words">{handoff.confirmed_by} · {handoff.reconciliation}</p>}
+        {detail.manage_sessions && handoff.state === "requested" && <div className="flex flex-wrap gap-2">
+          <button type="button" className={button} disabled={busy || disabled} onClick={() => update("approve_takeover")}>{zh ? "批准接管并撤销自动任务" : "Approve handoff and revoke automation"}</button>
+          <button type="button" className={button} disabled={busy || disabled} onClick={() => update("decline_takeover")}>{zh ? "拒绝接管" : "Decline takeover"}</button>
+        </div>}
+        {detail.manage_sessions && handoff.state === "reconciling" && <form className="space-y-2" onSubmit={event => {event.preventDefault(); void update("confirm_takeover");}}>
+          <label className="block">{zh ? "核对 Worker 停止状态、分支、Draft 和未完成项，记录可恢复的提交" : "Check the stopped Worker, branch, Draft and outstanding work. Record the recovery commit."}
+            <textarea className="mt-1 block w-full rounded-lg border p-2" value={inspection} onChange={e => setInspection(e.target.value)} required minLength={8} maxLength={1800} />
+          </label>
+          <button className={button} disabled={busy || disabled || inspection.trim().length < 8 || new TextEncoder().encode(inspection).length > 1800}>{zh ? "确认交接检查已完成" : "Confirm handoff checks"}</button>
+        </form>}
+      </section>}
       {detail.handoff && (
         <div className="space-y-2 rounded-lg bg-[var(--ls-surface-muted)] p-3">
           <strong>{t("Taken over by {actor}", {actor: detail.handoff.actor})}</strong>
@@ -1887,13 +1916,24 @@ function TaskSessions({detail, org, disabled, onChanged}: {
           <p>{t("Check the branch and Draft for in-flight writes before editing.")}</p>
         </div>
       )}
+      {native && <div role="status" className="space-y-1 rounded-lg bg-[var(--ls-surface-muted)] p-3">
+        <strong>{t("Managed by Orca")} · {detail.attempts[0]?.orca?.dispatch_id}</strong>
+        <p>{({
+          open: zh ? "等待业务选择。工具授权和登录请回到原工作区。" : "Business decision pending. Use the original workspace for permissions and login.",
+          answered: zh ? "已记录答复，等待派送。" : "Answer saved. Delivery pending.",
+          sent: zh ? "答复已送达，等待确认执行进度。" : "Answer delivered. Waiting for progress.",
+          resumed: zh ? "已确认原任务继续执行。" : "Progress confirmed on the original task.",
+          expired: zh ? "问题已过期。" : "Question expired.",
+          revoked: zh ? "原授权已撤销。" : "Authorization revoked.",
+        } as Record<string, string>)[native.state]}</p>
+      </div>}
       {question && <div role="status" className="space-y-1 border-l-2 border-amber-500 pl-3">
         <strong>{t("Waiting for clarification")}</strong>
         <p className="break-words">{question.question}</p>
         <p className="text-xs">{t("Reply before {time}", {time: formatTime(question.expires_at, language)})}</p>
       </div>}
-      {current && detail.analysis_available && !pending && current.turns?.[0]?.state === "completed" && (
-        <form className="space-y-2" onSubmit={e => {e.preventDefault(); void update(question ? "answer" : "followup", current.id);}}>
+      {((openNative && detail.manage_sessions) || (current && detail.analysis_available && !pending && current.turns?.[0]?.state === "completed")) && (
+        <form className="space-y-2" onSubmit={e => {e.preventDefault(); void update(question ? "answer" : "followup", openNative ? undefined : current?.id);}}>
           <label className="block text-xs font-medium">{question ? t("Your answer") : t("Ask a follow-up")}
             <textarea value={message} onChange={e => setMessage(e.target.value)} maxLength={2000} required rows={2}
               className="mt-2 block w-full rounded-lg border border-[var(--ls-line-strong)] bg-[var(--ls-surface)] p-2 text-sm" />
@@ -1903,7 +1943,7 @@ function TaskSessions({detail, org, disabled, onChanged}: {
           </button>
         </form>
       )}
-      {takeover && <div className="border-t border-[var(--ls-line)] pt-3">
+      {takeover && handoff?.state !== "requested" && <div className="border-t border-[var(--ls-line)] pt-3">
         {!taking ? <button className={button} type="button" disabled={busy || disabled} onClick={() => setTaking(true)}>{t("Take over manually")}</button> :
           <div className="space-y-2">
             <p>{t("Taking over cancels this task and revokes automated execution. Check for any Draft already published.")}</p>

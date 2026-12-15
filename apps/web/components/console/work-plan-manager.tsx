@@ -28,6 +28,7 @@ type Item = {
   acceptance_state?: string; dependencies_ready: boolean; blocked_by: string[]; error_code?: string;
   decision_revision: number; decision_handling?: string; decision_reason?: string; decision_actor?: string;
   decision_assignee_id?: string; confirmed_assignee_id?: string;
+  human_delivery?: { number: number; head_sha: string; review_run_id: string; actor: string; evidence: string[]; url: string; current_review: boolean };
 };
 type Detail = Summary & {
   draft: { requirement: string; concurrency: number; orca_run_id?: string }; plan_sha256: string;
@@ -147,6 +148,21 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
   function show(next: Detail) {
     setDetail(next);
     setRaw(next.can_edit ? JSON.stringify(next.draft, null, 2) : undefined);
+  }
+
+  function recordHuman(event: FormEvent<HTMLFormElement>, item: Item) {
+    event.preventDefault();
+    if (!detail) return;
+    const fields = new FormData(event.currentTarget);
+    const receipt = {
+      request_id: crypto.randomUUID(), revision: item.decision_revision, plan_sha256: detail.plan_sha256,
+      number: Number(fields.get("number")), head_sha: String(fields.get("head")).trim(),
+      evidence: fields.getAll("evidence").map(value => String(value).trim()),
+    };
+    void perform(async () => {
+      await api(`${endpoint}/${detail.id}/items/${item.id}/human-evidence`, "POST", receipt);
+      await refresh();
+    });
   }
 
   function decide(item: Item, handling: "human" | "automation" | "returned") {
@@ -441,6 +457,26 @@ export function WorkPlanManager({ org, canDraft, installations, origin }: { org:
                     {detail.can_retry && !item.agent_task_id && item.error_code && <button className={button} disabled={busy} onClick={() => retry(item)}>{zh ? "重试此项" : "Retry this item"}</button>}
                   </div>
                   {item.error_code && <p className={`mt-2 ${secondary}`}>{issueError[item.error_code] ?? item.error_code}</p>}
+                  {item.human_delivery && <div className="space-y-2 rounded-xl border border-[var(--ls-line)] p-3">
+                    <a className={link} href={item.human_delivery.url} target="_blank" rel="noreferrer">PR/MR #{item.human_delivery.number} · {item.human_delivery.head_sha.slice(0, 12)} <ExternalLink className="size-3" /></a>
+                    <p className={secondary}>{item.human_delivery.current_review ? (zh ? "人工凭据已核对" : "Manual evidence recorded") : (zh ? "凭据已过期，需重新核对" : "Stale evidence. Verify again.")} · {item.human_delivery.actor}</p>
+                    <code className="block break-all text-xs">{item.human_delivery.review_run_id}</code>
+                    <ol className="list-decimal space-y-1 pl-5 text-sm">{item.human_delivery.evidence.map((text, index) => <li className="break-words" key={index}>{text}</li>)}</ol>
+                  </div>}
+                  {detail.can_retry && item.confirmed_assignee_id && item.dependencies_ready && !item.agent_task_id && !item.error_code && (item.node.handling === "human" || item.decision_handling === "human") && !item.human_delivery?.current_review && (
+                    <details className="rounded-xl border border-[var(--ls-line)] p-3 text-sm">
+                      <summary className="cursor-pointer font-medium">{zh ? "登记人工交付与验收证据" : "Record human delivery evidence"}</summary>
+                      <form key={item.decision_revision} className="mt-3 space-y-3" onSubmit={event => recordHuman(event, item)}>
+                        <p className={secondary}>{zh ? "先核对 PR/MR 与本单的关系。系统将检查当前提交的审查结果。人工记录不会自动解锁下游。" : "Verify the PR/MR belongs to this Issue. The latest review must pass for this commit. This receipt cannot unlock automation."}</p>
+                        <label className="block">PR/MR #<input className="block w-full rounded-lg border p-2" name="number" type="number" min={1} required /></label>
+                        <label className="block">Head SHA<input className="block w-full rounded-lg border p-2 font-mono" name="head" pattern="[0-9a-f]{40}([0-9a-f]{24})?" required /></label>
+                        {item.node.acceptance_criteria.map((criterion, index) => <label className="block" key={index}>{criterion}
+                          <textarea name="evidence" placeholder={zh ? "填写验证结果与证据位置" : "Check result and evidence location"} required maxLength={1800} className="block w-full rounded-lg border p-2" />
+                        </label>)}
+                        <button type="submit" className={button} disabled={busy}>{zh ? "核对并登记" : "Verify and record"}</button>
+                      </form>
+                    </details>
+                  )}
                   {item.decision_actor && <p className={secondary}>{[item.decision_actor, item.decision_reason].filter(Boolean).join(" · ")}</p>}
                   {detail.can_retry && item.node.handling === "triage" && item.issue_state === "published" && !item.agent_task_id && <div className="mt-3 space-y-2">
                     <label className={secondary}>{zh ? "员工平台数字 ID（当前实例）" : "Employee numeric ID on this provider instance"}<input className="mt-1 block w-full rounded-xl border p-2" inputMode="numeric" title={zh ? "指派后保留现有协作者" : "Existing collaborators keep their assignments"} value={assignees[item.id] ?? item.decision_assignee_id ?? item.node.assignee_id ?? ""} onChange={event => setAssignees({ ...assignees, [item.id]: event.target.value })} /></label>

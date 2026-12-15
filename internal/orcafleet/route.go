@@ -193,3 +193,15 @@ func (c *Client) Preflight(ctx context.Context, r Route) error {
 	}
 	return fmt.Errorf("Orca repository identity not confirmed")
 }
+
+func (r Route) reference(t Ticket) string {
+	link := r.issue(t.Number)
+	if t.Origin == "pull_request" {
+		segment := "/pull/"
+		if r.Provider == "gitlab" {
+			segment = "/merge_requests/"
+		}
+		return strings.TrimSuffix(link, fmt.Sprintf("/issues/%d", t.Number)) + segment + fmt.Sprint(t.Number)
+	}
+	return link
+}

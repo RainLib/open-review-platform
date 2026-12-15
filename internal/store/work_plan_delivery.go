@@ -89,7 +89,7 @@ func (s *PostgresStore) DeliverWorkPlanItem(ctx context.Context, id uuid.UUID, g
 		return nil
 	}
 	mark := func(code string) error {
-		_, err := tx.Exec(ctx, `UPDATE work_plan_items SET issue_state=CASE WHEN issue_number IS NULL THEN 'failed' ELSE 'published' END,error_code=$2,confirmed_assignee_id=CASE WHEN decision_handling='human' THEN '' ELSE confirmed_assignee_id END WHERE id=$1`, id, code)
+		_, err := tx.Exec(ctx, `UPDATE work_plan_items SET issue_state=CASE WHEN issue_number IS NULL THEN 'failed' ELSE 'published' END,error_code=$2,confirmed_assignee_id=CASE WHEN decision_handling='human' OR node->>'handling'='human' THEN '' ELSE confirmed_assignee_id END WHERE id=$1`, id, code)
 		if err != nil {
 			return err
 		}
@@ -169,11 +169,12 @@ func (s *PostgresStore) DeliverWorkPlanItem(ctx context.Context, id uuid.UUID, g
 		if assignmentPending {
 			return mark("provider_assignee_unconfirmed")
 		}
-		if assignExisting && assigneeID != 0 {
-			if _, err = tx.Exec(ctx, `UPDATE work_plan_items SET confirmed_assignee_id=$2 WHERE id=$1`, id, d.DecisionAssigneeID); err != nil {
+		if (assignExisting || d.Node.HumanHandled()) && assigneeID != 0 {
+			confirmed := strconv.FormatInt(assigneeID, 10)
+			if _, err = tx.Exec(ctx, `UPDATE work_plan_items SET confirmed_assignee_id=$2 WHERE id=$1`, id, confirmed); err != nil {
 				return err
 			}
-			if err = auditWorkPlan(ctx, tx, d.TenantID, d.Actor, d.PlanID, "assignee_confirmed", id.String()+":"+d.DecisionAssigneeID); err != nil {
+			if err = auditWorkPlan(ctx, tx, d.TenantID, d.Actor, d.PlanID, "assignee_confirmed", id.String()+":"+confirmed); err != nil {
 				return err
 			}
 		}

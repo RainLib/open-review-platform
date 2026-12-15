@@ -2822,6 +2822,17 @@ func TestGitHubIssueAgentControlCommandsRouteWithoutStartingAReview(t *testing.T
 			if testCase.command == "approve" && recording.agentTaskCommandNormalized != testCase.body {
 				t.Fatalf("approval digest lost in normalized command: %q", recording.agentTaskCommandNormalized)
 			}
+			t.Setenv("OPEN_REVIEW_AGENT_BOT_DISABLED", "true")
+			recording.agentTaskCommand = ""
+			request = httptest.NewRequest(http.MethodPost, "/v1/webhooks/github", bytes.NewReader(body))
+			request.Header.Set("X-GitHub-Event", "issue_comment")
+			request.Header.Set("X-GitHub-Delivery", "disabled-"+testCase.command)
+			request.Header.Set("X-Hub-Signature-256", githubSignature(secret, body))
+			response = httptest.NewRecorder()
+			mux.ServeHTTP(response, request)
+			if response.Code != http.StatusNoContent || recording.agentTaskCommand != "" {
+				t.Fatal("disabled Bot accepted command", response.Code)
+			}
 			if recording.interactionCalled {
 				t.Fatal("Issue agent control commands must not fabricate a pull-request review interaction")
 			}

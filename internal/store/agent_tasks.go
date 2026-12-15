@@ -364,8 +364,12 @@ func (s *PostgresStore) ProcessAutomaticAgentTask(ctx context.Context, event dom
 	if mode != "manual" || !enabled {
 		return domain.AgentTaskCommandOutcome{Reason: "automatic Agent admission is disabled"}, nil
 	}
-	admit := agentTaskLabelMatches(event, label) && event.Action != "close" && event.Action != "closed"
-	proceed, err := observeIssueTx(ctx, tx, installation, event, label, admit)
+	parent, err := plannerOwnsIssueTx(ctx, tx, installation, event.Repository, event.Labels)
+	if err != nil {
+		return domain.AgentTaskCommandOutcome{}, err
+	}
+	admit := !parent && agentTaskLabelMatches(event, label) && event.Action != "close" && event.Action != "closed"
+	proceed, err := observeIssueTx(ctx, tx, installation, event, label, admit, parent)
 	if err != nil {
 		return domain.AgentTaskCommandOutcome{}, err
 	}
@@ -655,6 +659,20 @@ func (s *PostgresStore) GetAgentTask(ctx context.Context, actor, tenantSlug stri
 		}
 		rows.Close()
 	}
+	if (role == "owner" || role == "admin") && len(detail.Attempts) > 0 {
+		// Only the current attempt can be answered. Never return submitted answers
+		// (they are delivered on the private adapter callback only).
+		a := &detail.Attempts[0]
+		if a.Orca != nil {
+			var q domain.OrcaQuestion
+			err := s.pool.QueryRow(ctx, `SELECT id,question,CASE WHEN expires_at<=now() AND state IN ('open','answered') THEN 'expired' ELSE state END,expires_at FROM agent_orca_questions WHERE attempt_id=$1 ORDER BY created_at DESC LIMIT 1`, a.ID).Scan(&q.ID, &q.Text, &q.State, &q.Expires)
+			if err == nil {
+				a.Question = &q
+			} else if !errors.Is(err, pgx.ErrNoRows) {
+				return domain.AgentTaskDetail{}, err
+			}
+		}
+	}
 	publicationRows, err := s.pool.Query(ctx, `
 		SELECT checkpoint.attempt_id,checkpoint.attempt_number,checkpoint.adapter_job_id,
 		       checkpoint.branch_name,checkpoint.head_sha,checkpoint.patch_sha256,
@@ -778,6 +796,9 @@ func (s *PostgresStore) GetAgentTask(ctx context.Context, actor, tenantSlug stri
 			detail.PlanPermissions.CreateBlockReason = "execution_budget_exhausted"
 			detail.PlanPermissions.ApproveBlockReason = "execution_budget_exhausted"
 		}
+	}
+	if err = s.loadHandoffRequest(ctx, &detail, actor, role); err != nil {
+		return domain.AgentTaskDetail{}, err
 	}
 	err = s.loadAgentSessions(ctx, &detail, role)
 	return detail, err
@@ -2128,6 +2149,15 @@ func (s *PostgresStore) RecordAgentTaskAdapterEvent(ctx context.Context, event d
 				(attempt.DeadlineAt != nil && attempt.DeadlineAt.Before(time.Now())) || attempt.AdapterJobID != event.AdapterJobID) {
 			return domain.AgentTaskAttempt{}, false, ErrAgentTaskClaimLost
 		}
+		if event.Kind == "heartbeat" || event.Kind == "publication_checkpoint" {
+			ready, checkErr := workPlanStartAllowedTx(ctx, tx, attempt.TaskID, attempt.ID)
+			if checkErr != nil {
+				return domain.AgentTaskAttempt{}, false, checkErr
+			}
+			if !ready {
+				return domain.AgentTaskAttempt{}, false, ErrAgentTaskClaimLost
+			}
+		}
 		if err = tx.Commit(ctx); err != nil {
 			return domain.AgentTaskAttempt{}, false, err
 		}
@@ -2145,6 +2175,16 @@ func (s *PostgresStore) RecordAgentTaskAdapterEvent(ctx context.Context, event d
 	}
 	if attempt.State != "running" || attempt.LockedUntil == nil || attempt.LockedUntil.Before(time.Now()) || (attempt.DeadlineAt != nil && attempt.DeadlineAt.Before(time.Now())) || attempt.AdapterJobID != event.AdapterJobID {
 		return domain.AgentTaskAttempt{}, false, ErrAgentTaskClaimLost
+	}
+	// A new upstream head must also fence an already running consumer.
+	if event.Kind == "heartbeat" || event.Kind == "publication_checkpoint" || event.Kind == "completed" {
+		ready, checkErr := workPlanStartAllowedTx(ctx, tx, attempt.TaskID, attempt.ID)
+		if checkErr != nil {
+			return domain.AgentTaskAttempt{}, false, checkErr
+		}
+		if !ready {
+			return domain.AgentTaskAttempt{}, false, ErrAgentTaskClaimLost
+		}
 	}
 	if event.Kind == "heartbeat" {
 		if o := event.Orca; o != nil {
@@ -2169,12 +2209,24 @@ func (s *PostgresStore) RecordAgentTaskAdapterEvent(ctx context.Context, event d
 		if err != nil {
 			return domain.AgentTaskAttempt{}, false, fmt.Errorf("renew adapter agent attempt lease: %w", err)
 		}
+		if event.Question != nil {
+			if err = syncOrcaQuestion(ctx, tx, &attempt, *event.Question); err != nil {
+				return domain.AgentTaskAttempt{}, false, err
+			}
+		}
 		if err = tx.Commit(ctx); err != nil {
 			return domain.AgentTaskAttempt{}, false, fmt.Errorf("commit agent adapter heartbeat: %w", err)
 		}
 		return attempt, false, nil
 	}
 	if event.Kind == "publication_checkpoint" || event.Kind == "completed" {
+		var waiting bool
+		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM agent_orca_questions WHERE attempt_id=$1 AND state IN ('open','answered','sent'))`, attempt.ID).Scan(&waiting); err != nil {
+			return domain.AgentTaskAttempt{}, false, err
+		}
+		if waiting {
+			return domain.AgentTaskAttempt{}, false, ErrAgentTaskClaimLost
+		}
 		if event.AggregateProof != nil {
 			return domain.AgentTaskAttempt{}, false, ErrInvalidAgentTask
 		}
@@ -2528,7 +2580,11 @@ func (s *PostgresStore) ProcessAgentTaskCommand(ctx context.Context, event domai
 		if err != nil {
 			return domain.AgentTaskCommandOutcome{}, err
 		}
-		if controlled || strings.Contains(event.IssueBody, domain.WorkPlanMarkerPrefix) {
+		parent, err := plannerOwnsIssueTx(ctx, tx, installation, event.Repository, event.IssueLabels)
+		if err != nil {
+			return domain.AgentTaskCommandOutcome{}, err
+		}
+		if parent || controlled || strings.Contains(event.IssueBody, domain.WorkPlanMarkerPrefix) {
 			return reject("Agent admission for this Issue is managed by its Work Plan")
 		}
 	}
@@ -2560,7 +2616,11 @@ func (s *PostgresStore) ProcessAgentTaskCommand(ctx context.Context, event domai
 		} else if command != "analyze" {
 			e = tx.QueryRow(ctx, `SELECT s.id,s.plan_id FROM agent_sessions s WHERE s.task_id=$1 AND (s.id=$2 OR EXISTS(SELECT FROM agent_session_questions q JOIN agent_session_turns v ON v.id=q.source_turn WHERE v.session_id=s.id AND q.id=$3))`, task.ID, action.SessionID, action.QuestionID).Scan(&action.SessionID, &action.PlanID)
 			if errors.Is(e, pgx.ErrNoRows) {
-				return reject("unknown question or session for this task")
+				if command != "answer" {
+					return reject("unknown question or session for this task")
+				}
+				action.Revision = task.Revision
+				e = nil
 			}
 			if e != nil {
 				return domain.AgentTaskCommandOutcome{}, e
@@ -2586,6 +2646,9 @@ func (s *PostgresStore) ProcessAgentTaskCommand(ctx context.Context, event domai
 			return domain.AgentTaskCommandOutcome{}, e
 		}
 		body := "Read-only request accepted for session `" + receipt.SessionID.String() + "`. Queued turn: `" + receipt.TurnID.String() + "`. No scope or approval change."
+		if command == "answer" && action.SessionID == uuid.Nil {
+			body = "Answer recorded for the original Orca question. Delivery and progress are pending."
+		}
 		if command == "takeover" {
 			body = "Human takeover recorded. Automation revoked. Reconcile the branch, Draft and any in-flight provider writes before editing."
 		}

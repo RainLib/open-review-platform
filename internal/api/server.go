@@ -5781,6 +5781,10 @@ func (s *Server) providerAgentTaskComment(ctx context.Context, w http.ResponseWr
 	if action, safe, ok := domain.ParseSessionCommand(event.Body); ok {
 		command, normalized = action.Action, safe
 	}
+	if os.Getenv("OPEN_REVIEW_AGENT_BOT_DISABLED") == "true" {
+		w.WriteHeader(http.StatusNoContent)
+		return true
+	}
 	outcome, err := s.store.ProcessAgentTaskCommand(ctx, event, command, normalized)
 	if errors.Is(err, store.ErrUnknownInstallation) {
 		w.WriteHeader(http.StatusNoContent)
@@ -5819,6 +5823,10 @@ func (s *Server) providerAgentTaskFeedbackComment(ctx context.Context, w http.Re
 	parsed, mentioned, parseErr := interaction.Parse(event.Instruction)
 	if !mentioned || parseErr != nil || parsed.Kind != interaction.Revise {
 		return false
+	}
+	if os.Getenv("OPEN_REVIEW_AGENT_BOT_DISABLED") == "true" {
+		w.WriteHeader(http.StatusNoContent)
+		return true
 	}
 	event.Instruction = parsed.Instruction
 	feedbackStore, ok := s.store.(agentTaskFeedbackStore)

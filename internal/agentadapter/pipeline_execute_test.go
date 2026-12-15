@@ -386,14 +386,15 @@ func TestPipelineExecutePublishesOnlyValidatedDraftChange(t *testing.T) {
 // write credential or a live GitHub installation.
 func TestPipelineExecutePublishesGitHubDraftOnlyForCurrentIssue(t *testing.T) {
 	scenarios := []struct {
+		orca            bool
 		changedIssue    bool
 		changedFeedback bool
 		docker          bool
 		claude          bool
-	}{{}, {changedIssue: true}, {changedFeedback: true}, {docker: true}, {changedIssue: true, docker: true}, {changedFeedback: true, docker: true}}
+	}{{}, {orca: true}, {changedIssue: true}, {changedFeedback: true}, {docker: true}, {changedIssue: true, docker: true}, {changedFeedback: true, docker: true}}
 	if os.Getenv("OPENREVIEW_TEST_DOCKER_CLAUDE_LIVE") == "1" {
 		scenarios = append(scenarios, struct {
-			changedIssue, changedFeedback, docker, claude bool
+			orca, changedIssue, changedFeedback, docker, claude bool
 		}{docker: true, claude: true})
 	}
 	for _, scenario := range scenarios {
@@ -402,6 +403,9 @@ func TestPipelineExecutePublishesGitHubDraftOnlyForCurrentIssue(t *testing.T) {
 		}
 		changedIssue := scenario.changedIssue
 		name := "current_issue"
+		if scenario.orca {
+			name = "orca_feedback"
+		}
 		if changedIssue {
 			name = "issue_changed_before_push"
 			if scenario.docker {
@@ -719,6 +723,11 @@ func TestPipelineExecutePublishesGitHubDraftOnlyForCurrentIssue(t *testing.T) {
 			modelCalls.Store(0)
 			checkpoints = nil
 			retained = nil
+			expectedGuards := "pre-credential-refresh,pre-push,pre-draft"
+			if scenario.orca {
+				setupOrcaFixture(t, &pipeline, &feedback, true)
+				expectedGuards = "pre-orca-dispatch,orca-dispatched," + expectedGuards
+			}
 			feedbackResult, feedbackErr := pipeline.Execute(ctx, "github-feedback-fixture", feedback)
 			if scenario.changedFeedback {
 				if feedbackErr == nil || !strings.Contains(feedbackErr.Error(), "origin before branch publication") || draftCreates.Load() != 1 || feedbackReads.Load() != 2 || retained != nil || strings.Join(checkpoints, ",") != "pre-credential-refresh" || (scenario.docker && !scenario.claude && modelCalls.Load() < 2) {
@@ -729,7 +738,7 @@ func TestPipelineExecutePublishesGitHubDraftOnlyForCurrentIssue(t *testing.T) {
 				}
 				return
 			}
-			if feedbackErr != nil || feedbackResult.PullRequestNumber != 7 || feedbackResult.PullRequestURL != result.PullRequestURL || feedbackResult.BranchName != result.BranchName || feedbackResult.HeadSHA == result.HeadSHA || draftCreates.Load() != 1 || draftReads.Load() < 3 || credentialSource.calls != 2 || strings.Join(checkpoints, ",") != "pre-credential-refresh,pre-push,pre-draft" || (scenario.docker && !scenario.claude && modelCalls.Load() < 2) {
+			if feedbackErr != nil || feedbackResult.PullRequestNumber != 7 || feedbackResult.PullRequestURL != result.PullRequestURL || feedbackResult.BranchName != result.BranchName || feedbackResult.HeadSHA == result.HeadSHA || draftCreates.Load() != 1 || draftReads.Load() < 3 || credentialSource.calls != 2 || strings.Join(checkpoints, ",") != expectedGuards || (scenario.docker && !scenario.claude && modelCalls.Load() < 2) {
 				t.Fatalf("GitHub Draft feedback chain failed: result=%+v reads=%d creates=%d checkpoints=%q err=%v", feedbackResult, draftReads.Load(), draftCreates.Load(), checkpoints, feedbackErr)
 			}
 			if retained == nil || retained.HeadSHA != feedbackResult.HeadSHA || retained.PatchSHA256 != feedbackResult.PatchSHA256 {

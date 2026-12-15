@@ -87,7 +87,7 @@ func (s *PostgresStore) ManageAgentSession(ctx context.Context, actor, slug stri
 	if err != nil {
 		return out, err
 	}
-	if role != "owner" && role != "admin" {
+	if role != "owner" && role != "admin" && !(role == "reviewer" && in.Action == "request_takeover") {
 		return out, ErrForbidden
 	}
 	var exists bool
@@ -99,6 +99,8 @@ func (s *PostgresStore) ManageAgentSession(ctx context.Context, actor, slug stri
 		return out, err
 	}
 	switch in.Action {
+	case "request_takeover", "approve_takeover", "decline_takeover", "confirm_takeover":
+		out, err = employeeHandoffTx(ctx, tx, actor, task, in)
 	case "answer", "followup", "takeover":
 		out, err = coordinateTx(ctx, tx, actor, task, in)
 	case "detach":

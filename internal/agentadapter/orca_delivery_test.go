@@ -43,6 +43,29 @@ func setupOrcaFixture(t *testing.T, p *Pipeline, s *Submission, fleet bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if s.Task.OriginKind == "pull_request" {
+		p.ExecutorIdentityPool, err = NewExecutorIdentityPool(10002, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		profile := testVerificationProfile()
+		profile.Provider, profile.Repository, profile.APIBaseURL = s.Task.Provider, s.Task.Repository, s.Task.APIBaseURL
+		profile.CriterionReportRequired = true
+		p.DockerSandbox = &DockerSandboxConfig{ImageID: profile.ImageID, InternalNetwork: "fixture-internal", WorkspaceVolume: "fixture-workspaces", AdapterHost: "fixture-adapter"}
+		config, err := json.Marshal(verificationProfileFile{Version: 1, Entries: []VerificationProfile{profile}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.VerificationProfileFile = write("feedback-verifier.json", string(config), 0600)
+		p.verifyCommand = func(_ context.Context, workspace string, _ VerificationProfile) (VerificationEvidence, error) {
+			data, e := os.ReadFile(filepath.Join(workspace, "README.md"))
+			if e != nil || string(data) != "Baseline\nValidated fix\nFeedback checked\n" {
+				return VerificationEvidence{}, fmt.Errorf("expected feedback regression")
+			}
+			h, _ := profile.evidenceHash()
+			return VerificationEvidence{ProfileSHA256: h, OutputSHA256: strings.Repeat("e", 64), OutputBytes: 12, Criteria: []domain.AgentCriterionResult{{Criterion: s.Plan.AcceptanceCriteria[0], Status: "passed", Evidence: "Checked feedback result in README"}}}, nil
+		}
+	}
 	p.DockerSandbox.DockerBinary = write("fixture-docker", `#!/bin/sh
 case "$1" in
  network) echo true;;
@@ -91,7 +114,17 @@ esac
  Baseline
 +Validated fix
 `, 0600)
-	cli := write("fixture-orca", strings.NewReplacer("WORKTREE", name, "BASESHA", s.Task.SourceBaseSHA).Replace(`#!/bin/sh
+	if s.Task.OriginKind == "pull_request" {
+		write("mirror/"+name+"/.openreview-candidate.patch", `diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -1,2 +1,3 @@
+ Baseline
+ Validated fix
++Feedback checked
+`, 0600)
+	}
+	cli := write("fixture-orca", strings.NewReplacer("127.0.0.1/team/project", "127.0.0.1/"+s.Task.Repository, "WORKTREE", name, "BASESHA", s.Task.SourceBaseSHA).Replace(`#!/bin/sh
 set -eu
 case "$2" in
 add) echo '{"ok":true,"result":{}}' ;;

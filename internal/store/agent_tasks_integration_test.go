@@ -835,6 +835,86 @@ func TestAgentTasksAreDisabledByDefaultAndRequirePolicyPlanApproval(t *testing.T
 	if _, _, err := postgres.RecordAgentTaskAdapterEvent(ctx, native, time.Minute); err != nil {
 		t.Fatal(err)
 	}
+	detailNow, err := postgres.GetAgentTask(ctx, "owner", tenantSlug, completionTask.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ask := native
+	ask.Question = &domain.OrcaQuestion{ID: uuid.New(), Text: "Include header?", State: "open", Expires: time.Now().UTC().Add(20 * time.Second).Truncate(time.Microsecond)}
+	pollQuestion := func() domain.AgentTaskAttempt {
+		ask.DeliveryID = uuid.NewString()
+		a, _, e := postgres.RecordAgentTaskAdapterEvent(ctx, ask, time.Minute)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return a
+	}
+	if pollQuestion().Answer != nil {
+		t.Fatal("answer before decision")
+	}
+	action := domain.SessionAction{Action: "answer", QuestionID: ask.Question.ID, RequestID: uuid.New(), Revision: detailNow.Task.Revision, Text: "Include it"}
+	respond := func() error {
+		_, e := postgres.ManageAgentSession(ctx, "owner", tenantSlug, completionTask.ID, action)
+		return e
+	}
+	action.Revision--
+	if !errors.Is(respond(), ErrConflict) {
+		t.Fatal("stale revision")
+	}
+	action.Revision++
+	if e := respond(); e != nil {
+		t.Fatal(e)
+	}
+	if e := respond(); e != nil {
+		t.Fatal("same request", e)
+	}
+	action.RequestID = uuid.New()
+	if !errors.Is(respond(), ErrConflict) {
+		t.Fatal("second answer accepted")
+	}
+	if result := pollQuestion(); result.Answer == nil || result.Answer.Text != "Include it" {
+		t.Fatal("missing authorized answer")
+	}
+	ask.Question.State = "sent"
+	pollQuestion()
+	ask.Question.State = "resumed"
+	pollQuestion()
+	ask.Question = &domain.OrcaQuestion{ID: uuid.New(), Text: "Which format?", State: "open", Expires: time.Now().UTC().Add(20 * time.Second).Truncate(time.Microsecond)}
+	pollQuestion()
+	checkpointEvent := domain.AgentTaskAdapterEvent{AttemptID: completionAttempt.ID, AdapterJobID: completionJobID, DeliveryID: "adapter-checkpoint-44", Kind: "publication_checkpoint", BranchName: completionTask.ExecutionBranch, HeadSHA: "0123456789abcdef0123456789abcdef01234567", PatchSHA256: strings.Repeat("a", 64), ChangedFileCount: 2, DiffBytes: 512, VerificationProfileSHA256: strings.Repeat("c", 64), VerificationOutputSHA256: strings.Repeat("d", 64), VerificationOutputBytes: 42}
+	if _, _, e := postgres.RecordAgentTaskAdapterEvent(ctx, checkpointEvent, time.Minute); !errors.Is(e, ErrAgentTaskClaimLost) {
+		t.Fatal("published before decision", e)
+	}
+	reply := completionCommandEvent
+	reply.ActorExternalID = "provider-owner"
+	reply.DeliveryID = uuid.NewString()
+	reply.CommentExternalID = "804411"
+	reply.Body = "@openreview answer " + ask.Question.ID.String() + " CSV"
+	parsed, normalized, ok := domain.ParseSessionCommand(reply.Body)
+	if !ok {
+		t.Fatal("invalid fixture")
+	}
+	if result, e := postgres.ProcessAgentTaskCommand(ctx, reply, parsed.Action, normalized); e != nil || !result.Accepted {
+		t.Fatal("Bot reply", result, e)
+	}
+	if result, e := postgres.ProcessAgentTaskCommand(ctx, reply, parsed.Action, normalized); e != nil || !result.Duplicate {
+		t.Fatal("Bot replay", result, e)
+	}
+	if result := pollQuestion(); result.Answer == nil || result.Answer.Text != "CSV" {
+		t.Fatal("Bot answer missing")
+	}
+	ask.Question.State = "sent"
+	pollQuestion()
+	if _, _, e := postgres.RecordAgentTaskAdapterEvent(ctx, checkpointEvent, time.Minute); !errors.Is(e, ErrAgentTaskClaimLost) {
+		t.Fatal("published before progress", e)
+	}
+	ask.Question.State = "resumed"
+	pollQuestion()
+	ask.Question = &domain.OrcaQuestion{ID: uuid.New(), Text: "Expired?", State: "open", Expires: time.Now().Add(-time.Second)}
+	ask.DeliveryID = uuid.NewString()
+	if _, _, e := postgres.RecordAgentTaskAdapterEvent(ctx, ask, time.Minute); !errors.Is(e, ErrAgentTaskClaimLost) {
+		t.Fatal("expired question", e)
+	}
 	native.Orca.Dispatch = "ctx_different"
 	native.DeliveryID = "orca-44-conflict"
 	if _, _, err := postgres.RecordAgentTaskAdapterEvent(ctx, native, time.Minute); !errors.Is(err, ErrInvalidAgentTask) {
@@ -844,7 +924,6 @@ func TestAgentTasksAreDisabledByDefaultAndRequirePolicyPlanApproval(t *testing.T
 	if e != nil || len(observed.Attempts) == 0 || observed.Attempts[0].Orca == nil || observed.Attempts[0].Orca.Node != "node-a" || observed.Attempts[0].Orca.Dispatch != "ctx_"+completionAttempt.ID.String() {
 		t.Fatalf("missing Orca correlation: %v", e)
 	}
-	checkpointEvent := domain.AgentTaskAdapterEvent{AttemptID: completionAttempt.ID, AdapterJobID: completionJobID, DeliveryID: "adapter-checkpoint-44", Kind: "publication_checkpoint", BranchName: completionTask.ExecutionBranch, HeadSHA: "0123456789abcdef0123456789abcdef01234567", PatchSHA256: strings.Repeat("a", 64), ChangedFileCount: 2, DiffBytes: 512, VerificationProfileSHA256: strings.Repeat("c", 64), VerificationOutputSHA256: strings.Repeat("d", 64), VerificationOutputBytes: 42}
 	if checked, duplicate, err := postgres.RecordAgentTaskAdapterEvent(ctx, checkpointEvent, time.Minute); err != nil || duplicate || checked.State != "running" || checked.PullRequestURL != "" {
 		t.Fatalf("pre-push checkpoint was treated as a result: attempt=%#v duplicate=%v error=%v", checked, duplicate, err)
 	}
