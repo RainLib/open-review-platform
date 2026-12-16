@@ -3,6 +3,8 @@ package domain
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"github.com/RainLib/open-review-platform/internal/skillset"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -45,10 +47,32 @@ type AgentTaskCommandOutcome struct {
 	TaskID    *uuid.UUID `json:"task_id,omitempty"`
 }
 
+// TaskFlow contains only routing hints. Mutations recheck the underlying
+// question, approval, handoff or acceptance and the actor's current rights.
+type TaskFlow struct {
+	Title            string     `json:"title,omitempty"`
+	EscalateAt       *time.Time `json:"escalate_at,omitempty"`
+	RemindedAt       *time.Time `json:"reminded_at,omitempty"`
+	EscalatedAt      *time.Time `json:"escalated_at,omitempty"`
+	EscalatedTo      string     `json:"escalated_to,omitempty"`
+	ViewerRole       string     `json:"viewer_role,omitempty"`
+	Assignee         string     `json:"assignee,omitempty"`
+	AssignmentReason string     `json:"assignment_reason,omitempty"`
+	Handler          string     `json:"handler,omitempty"`
+	HandlerReason    string     `json:"handler_reason,omitempty"`
+	Action           string     `json:"action,omitempty"`
+	Due              *time.Time `json:"due,omitempty"`
+	Node             string     `json:"node,omitempty"`
+	Waiting          string     `json:"waiting,omitempty"`
+	Delivery         string     `json:"delivery,omitempty"`
+	Handoff          string     `json:"handoff,omitempty"`
+}
+
 // AgentTask is the durable, approval-gated handoff between an Issue/PR and a
 // coding agent. It intentionally has no command, credential, or patch field:
 // creating a task must never cause an external agent to execute.
 type AgentTask struct {
+	Flow           *TaskFlow           `json:"flow,omitempty"`
 	Workflow       AgentWorkflowPolicy `json:"workflow"`
 	ID             uuid.UUID           `json:"id"`
 	TenantID       uuid.UUID           `json:"tenant_id,omitempty"`
@@ -131,11 +155,29 @@ type AgentTaskPlan struct {
 	CreatedAt  time.Time             `json:"created_at"`
 }
 
+// TaskReceipt is a timestamped correlation only, with no message bodies.
+type TaskReceipt struct {
+	Kind  string    `json:"kind"`
+	ID    string    `json:"id"`
+	At    time.Time `json:"at"`
+	Actor string    `json:"actor,omitempty"`
+}
+
 type AgentTaskDetail struct {
-	ExecutionBlock  *AgentTaskExecutionBlock  `json:"execution_block,omitempty"`
-	ExecutionBudget *AgentTaskExecutionBudget `json:"execution_budget,omitempty"`
-	Acceptance      *AgentTaskAcceptance      `json:"acceptance,omitempty"`
-	Task            AgentTask                 `json:"task"`
+	Assignments       AssignmentPage            `json:"assignments"`
+	Receipts          []TaskReceipt             `json:"receipts,omitempty"`
+	Automation        *AutomationStatus         `json:"automation,omitempty"`
+	HandoffRequest    *HandoffRequest           `json:"handoff_request,omitempty"`
+	CanRequestHandoff bool                      `json:"can_request_handoff,omitempty"`
+	Handoff           *AgentHandoff             `json:"handoff,omitempty"`
+	Sessions          []AgentSession            `json:"sessions,omitempty"`
+	AnalysisAvailable bool                      `json:"analysis_available,omitempty"`
+	ManageSessions    bool                      `json:"manage_sessions,omitempty"`
+	ExecutionBlock    *AgentTaskExecutionBlock  `json:"execution_block,omitempty"`
+	ExecutionBudget   *AgentTaskExecutionBudget `json:"execution_budget,omitempty"`
+	Acceptance        *AgentTaskAcceptance      `json:"acceptance,omitempty"`
+	Task              AgentTask                 `json:"task"`
+	Merge             *AgentTaskMergeReceipt    `json:"merge,omitempty"`
 	// The review target is the Issue's frozen base branch. For feedback tasks,
 	// source_base_ref is the Draft head instead and must never be used as target.
 	TargetBranch           string                           `json:"target_branch,omitempty"`
@@ -146,6 +188,14 @@ type AgentTaskDetail struct {
 	LinkedReviews          []AgentTaskLinkedReview          `json:"linked_reviews"`
 	Feedback               *AgentTaskFeedbackReference      `json:"feedback,omitempty"`
 	PlanPermissions        AgentTaskPlanPermissions         `json:"plan_permissions"`
+}
+
+type AgentTaskMergeReceipt struct {
+	HeadSHA     string    `json:"head_sha"`
+	ReviewRunID uuid.UUID `json:"review_run_id"`
+	State       string    `json:"state"`
+	ProviderSHA string    `json:"provider_sha,omitempty"`
+	UpdatedAt   time.Time `json:"updated_at"`
 }
 
 // A preflight block is recorded before leasing an attempt. It belongs only to
@@ -229,46 +279,76 @@ type AgentTaskPlanPermissions struct {
 // isolated coding-agent adapter. It intentionally records no prompt,
 // provider credential, workspace path, or model transcript. Those values are
 // either separately encrypted/artifacted in later stages or never persisted.
+type OrcaDispatch struct {
+	Node     string `json:"node,omitempty"`
+	Run      string `json:"run_id"`
+	Task     string `json:"task_id"`
+	Dispatch string `json:"dispatch_id"`
+}
+
+var orcaIdentifier = regexp.MustCompile("^[a-zA-Z0-9_-]{1,128}$")
+
+func (o OrcaDispatch) Valid() bool {
+	if o.Node != "" && (len(o.Node) > 64 || !orcaIdentifier.MatchString(o.Node)) {
+		return false
+	}
+	for _, pair := range [][2]string{{o.Run, "run_"}, {o.Task, "task_"}, {o.Dispatch, "ctx_"}} {
+		suffix, ok := strings.CutPrefix(pair[0], pair[1])
+		if !ok || !orcaIdentifier.MatchString(suffix) {
+			return false
+		}
+	}
+	return true
+}
+
 type AgentTaskAttempt struct {
-	ID                        uuid.UUID  `json:"id"`
-	TaskID                    uuid.UUID  `json:"task_id"`
-	PlanID                    uuid.UUID  `json:"plan_id"`
-	TaskRevision              int        `json:"task_revision"`
-	PlanRevision              int        `json:"plan_revision"`
-	Attempt                   int        `json:"attempt"`
-	State                     string     `json:"state"`
-	WorkerID                  string     `json:"worker_id,omitempty"`
-	AdapterJobID              string     `json:"adapter_job_id,omitempty"`
-	LockedUntil               *time.Time `json:"locked_until,omitempty"`
-	DeadlineAt                *time.Time `json:"deadline_at,omitempty"`
-	ErrorCode                 string     `json:"error_code,omitempty"`
-	ErrorMessage              string     `json:"error_message,omitempty"`
-	ResultSummary             string     `json:"result_summary,omitempty"`
-	BranchName                string     `json:"branch_name,omitempty"`
-	HeadSHA                   string     `json:"head_sha,omitempty"`
-	PullRequestURL            string     `json:"pull_request_url,omitempty"`
-	PullRequestNumber         int        `json:"pull_request_number,omitempty"`
-	PatchSHA256               string     `json:"patch_sha256,omitempty"`
-	ChangedFileCount          int        `json:"changed_file_count,omitempty"`
-	DiffBytes                 int64      `json:"diff_bytes,omitempty"`
-	VerificationProfileSHA256 string     `json:"verification_profile_sha256,omitempty"`
-	VerificationOutputSHA256  string     `json:"verification_output_sha256,omitempty"`
-	VerificationOutputBytes   int64      `json:"verification_output_bytes,omitempty"`
-	CreatedAt                 time.Time  `json:"created_at"`
-	StartedAt                 *time.Time `json:"started_at,omitempty"`
-	FinishedAt                *time.Time `json:"finished_at,omitempty"`
-	UpdatedAt                 time.Time  `json:"updated_at"`
+	Answer                    *OrcaAnswer   `json:"orca_answer,omitempty"`
+	Question                  *OrcaQuestion `json:"orca_question,omitempty"`
+	Orca                      *OrcaDispatch `json:"orca,omitempty"`
+	ID                        uuid.UUID     `json:"id"`
+	TaskID                    uuid.UUID     `json:"task_id"`
+	PlanID                    uuid.UUID     `json:"plan_id"`
+	TaskRevision              int           `json:"task_revision"`
+	PlanRevision              int           `json:"plan_revision"`
+	Attempt                   int           `json:"attempt"`
+	State                     string        `json:"state"`
+	WorkerID                  string        `json:"worker_id,omitempty"`
+	AdapterJobID              string        `json:"adapter_job_id,omitempty"`
+	LockedUntil               *time.Time    `json:"locked_until,omitempty"`
+	DeadlineAt                *time.Time    `json:"deadline_at,omitempty"`
+	ErrorCode                 string        `json:"error_code,omitempty"`
+	ErrorMessage              string        `json:"error_message,omitempty"`
+	ResultSummary             string        `json:"result_summary,omitempty"`
+	BranchName                string        `json:"branch_name,omitempty"`
+	HeadSHA                   string        `json:"head_sha,omitempty"`
+	PullRequestURL            string        `json:"pull_request_url,omitempty"`
+	PullRequestNumber         int           `json:"pull_request_number,omitempty"`
+	PatchSHA256               string        `json:"patch_sha256,omitempty"`
+	ChangedFileCount          int           `json:"changed_file_count,omitempty"`
+	DiffBytes                 int64         `json:"diff_bytes,omitempty"`
+	VerificationProfileSHA256 string        `json:"verification_profile_sha256,omitempty"`
+	VerificationOutputSHA256  string        `json:"verification_output_sha256,omitempty"`
+	VerificationOutputBytes   int64         `json:"verification_output_bytes,omitempty"`
+	CreatedAt                 time.Time     `json:"created_at"`
+	StartedAt                 *time.Time    `json:"started_at,omitempty"`
+	FinishedAt                *time.Time    `json:"finished_at,omitempty"`
+	UpdatedAt                 time.Time     `json:"updated_at"`
 }
 
 // AgentTaskAttemptTarget is the minimum immutable handoff delivered to an
 // isolated adapter. It deliberately omits any provider credential, clone URL,
 // host workspace path, shell argument or unrestricted user prompt.
 type AgentTaskAttemptTarget struct {
-	Campaign *AgentCampaignBinding     `json:"-"`
-	Attempt  AgentTaskAttempt          `json:"attempt"`
-	Task     AgentTask                 `json:"task"`
-	Plan     AgentTaskPlan             `json:"plan"`
-	Feedback *AgentTaskFeedbackBinding `json:"-"`
+	RequiredNode, RequiredRun, PreferredNode string                    `json:"-"`
+	Skills                                   skillset.Bundle           `json:"-"`
+	WorkPlanParent                           *WorkPlanAggregateSource  `json:"-"`
+	WorkPlanOrca                             *WorkPlanOrcaBinding      `json:"-"`
+	WorkPlanPrerequisites                    []WorkPlanPrerequisite    `json:"-"`
+	Campaign                                 *AgentCampaignBinding     `json:"-"`
+	Attempt                                  AgentTaskAttempt          `json:"attempt"`
+	Task                                     AgentTask                 `json:"task"`
+	Plan                                     AgentTaskPlan             `json:"plan"`
+	Feedback                                 *AgentTaskFeedbackBinding `json:"-"`
 }
 
 // AgentTaskSourceTarget is an internal worker-only provider read request. Its
@@ -376,10 +456,12 @@ type AgentTaskDecisionSignal struct {
 // AgentTaskIssueSnapshot is read directly from the provider before source
 // admission. It never enters an adapter request or a public task response.
 type AgentTaskIssueSnapshot struct {
-	Title    string
-	Body     string
-	Labels   []string
-	Revision string
+	AssigneeIDs []string  `json:"-"`
+	UpdatedAt   time.Time `json:"-"`
+	Title       string
+	Body        string
+	Labels      []string
+	Revision    string
 }
 
 // AgentIssueRevision ignores comment activity: provider updated_at commonly
@@ -428,6 +510,9 @@ func (snapshot AgentTaskSourceSnapshot) Valid() bool {
 // delivery ID is still persisted because a valid HMAC can be retried or
 // duplicated by a transport; terminal state changes must remain idempotent.
 type AgentTaskAdapterEvent struct {
+	Question                  *OrcaQuestion          `json:"orca_question,omitempty"`
+	Orca                      *OrcaDispatch          `json:"orca,omitempty"`
+	AggregateProof            *AgentAggregateProof   `json:"aggregate_proof,omitempty"`
 	VerificationCriteria      []AgentCriterionResult `json:"verification_criteria,omitempty"`
 	AttemptID                 uuid.UUID              `json:"attempt_id"`
 	AdapterJobID              string                 `json:"adapter_job_id"`
@@ -448,6 +533,15 @@ type AgentTaskAdapterEvent struct {
 }
 
 func (event AgentTaskAdapterEvent) Valid() bool {
+	if q := event.Question; q != nil && (event.Orca == nil || q.ID == uuid.Nil || q.Expires.IsZero() || q.State != "open" && q.State != "sent" && q.State != "resumed" || strings.TrimSpace(q.Text) == "" || len(q.Text) > 1800 || strings.ContainsRune(q.Text, 0)) {
+		return false
+	}
+	if event.Orca != nil && (event.Kind != "heartbeat" || !event.Orca.Valid()) {
+		return false
+	}
+	if event.AggregateProof != nil && (event.Kind != "publication_checkpoint" || !event.AggregateProof.Valid()) {
+		return false
+	}
 	if !ValidCriterionResults(event.VerificationCriteria) || (len(event.VerificationCriteria) > 0 && ((event.Kind != "publication_checkpoint" && event.Kind != "completed") || event.VerificationProfileSHA256 == "")) {
 		return false
 	}
@@ -743,7 +837,7 @@ type AgentTaskPolicyInput struct {
 }
 
 func (input AgentTaskPolicyInput) Valid() bool {
-	if input.Workflow != nil && !input.Workflow.Valid() {
+	if input.Workflow != nil && (!input.Workflow.Valid() || (input.Workflow.AutoMergeLowRisk && input.Mode != "manual")) {
 		return false
 	}
 	return input.Provider.Valid() && strings.TrimSpace(input.APIBaseURL) != "" &&

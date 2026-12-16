@@ -1,0 +1,52 @@
+{
+  "codex": {
+    "version": "0.165.0",
+    "arm64": {
+      "url": "https://github.com/openai/codex/releases/download/rust-v0.165.0/codex-aarch64-unknown-linux-musl.tar.gz",
+      "sha256": "6522e056d0be7f531da915c9a81ae05bc70811b782542499cc0a9776d3abf5d3",
+      "member": "(^|/)(codex|codex-aarch64-unknown-linux-musl)$"
+    },
+    "amd64": {
+      "url": "https://github.com/openai/codex/releases/download/rust-v0.165.0/codex-x86_64-unknown-linux-musl.tar.gz",
+      "sha256": "be635d3486a5bd060d0fff582ae6d30160280c31344dd85719707fa920e187f0",
+      "member": "(^|/)(codex|codex-x86_64-unknown-linux-musl)$"
+    }
+  },
+  "claude": {
+    "version": "2.1.330",
+    "arm64": {
+      "url": "https://downloads.claude.ai/claude-code-releases/2.1.330/linux-arm64/claude",
+      "sha256": "6016f90cac783e367fb1aa97c768a2efb94a0128a5b46b70fb3d8fcbbd9dd444"
+    },
+    "amd64": {
+      "url": "https://downloads.claude.ai/claude-code-releases/2.1.330/linux-x64/claude",
+      "sha256": "f390eaa0814e6a1bff74cbb47acb74cb9c89d30ced809fe0af5af00c7bfe8ebb"
+    }
+  },
+  "gh": {
+    "version": "2.106.0",
+    "arm64": {
+      "url": "https://github.com/cli/cli/releases/download/v2.106.0/gh_2.106.0_linux_arm64.tar.gz",
+      "sha256": "5e8a0c51e1a8345f36bd0b8bb88604b6a5388df16f3ab3e3b9b6d794fa223a67",
+      "member": "(^|/)bin/gh$"
+    },
+    "amd64": {
+      "url": "https://github.com/cli/cli/releases/download/v2.106.0/gh_2.106.0_linux_amd64.tar.gz",
+      "sha256": "a476449fa9625413c54a3734eded62e9e480e49f421ff08e7f3b3879c059a033",
+      "member": "(^|/)bin/gh$"
+    }
+  },
+  "glab": {
+    "version": "1.133.0",
+    "arm64": {
+      "url": "https://gitlab.com/api/v4/projects/gitlab-org%2Fcli/packages/generic/glab/1%2E133%2E0/glab_1%2E133%2E0_linux_arm64%2Etar%2Egz",
+      "sha256": "a529fd254824b0f3f8d2350080c9b46633b67ff3e2b11455836d7a680c498b09",
+      "member": "(^|/)bin/glab$"
+    },
+    "amd64": {
+      "url": "https://gitlab.com/api/v4/projects/gitlab-org%2Fcli/packages/generic/glab/1%2E133%2E0/glab_1%2E133%2E0_linux_amd64%2Etar%2Egz",
+      "sha256": "b17f858b8d700f1607f8ec02fe092a455da6a8dd18dac3eb6ccb09db1befd4bf",
+      "member": "(^|/)bin/glab$"
+    }
+  }
+}

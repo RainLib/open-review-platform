@@ -78,6 +78,8 @@ type recordingStore struct {
 	agentTaskInput                      domain.AgentTaskInput
 	agentTaskErr                        error
 	agentTaskListPage                   domain.AgentTaskPage
+	agentTaskQueue                      string
+	agentTaskActor                      string
 	agentTaskListBefore                 uuid.UUID
 	agentTaskListErr                    error
 	agentTaskFromAnalysisID             uuid.UUID
@@ -811,6 +813,20 @@ func TestProviderIssueAnalysisEndpointsExposeSafeTenantEvidence(t *testing.T) {
 	}
 	if backend.providerIssueFilter.State != domain.ProviderIssueAnalysisCompleted || backend.providerIssueFilter.Query != "webhook" || backend.providerIssueFilter.Limit != 25 {
 		t.Fatalf("unexpected provider issue filter: %#v", backend.providerIssueFilter)
+	}
+	pageTime := time.Date(2026, 12, 1, 0, 0, 0, 123000000, time.UTC)
+	request = httptest.NewRequest(http.MethodGet, "/v1/tenants/acme/provider-issues?before_updated_at="+pageTime.Format(time.RFC3339Nano)+"&before_id="+analysisID.String(), nil)
+	recorder = httptest.NewRecorder()
+	mux.ServeHTTP(recorder, request)
+	position := backend.providerIssueFilter.Before
+	if recorder.Code != http.StatusOK || position == nil || position.ID != analysisID || !position.UpdatedAt.Equal(pageTime) {
+		t.Fatalf("provider issue pagination status=%d position=%+v", recorder.Code, position)
+	}
+	request = httptest.NewRequest(http.MethodGet, "/v1/tenants/acme/provider-issues?before_id="+analysisID.String(), nil)
+	recorder = httptest.NewRecorder()
+	mux.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("partial provider issue page position accepted: %d", recorder.Code)
 	}
 	request = httptest.NewRequest(http.MethodGet, "/v1/tenants/acme/provider-issues?state=needs_attention", nil)
 	recorder = httptest.NewRecorder()
@@ -1722,6 +1738,17 @@ func TestAgentTaskListRequiresAValidTenantScopedCursor(t *testing.T) {
 	if response.Code != http.StatusOK || backend.agentTaskListBefore != cursor || !strings.Contains(response.Body.String(), `"next_cursor":"`+cursor.String()+`"`) {
 		t.Fatalf("valid cursor status=%d body=%s before=%s", response.Code, response.Body.String(), backend.agentTaskListBefore)
 	}
+	for _, q := range []string{"mine", "unassigned", "escalated", "other", "mine&waiting=human"} {
+		response = httptest.NewRecorder()
+		mux.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/v1/tenants/acme/agent-tasks?waiting="+q+"&actor=someone-else&cursor="+cursor.String(), nil))
+		if q == "mine" || q == "unassigned" || q == "escalated" {
+			if response.Code != 200 || backend.agentTaskActor != "operator" || backend.agentTaskQueue != q || backend.agentTaskListBefore != cursor {
+				t.Fatalf("wrong authenticated queue %s %d", q, response.Code)
+			}
+		} else if response.Code != 400 {
+			t.Fatalf("invalid queue accepted %s", q)
+		}
+	}
 	backend.agentTaskListErr = store.ErrNotFound
 	response = httptest.NewRecorder()
 	mux.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/v1/tenants/acme/agent-tasks?cursor="+cursor.String(), nil))
@@ -2417,6 +2444,11 @@ func (s *recordingStore) CreateAgentTaskFromProviderIssue(_ context.Context, _ s
 	return s.agentTask, nil
 }
 
+func (s *recordingStore) ListAgentTasksAssigned(ctx context.Context, actor, slug string, limit int, before uuid.UUID, waiting string) (domain.AgentTaskPage, error) {
+	s.agentTaskActor, s.agentTaskQueue = actor, waiting
+	return s.ListAgentTasks(ctx, actor, slug, limit, before)
+}
+
 func (s *recordingStore) ListAgentTasks(_ context.Context, _ string, _ string, _ int, before uuid.UUID) (domain.AgentTaskPage, error) {
 	s.agentTaskListBefore = before
 	if s.agentTaskListErr != nil {
@@ -2781,6 +2813,11 @@ func TestGitHubIssueAgentControlCommandsRouteWithoutStartingAReview(t *testing.T
 	}{
 		{name: "status", body: "@openreview status", command: "status"},
 		{name: "stop aliases cancellation", body: "@openreview stop", command: "cancel"},
+		{name: "start analysis", body: "@openreview analyze " + uuid.NewString(), command: "analyze"},
+		{name: "session answer", body: "@openreview answer " + uuid.NewString() + " 保留三年", command: "answer"},
+		{name: "session followup", body: "@openreview followup " + uuid.NewString() + " confirm", command: "followup"},
+		{name: "manual takeover", body: "@openreview takeover " + taskID.String() + " 4", command: "takeover"},
+		{name: "malformed answer", body: "@openreview answer bad answer", command: "invalid"},
 		{name: "approve exact digest", body: "@openreview approve " + strings.Repeat("ab", 32), command: "approve"},
 	}
 	for _, testCase := range cases {
@@ -2802,6 +2839,17 @@ func TestGitHubIssueAgentControlCommandsRouteWithoutStartingAReview(t *testing.T
 			}
 			if testCase.command == "approve" && recording.agentTaskCommandNormalized != testCase.body {
 				t.Fatalf("approval digest lost in normalized command: %q", recording.agentTaskCommandNormalized)
+			}
+			t.Setenv("OPEN_REVIEW_AGENT_BOT_DISABLED", "true")
+			recording.agentTaskCommand = ""
+			request = httptest.NewRequest(http.MethodPost, "/v1/webhooks/github", bytes.NewReader(body))
+			request.Header.Set("X-GitHub-Event", "issue_comment")
+			request.Header.Set("X-GitHub-Delivery", "disabled-"+testCase.command)
+			request.Header.Set("X-Hub-Signature-256", githubSignature(secret, body))
+			response = httptest.NewRecorder()
+			mux.ServeHTTP(response, request)
+			if response.Code != http.StatusNoContent || recording.agentTaskCommand != "" {
+				t.Fatal("disabled Bot accepted command", response.Code)
 			}
 			if recording.interactionCalled {
 				t.Fatal("Issue agent control commands must not fabricate a pull-request review interaction")
@@ -4232,4 +4280,61 @@ func githubSignature(secret string, body []byte) string {
 	mac := hmac.New(sha256.New, []byte(secret))
 	_, _ = mac.Write(body)
 	return fmt.Sprintf("sha256=%x", mac.Sum(nil))
+}
+
+func TestGitLabIssueQuestionReplyRoutesToAgentTask(t *testing.T) {
+	secret, digest := "gitlab-secret", uuid.NewString()
+	body := []byte(fmt.Sprintf(`{"object_kind":"note","project":{"id":123,"path_with_namespace":"acme/api","http_url":"https://gitlab.example/acme/api.git"},"issue":{"iid":19,"updated_at":"2026-09-22T01:02:03Z"},"object_attributes":{"action":"create","id":100,"note":%q,"noteable_type":"Issue"},"user":{"id":7}}`, "@openreview answer "+digest+" use the default"))
+	recording := &recordingStore{agentTaskCommandOutcome: domain.AgentTaskCommandOutcome{Accepted: true}}
+	server := New(recording, nil, "", secret)
+	mux := http.NewServeMux()
+	server.Register(mux)
+	request := httptest.NewRequest(http.MethodPost, "/v1/webhooks/gitlab", bytes.NewReader(body))
+	request.Header.Set("X-Gitlab-Event", "Note Hook")
+	request.Header.Set("X-Gitlab-Event-UUID", "delivery-agent-approval-gitlab")
+	request.Header.Set("X-Gitlab-Token", secret)
+	response := httptest.NewRecorder()
+	mux.ServeHTTP(response, request)
+	if response.Code != http.StatusAccepted || recording.agentTaskCommand != "answer" || recording.agentTaskCommandNormalized != "@openreview answer "+digest+" <text>" || recording.agentTaskCommandEvent.Provider != domain.ProviderGitLab {
+		t.Fatalf("GitLab reply status=%d body=%s command=%q normalized=%q", response.Code, response.Body.String(), recording.agentTaskCommand, recording.agentTaskCommandNormalized)
+	}
+	if recording.interactionCalled {
+		t.Fatal("GitLab Issue reply must not start a merge-request review")
+	}
+}
+
+type assignmentHistoryStore struct {
+	*recordingStore
+	task uuid.UUID
+}
+
+func (s *assignmentHistoryStore) ListAssignments(_ context.Context, actor, slug string, task uuid.UUID, before int64) (domain.AssignmentPage, error) {
+	if actor != "operator" || slug != "acme" || task != s.task {
+		return domain.AssignmentPage{}, store.ErrForbidden
+	}
+	if before != 9007199254740994 {
+		return domain.AssignmentPage{}, store.ErrNotFound
+	}
+	return domain.AssignmentPage{Events: []domain.AssignmentEvent{{Seq: before - 1, Kind: "escalated"}}}, nil
+}
+
+func TestAssignmentHistoryScopeAndCursor(t *testing.T) {
+	backend := &assignmentHistoryStore{&recordingStore{}, uuid.New()}
+	mux := http.NewServeMux()
+	New(backend, fixedAuthenticator{}, "secret", "gitlab-secret").Register(mux)
+	path := "/v1/tenants/acme/agent-tasks/" + backend.task.String() + "/assignments"
+	for url, expected := range map[string]int{
+		path + "?actor=someone-else&before=9007199254740994": 200,
+		path + "?before=1&before=2":                          400,
+		path + "?before=0":                                   400,
+		path + "?before=bogus":                               400,
+		path + "?before=42":                                  404,
+		strings.Replace(path, "/acme/", "/other/", 1) + "?before=9007199254740994": 404,
+	} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, url, nil))
+		if rec.Code != expected || (expected == 200 && !strings.Contains(rec.Body.String(), `"seq":"9007199254740993"`)) {
+			t.Fatalf("GET %s status=%d body=%s", url, rec.Code, rec.Body.String())
+		}
+	}
 }

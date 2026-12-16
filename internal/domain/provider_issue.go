@@ -3,6 +3,7 @@ package domain
 import (
 	"encoding/json"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -10,9 +11,16 @@ import (
 )
 
 // ProviderIssueEvent is the bounded, provider-neutral input accepted from an
-// Issue webhook. Raw payloads remain in the webhook ledger; workers receive
-// only the fields required to triage one user-authored Issue.
+// Issue webhook for triage and repository-policy admission. Admitted webhook
+// payloads are retained in the instance-scoped delivery ledger.
 type ProviderIssueEvent struct {
+	SourceTime   time.Time
+	ScanClaimID  uuid.UUID `json:"-"`
+	RemovedLabel string
+	Assigned     bool
+	AssigneeIDs  []string
+	SenderID     string
+
 	Provider               Provider
 	APIBaseURL             string
 	DeliveryID             string
@@ -26,8 +34,47 @@ type ProviderIssueEvent struct {
 	Author                 string
 	AuthorType             string
 	Labels                 []string
+	AddedLabel             string // The specific label in a GitHub issues.labeled delivery.
 	Payload                json.RawMessage
 	ReceivedAt             time.Time
+}
+
+// IssueAssigneeIDs distinguishes a missing snapshot from an explicit empty
+// list and never treats usernames, the reporter or the sender as assignees.
+func IssueAssigneeIDs(many []json.RawMessage, one *json.RawMessage, ids []int64) []string {
+	if many == nil && one == nil && ids == nil {
+		return nil
+	}
+	out := []string{}
+	if many == nil && one != nil {
+		many = []json.RawMessage{*one}
+	}
+	if many != nil {
+		for _, raw := range many {
+			var user struct {
+				ID   json.Number
+				Type string
+				Bot  bool
+			}
+			if json.Unmarshal(raw, &user) != nil || user.Bot || strings.EqualFold(user.Type, "Bot") {
+				continue
+			}
+			if n, e := strconv.ParseUint(user.ID.String(), 10, 64); e == nil && n > 0 {
+				out = append(out, strconv.FormatUint(n, 10))
+			}
+		}
+	} else {
+		for _, id := range ids {
+			if id > 0 {
+				out = append(out, strconv.FormatInt(id, 10))
+			}
+		}
+	}
+	return out
+}
+
+func (event ProviderIssueEvent) IsGitHubLabelAddition() bool {
+	return event.Provider == ProviderGitHub && event.Action == "labeled"
 }
 
 func (event ProviderIssueEvent) Valid() bool {
@@ -127,13 +174,19 @@ func (reaction ProviderIssueReaction) Valid() bool {
 // the Console. Provider Issue triage is intentionally separate from the
 // durable finding aggregates in review_issues.
 type ProviderIssueAnalysisFilter struct {
-	State ProviderIssueAnalysisState
-	Query string
-	Limit int
+	State  ProviderIssueAnalysisState
+	Query  string
+	Limit  int
+	Before *ProviderIssuePosition
+}
+
+type ProviderIssuePosition struct {
+	UpdatedAt time.Time `json:"updated_at"`
+	ID        uuid.UUID `json:"id"`
 }
 
 func (filter ProviderIssueAnalysisFilter) Valid() bool {
-	if filter.Limit < 1 || filter.Limit > 100 {
+	if filter.Limit < 1 || filter.Limit > 100 || filter.Before != nil && (filter.Before.UpdatedAt.IsZero() || filter.Before.ID == uuid.Nil) {
 		return false
 	}
 	switch filter.State {
@@ -216,6 +269,7 @@ type ProviderIssueAnalysisCounts struct {
 type ProviderIssueAnalysisPage struct {
 	Items  []ProviderIssueAnalysisSummary `json:"items"`
 	Counts ProviderIssueAnalysisCounts    `json:"counts"`
+	Next   *ProviderIssuePosition         `json:"next,omitempty"`
 }
 
 type ProviderIssueAnalysisReceipt struct {
@@ -227,6 +281,8 @@ type ProviderIssueAnalysisReceipt struct {
 
 type ProviderIssueAnalysisDetail struct {
 	ProviderIssueAnalysisSummary
+	// Body is returned only to workspace members allowed to manage agent tasks.
+	Body           *string                        `json:"body,omitempty"`
 	Analysis       string                         `json:"analysis,omitempty"`
 	AgentAdmission ProviderIssueAgentAdmission    `json:"agent_admission"`
 	RetryReadiness ProviderIssueRetryReadiness    `json:"retry_readiness"`
@@ -294,4 +350,12 @@ func (reaction ProviderIssueFeedbackReaction) Valid() bool {
 	return strings.TrimSpace(reaction.ExternalID) != "" &&
 		strings.TrimSpace(reaction.ActorExternalID) != "" &&
 		(reaction.Kind == "useful" || reaction.Kind == "not_useful")
+}
+
+type IssueScan struct {
+	ID uuid.UUID
+	ReviewJob
+	Scope string
+	Since time.Time
+	Page  int
 }

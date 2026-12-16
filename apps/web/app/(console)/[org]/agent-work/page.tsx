@@ -1,3 +1,4 @@
+import { OrcaPage } from "@/components/console/orca/page";
 import { getUiLanguage } from "@/lib/ui-language-server";
 import { workflowText } from "@/lib/workflow-copy";
 import { ExternalLink } from "lucide-react";
@@ -20,13 +21,15 @@ export default async function AgentWorkPage({
   searchParams,
 }: {
   params: Promise<{ org: string }>;
-  searchParams: Promise<{ task?: string; cursor?: string }>;
+  searchParams: Promise<{ task?: string; cursor?: string; waiting?: string; view?: string; filter?: string }>;
 }) {
   const language = await getUiLanguage();
   const t = (source: string) => workflowText(language, source);
   const [{ org }, query] = await Promise.all([params, searchParams]);
+  const waiting = query.waiting === "escalated" || query.waiting === "mine" || query.waiting === "unassigned" || query.waiting === "human" ? query.waiting : "";
+  if (query.view !== "advanced") return <OrcaPage org={org} query={query} waiting={waiting} />;
   const [data, health] = await Promise.all([
-    getAgentTaskData(org, query.task, query.cursor),
+    getAgentTaskData(org, query.task, query.cursor, waiting),
     getPlatformHealthData(org),
   ]);
   if (data.source !== "live" && data.source !== "partial" && data.source !== "demo")
@@ -107,6 +110,7 @@ export default async function AgentWorkPage({
           <ExternalLink className="size-4 text-[var(--ls-accent)]" />
           {t(" Provider Issue triage ")}</Link>
       </header>
+      <AgentWorkManager data={data} org={org} waiting={waiting} />
       <SectionDisclosure title={t("Connection and execution readiness")} description={steps.some(step=>step.attention)?t("Some prerequisites need attention. Open to inspect the next steps."):t("Inspect connections, repository policies and worker readiness.")} count={steps.filter(step=>step.attention).length ? t("Needs attention") : undefined} bodyClassName="p-0 sm:p-0">
         <ol className="grid gap-px bg-[var(--ls-line)] sm:grid-cols-2 xl:grid-cols-3">
           {steps.map((step, index) => (
@@ -149,7 +153,6 @@ export default async function AgentWorkPage({
           )}
         </aside>
       ) : null}
-      <AgentWorkManager data={data} org={org} />
     </div>
   );
 }

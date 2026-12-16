@@ -1,0 +1,29 @@
+{
+  "manifestVersion": 2,
+  "id": "openreview-task-inbox",
+  "name": "Open Review · 我的任务",
+  "version": "0.3.0",
+  "description": "Find assigned worktrees, inspect Open Review handoffs and continue from a personal terminal.",
+  "engines": {
+    "orca": ">=1.4.278"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "openreview-task-inbox",
+        "title": "Open Review · 我的任务",
+        "icon": "blocks",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    }
+  ]
+}

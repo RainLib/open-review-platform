@@ -197,6 +197,9 @@ func TestProviderIssueAnalysisAcknowledgesBeforeModelWorkAndSupersedesEdits(t *t
 	if err != nil || detail.Analysis == "" || len(detail.Receipts) != 2 || detail.Receipts[0].Revision != 2 || detail.UsefulCount != 2 || detail.NotUsefulCount != 0 {
 		t.Fatalf("management detail=%#v error=%v", detail, err)
 	}
+	if detail.Body == nil || *detail.Body != event.Body {
+		t.Fatalf("manager did not receive retained body: %#v", detail.Body)
+	}
 	if detail.AgentAdmission.PolicyMode != "disabled" || !detail.AgentAdmission.InstallationReady || detail.AgentAdmission.CanRequest || detail.AgentAdmission.ExistingTaskID != nil {
 		t.Fatalf("disabled Agent admission=%#v", detail.AgentAdmission)
 	}
@@ -223,7 +226,7 @@ func TestProviderIssueAnalysisAcknowledgesBeforeModelWorkAndSupersedesEdits(t *t
 		t.Fatalf("manual owner Agent admission=%#v error=%v", detail.AgentAdmission, err)
 	}
 	viewerDetail, err := postgres.GetProviderIssueAnalysis(ctx, "viewer", tenantSlug, outcome.Job.ID)
-	if err != nil || viewerDetail.AgentAdmission.PolicyMode != "manual" || viewerDetail.AgentAdmission.CanRequest {
+	if err != nil || viewerDetail.AgentAdmission.PolicyMode != "manual" || viewerDetail.AgentAdmission.CanRequest || viewerDetail.Body != nil {
 		t.Fatalf("viewer Agent admission=%#v error=%v", viewerDetail.AgentAdmission, err)
 	}
 	agentTask, err := postgres.CreateAgentTaskFromProviderIssue(ctx, "owner", tenantSlug, outcome.Job.ID, 2)
@@ -431,6 +434,16 @@ func TestProviderIssueAnalysisAcknowledgesBeforeModelWorkAndSupersedesEdits(t *t
 	active, err := postgres.ProviderIssueAnalysis(ctx, retryJob.ID, retryJob.Revision)
 	if err != nil || active.AnalysisAttempt != 2 || active.State != domain.ProviderIssueAnalysisQueued || active.Analysis != "" || active.LastError != "" {
 		t.Fatalf("stale attempt mutated job=%#v error=%v", active, err)
+	}
+	filter := domain.ProviderIssueAnalysisFilter{Limit: 1}
+	first, err := postgres.ListProviderIssueAnalyses(ctx, "owner", loaded.TenantSlug, filter)
+	if err != nil || len(first.Items) != 1 || first.Next == nil || first.Next.ID != first.Items[0].ID {
+		t.Fatalf("missing next position: %+v %v", first, err)
+	}
+	filter.Before = first.Next
+	second, err := postgres.ListProviderIssueAnalyses(ctx, "owner", loaded.TenantSlug, filter)
+	if err != nil || len(second.Items) != 1 || second.Items[0].ID == first.Items[0].ID {
+		t.Fatalf("older retained Issue was skipped or repeated: %+v %v", second, err)
 	}
 }
 

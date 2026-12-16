@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/RainLib/open-review-platform/internal/skillset"
 	"sort"
 	"strings"
 )
@@ -51,6 +52,7 @@ type Source struct {
 	// than consulted again by the runner.
 	Include []string
 	Exclude []string
+	Filters []Filter `json:"filters,omitempty"`
 }
 
 type EffectiveRule struct {
@@ -63,6 +65,8 @@ type EffectiveRule struct {
 }
 
 type Snapshot struct {
+	Scoped          []Source        `json:"scoped_sources,omitempty"`
+	Skills          []skillset.Ref  `json:"skills,omitempty"`
 	SchemaVersion   int             `json:"schema_version"`
 	Engine          string          `json:"engine"`
 	MergeSystemRule bool            `json:"merge_system_rule"`

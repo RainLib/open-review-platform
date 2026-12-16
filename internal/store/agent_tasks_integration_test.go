@@ -133,7 +133,8 @@ func TestAgentPolicyAndDirectTaskResolveRepositoryScopedInstallation(t *testing.
 	if err != nil || policy.Revision != 1 {
 		t.Fatalf("policy for second installation=%#v error=%v", policy, err)
 	}
-	taskInput := domain.AgentTaskInput{Provider: domain.ProviderGitLab, APIBaseURL: apiBaseURL, Repository: "group-b/repo", OriginKind: "issue", OriginNumber: 1, OriginRevision: "verified-issue-one", Intent: "implement"}
+	taskInput := domain.AgentTaskInput{Provider: domain.ProviderGitLab, APIBaseURL: apiBaseURL, Repository: "group-b/repo", OriginKind: "issue", OriginNumber: 1, Intent: "implement"}
+	taskInput.OriginRevision = domain.AgentIssueRevision(taskInput.Provider, taskInput.APIBaseURL, taskInput.Repository, taskInput.OriginNumber, "First Issue", "Observed retry loses state.")
 	task, err := postgres.CreateAgentTask(ctx, "owner", tenantSlug, taskInput)
 	if err != nil || task.InstallationID != secondID {
 		t.Fatalf("task must bind to repository-scoped second installation: task=%#v error=%v", task, err)
@@ -147,7 +148,7 @@ func TestAgentPolicyAndDirectTaskResolveRepositoryScopedInstallation(t *testing.
 		t.Fatalf("overlapping policy scopes error=%v, want ambiguity", err)
 	}
 	taskInput.OriginNumber = 2
-	taskInput.OriginRevision = "verified-issue-two"
+	taskInput.OriginRevision = domain.AgentIssueRevision(taskInput.Provider, taskInput.APIBaseURL, taskInput.Repository, taskInput.OriginNumber, "Changed Issue", "Observed retry loses its result.")
 	if _, err := postgres.CreateAgentTask(ctx, "owner", tenantSlug, taskInput); !errors.Is(err, ErrAmbiguousInstallation) {
 		t.Fatalf("overlapping task scopes error=%v, want ambiguity", err)
 	}
@@ -243,7 +244,7 @@ func TestAgentTasksAreDisabledByDefaultAndRequirePolicyPlanApproval(t *testing.T
 	releaseCommandSource := func(event domain.AgentTaskCommandEvent, taskID uuid.UUID) {
 		t.Helper()
 		var interactionID uuid.UUID
-		if err := postgres.pool.QueryRow(ctx, `SELECT id FROM agent_task_interactions WHERE provider=$1 AND provider_delivery_id=$2`, event.Provider, event.DeliveryID).Scan(&interactionID); err != nil {
+		if err := postgres.pool.QueryRow(ctx, `SELECT id FROM agent_task_interactions WHERE provider=$1 AND provider_delivery_id=$2`, event.Provider, providerIssueDeliveryKey(event.APIBaseURL, event.DeliveryID)).Scan(&interactionID); err != nil {
 			t.Fatal(err)
 		}
 		var before int
@@ -295,7 +296,7 @@ func TestAgentTasksAreDisabledByDefaultAndRequirePolicyPlanApproval(t *testing.T
 	if err := postgres.pool.QueryRow(ctx, `SELECT state FROM agent_tasks WHERE id=$1`, *command.TaskID).Scan(&commandTaskState); err != nil || commandTaskState != "received" {
 		t.Fatalf("command task state=%q error=%v", commandTaskState, err)
 	}
-	if err := postgres.pool.QueryRow(ctx, `SELECT payload->>'resource_kind' FROM outbox_messages WHERE aggregate_id=(SELECT id FROM agent_task_interactions WHERE provider=$1 AND provider_delivery_id=$2)`, domain.ProviderGitHub, commandEvent.DeliveryID).Scan(&responseResourceKind); err != nil || responseResourceKind != "issue" {
+	if err := postgres.pool.QueryRow(ctx, `SELECT payload->>'resource_kind' FROM outbox_messages WHERE aggregate_id=(SELECT id FROM agent_task_interactions WHERE provider=$1 AND provider_delivery_id=$2)`, domain.ProviderGitHub, providerIssueDeliveryKey(commandEvent.APIBaseURL, commandEvent.DeliveryID)).Scan(&responseResourceKind); err != nil || responseResourceKind != "issue" {
 		t.Fatalf("command response resource kind=%q error=%v", responseResourceKind, err)
 	}
 	var decision, riskLevel string
@@ -482,7 +483,8 @@ func TestAgentTasksAreDisabledByDefaultAndRequirePolicyPlanApproval(t *testing.T
 	wrongRevisionEvent := approvalEvent
 	wrongRevisionEvent.DeliveryID = "agent-task-approval-wrong-issue-" + tenantID.String()
 	wrongRevisionEvent.CommentExternalID = "103"
-	wrongRevisionEvent.IssueRevision = "different-issue-revision"
+	wrongRevisionEvent.IssueBody += " The request changed since the plan was prepared."
+	wrongRevisionEvent.IssueRevision = domain.AgentIssueRevision(wrongRevisionEvent.Provider, wrongRevisionEvent.APIBaseURL, wrongRevisionEvent.Repository, wrongRevisionEvent.IssueNumber, wrongRevisionEvent.IssueTitle, wrongRevisionEvent.IssueBody)
 	if denied, err := postgres.ProcessAgentTaskCommand(ctx, wrongRevisionEvent, "approve", wrongRevisionEvent.Body); err != nil || denied.Accepted || denied.Reason == "" {
 		t.Fatalf("wrong Issue revision approval=%#v error=%v, want rejected", denied, err)
 	}
@@ -829,7 +831,99 @@ func TestAgentTasksAreDisabledByDefaultAndRequirePolicyPlanApproval(t *testing.T
 	if heartbeat, duplicate, err := postgres.RecordAgentTaskAdapterEvent(ctx, domain.AgentTaskAdapterEvent{AttemptID: completionAttempt.ID, AdapterJobID: completionJobID, DeliveryID: "adapter-heartbeat-44", Kind: "heartbeat"}, time.Minute); err != nil || duplicate || heartbeat.State != "running" || heartbeat.LockedUntil == nil {
 		t.Fatalf("adapter heartbeat=%#v duplicate=%v error=%v", heartbeat, duplicate, err)
 	}
+	native := domain.AgentTaskAdapterEvent{AttemptID: completionAttempt.ID, AdapterJobID: completionJobID, DeliveryID: "orca-44", Kind: "heartbeat", Orca: &domain.OrcaDispatch{Node: "node-a", Run: "run_44", Task: "task_44", Dispatch: "ctx_" + completionAttempt.ID.String()}}
+	if _, _, err := postgres.RecordAgentTaskAdapterEvent(ctx, native, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	detailNow, err := postgres.GetAgentTask(ctx, "owner", tenantSlug, completionTask.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ask := native
+	ask.Question = &domain.OrcaQuestion{ID: uuid.New(), Text: "Include header?", State: "open", Expires: time.Now().UTC().Add(20 * time.Second).Truncate(time.Microsecond)}
+	pollQuestion := func() domain.AgentTaskAttempt {
+		ask.DeliveryID = uuid.NewString()
+		a, _, e := postgres.RecordAgentTaskAdapterEvent(ctx, ask, time.Minute)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return a
+	}
+	if pollQuestion().Answer != nil {
+		t.Fatal("answer before decision")
+	}
+	action := domain.SessionAction{Action: "answer", QuestionID: ask.Question.ID, RequestID: uuid.New(), Revision: detailNow.Task.Revision, Text: "Include it"}
+	respond := func() error {
+		_, e := postgres.ManageAgentSession(ctx, "owner", tenantSlug, completionTask.ID, action)
+		return e
+	}
+	action.Revision--
+	if !errors.Is(respond(), ErrConflict) {
+		t.Fatal("stale revision")
+	}
+	action.Revision++
+	if e := respond(); e != nil {
+		t.Fatal(e)
+	}
+	if e := respond(); e != nil {
+		t.Fatal("same request", e)
+	}
+	action.RequestID = uuid.New()
+	if !errors.Is(respond(), ErrConflict) {
+		t.Fatal("second answer accepted")
+	}
+	if result := pollQuestion(); result.Answer == nil || result.Answer.Text != "Include it" {
+		t.Fatal("missing authorized answer")
+	}
+	ask.Question.State = "sent"
+	pollQuestion()
+	ask.Question.State = "resumed"
+	pollQuestion()
+	ask.Question = &domain.OrcaQuestion{ID: uuid.New(), Text: "Which format?", State: "open", Expires: time.Now().UTC().Add(20 * time.Second).Truncate(time.Microsecond)}
+	pollQuestion()
 	checkpointEvent := domain.AgentTaskAdapterEvent{AttemptID: completionAttempt.ID, AdapterJobID: completionJobID, DeliveryID: "adapter-checkpoint-44", Kind: "publication_checkpoint", BranchName: completionTask.ExecutionBranch, HeadSHA: "0123456789abcdef0123456789abcdef01234567", PatchSHA256: strings.Repeat("a", 64), ChangedFileCount: 2, DiffBytes: 512, VerificationProfileSHA256: strings.Repeat("c", 64), VerificationOutputSHA256: strings.Repeat("d", 64), VerificationOutputBytes: 42}
+	if _, _, e := postgres.RecordAgentTaskAdapterEvent(ctx, checkpointEvent, time.Minute); !errors.Is(e, ErrAgentTaskClaimLost) {
+		t.Fatal("published before decision", e)
+	}
+	reply := completionCommandEvent
+	reply.ActorExternalID = "provider-owner"
+	reply.DeliveryID = uuid.NewString()
+	reply.CommentExternalID = "804411"
+	reply.Body = "@openreview answer " + ask.Question.ID.String() + " CSV"
+	parsed, normalized, ok := domain.ParseSessionCommand(reply.Body)
+	if !ok {
+		t.Fatal("invalid fixture")
+	}
+	if result, e := postgres.ProcessAgentTaskCommand(ctx, reply, parsed.Action, normalized); e != nil || !result.Accepted {
+		t.Fatal("Bot reply", result, e)
+	}
+	if result, e := postgres.ProcessAgentTaskCommand(ctx, reply, parsed.Action, normalized); e != nil || !result.Duplicate {
+		t.Fatal("Bot replay", result, e)
+	}
+	if result := pollQuestion(); result.Answer == nil || result.Answer.Text != "CSV" {
+		t.Fatal("Bot answer missing")
+	}
+	ask.Question.State = "sent"
+	pollQuestion()
+	if _, _, e := postgres.RecordAgentTaskAdapterEvent(ctx, checkpointEvent, time.Minute); !errors.Is(e, ErrAgentTaskClaimLost) {
+		t.Fatal("published before progress", e)
+	}
+	ask.Question.State = "resumed"
+	pollQuestion()
+	ask.Question = &domain.OrcaQuestion{ID: uuid.New(), Text: "Expired?", State: "open", Expires: time.Now().Add(-time.Second)}
+	ask.DeliveryID = uuid.NewString()
+	if _, _, e := postgres.RecordAgentTaskAdapterEvent(ctx, ask, time.Minute); !errors.Is(e, ErrAgentTaskClaimLost) {
+		t.Fatal("expired question", e)
+	}
+	native.Orca.Dispatch = "ctx_different"
+	native.DeliveryID = "orca-44-conflict"
+	if _, _, err := postgres.RecordAgentTaskAdapterEvent(ctx, native, time.Minute); !errors.Is(err, ErrInvalidAgentTask) {
+		t.Fatalf("replaced Orca Dispatch: %v", err)
+	}
+	observed, e := postgres.GetAgentTask(ctx, "owner", tenantSlug, completionTask.ID)
+	if e != nil || len(observed.Attempts) == 0 || observed.Attempts[0].Orca == nil || observed.Attempts[0].Orca.Node != "node-a" || observed.Attempts[0].Orca.Dispatch != "ctx_"+completionAttempt.ID.String() {
+		t.Fatalf("missing Orca correlation: %v", e)
+	}
 	if checked, duplicate, err := postgres.RecordAgentTaskAdapterEvent(ctx, checkpointEvent, time.Minute); err != nil || duplicate || checked.State != "running" || checked.PullRequestURL != "" {
 		t.Fatalf("pre-push checkpoint was treated as a result: attempt=%#v duplicate=%v error=%v", checked, duplicate, err)
 	}

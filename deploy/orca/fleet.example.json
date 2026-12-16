@@ -1,0 +1,61 @@
+{
+  "mode": "shadow",
+  "nodes": [
+    {
+      "name": "east",
+      "account": "team",
+      "capacity": 2,
+      "account_limit": 3,
+      "daily_tokens": 1500000,
+      "reserve_tokens": 60000,
+      "daily_micros": 75000000,
+      "reserve_micros": 3000000,
+      "min_free_mb": 4096,
+      "min_disk_mb": 10240,
+      "max_cpu_percent": 90,
+      "max_rpm": 120,
+      "route": {
+        "provider": "github",
+        "api_base_url": "https://api.github.com",
+        "repository": "example/cloud-pilot",
+        "installation_id": "00000000-0000-4000-8000-000000000001",
+        "environment": "paired-east",
+        "run_id": "run_example_east",
+        "coordinator": "service-east",
+        "orca_repository_id": "repo_east",
+        "worktree_root": "/srv/orca/worktrees/cloud-pilot",
+        "agent": "codex",
+        "model": "replace-with-fixed-model",
+        "verification_profile_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      }
+    },
+    {
+      "name": "west",
+      "account": "team",
+      "capacity": 2,
+      "account_limit": 3,
+      "daily_tokens": 1500000,
+      "reserve_tokens": 60000,
+      "daily_micros": 75000000,
+      "reserve_micros": 3000000,
+      "min_free_mb": 4096,
+      "min_disk_mb": 10240,
+      "max_cpu_percent": 90,
+      "max_rpm": 120,
+      "route": {
+        "provider": "github",
+        "api_base_url": "https://api.github.com",
+        "repository": "example/cloud-pilot",
+        "installation_id": "00000000-0000-4000-8000-000000000001",
+        "environment": "paired-west",
+        "run_id": "run_example_west",
+        "coordinator": "service-west",
+        "orca_repository_id": "repo_west",
+        "worktree_root": "/srv/orca/worktrees/cloud-pilot",
+        "agent": "codex",
+        "model": "replace-with-fixed-model",
+        "verification_profile_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      }
+    }
+  ]
+}

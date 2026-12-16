@@ -56,7 +56,13 @@ func (s *PostgresStore) ClaimProviderCheckProbe(ctx context.Context, workerID st
 			  AND lower(run.head_sha)=observation.head_sha
 			  AND lower(job.head_sha)=observation.head_sha
 			  AND ((observation.state='queued' AND observation.available_at<=now())
-			       OR (observation.state='observed' AND (run.created_at>now()-interval '24 hours' OR EXISTS (SELECT 1 FROM agent_task_acceptances a WHERE a.review_run_id=run.id AND a.head_sha=observation.head_sha AND a.state<>'superseded')) AND observation.available_at<=now())
+			       OR (observation.state='observed' AND (run.created_at>now()-interval '24 hours' OR EXISTS (
+ SELECT FROM orca_personal_receipts b JOIN agent_handoff_requests h ON h.id=b.handoff_id AND h.state='ready'
+ JOIN agent_tasks t ON t.id=h.task_id AND t.installation_id=job.installation_id AND t.repository=job.repository
+ JOIN review_requests q ON q.id=run.request_id AND q.current_run_id=run.id
+ WHERE b.action='report' AND b.head_sha=run.head_sha AND b.branch=job.head_ref AND b.decision=''
+ AND b.id=(SELECT id FROM orca_personal_receipts WHERE handoff_id=h.id ORDER BY created_at DESC,id DESC LIMIT 1)
+ ) OR EXISTS (SELECT 1 FROM agent_task_acceptances a WHERE a.review_run_id=run.id AND a.head_sha=observation.head_sha AND a.state<>'superseded')) AND observation.available_at<=now())
 			       OR (observation.state='running' AND observation.locked_until<now()))
 			ORDER BY observation.available_at,observation.run_id
 			FOR UPDATE OF observation SKIP LOCKED LIMIT 1
@@ -70,12 +76,12 @@ func (s *PostgresStore) ClaimProviderCheckProbe(ctx context.Context, workerID st
 		RETURNING observation.run_id,observation.attempt,observation.worker_id,
 		          job.id,job.tenant_id,job.installation_id,installation.external_id,
 		          installation.credential_ref,job.provider,job.api_base_url,
-		          job.repository,observation.head_sha`, workerID, lease.String()).Scan(
+		          job.repository,observation.head_sha,job.review_number,job.head_ref,job.base_ref`, workerID, lease.String()).Scan(
 		&target.RunID, &target.Attempt, &target.WorkerID,
 		&target.Job.ID, &target.Job.TenantID, &target.Job.InstallationID,
 		&target.Job.InstallationExternalID, &target.Job.CredentialRef,
 		&target.Job.Provider, &target.Job.APIBaseURL, &target.Job.Repository,
-		&target.Job.HeadSHA)
+		&target.Job.HeadSHA, &target.Job.ReviewNumber, &target.Job.HeadRef, &target.Job.BaseRef)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNoProviderCheckProbe
 	}
@@ -96,6 +102,11 @@ func (s *PostgresStore) CompleteProviderCheckProbe(ctx context.Context, target d
 		!nextAt.After(*observation.ObservedAt) || len(observation.Checks) > 200 {
 		return fmt.Errorf("provider check observation is invalid")
 	}
+	for _, check := range observation.Checks {
+		if check.ReviewNumber != 0 && check.ReviewNumber != target.Job.ReviewNumber {
+			return fmt.Errorf("provider check observation belongs to a different review")
+		}
+	}
 	checks, err := json.Marshal(observation.Checks)
 	if err != nil {
 		return fmt.Errorf("encode provider checks: %w", err)
@@ -114,9 +125,10 @@ func (s *PostgresStore) CompleteProviderCheckProbe(ctx context.Context, target d
 		    WHERE run.id=observation.run_id AND run.state='completed'
 		      AND lower(run.head_sha)=observation.head_sha
 		      AND lower(job.head_sha)=observation.head_sha
+		      AND job.review_number=$9 AND job.provider=$10 AND job.repository=$11
 		      AND installation.active=TRUE AND installation.verification_state='verified'
 		  )`, target.RunID, strings.ToLower(target.Job.HeadSHA), target.WorkerID,
-		target.Attempt, checks, observation.Truncated, observation.ObservedAt.UTC(), nextAt.UTC())
+		target.Attempt, checks, observation.Truncated, observation.ObservedAt.UTC(), nextAt.UTC(), target.Job.ReviewNumber, target.Job.Provider, target.Job.Repository)
 	if err != nil {
 		return fmt.Errorf("complete provider check observation: %w", err)
 	}

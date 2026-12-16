@@ -69,3 +69,39 @@ func TestCheckRetryEndpointPreservesRevisionAndAuthorizationErrors(t *testing.T)
 		}
 	}
 }
+
+type sessionFixtureStore struct {
+	recordingStore
+	err error
+	in  domain.SessionAction
+}
+
+func (s *sessionFixtureStore) ManageAgentSession(_ context.Context, _, _ string, _ uuid.UUID, in domain.SessionAction) (domain.SessionReceipt, error) {
+	s.in = in
+	return domain.SessionReceipt{SessionID: uuid.New(), TurnID: uuid.New()}, s.err
+}
+func TestAgentSessionActions(t *testing.T) {
+	backend := &sessionFixtureStore{}
+	server := New(backend, fixedAuthenticator{}, "secret", "gitlab-secret")
+	mux := http.NewServeMux()
+	server.Register(mux)
+	path := "/v1/tenants/acme/agent-tasks/" + uuid.NewString() + "/sessions"
+	action := `{"action":"analysis","request_id":"` + uuid.NewString() + `","plan_id":"` + uuid.NewString() + `"}`
+	for _, tc := range []struct {
+		body string
+		err  error
+		code int
+	}{
+		{`{"action":"approve_merge","permit_id":"` + uuid.NewString() + `","request_id":"` + uuid.NewString() + `","digest":"` + strings.Repeat("b", 40) + `","revision":3}`, nil, 202},
+		{action, nil, 202}, {action, store.ErrConflict, 409}, {action, store.ErrForbidden, 403}, {action, store.ErrNotFound, 404},
+		{`{"action":"analysis","prompt":"untrusted"}`, nil, 400}, {`{"action":"analysis","node":"selected"}`, nil, 400},
+	} {
+		backend.err = tc.err
+		backend.in = domain.SessionAction{}
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest("POST", path, strings.NewReader(tc.body)))
+		if w.Code != tc.code || tc.code == 400 && backend.in.Action != "" || tc.code == 202 && backend.in.RequestID == uuid.Nil {
+			t.Fatal(w.Code, backend.in)
+		}
+	}
+}

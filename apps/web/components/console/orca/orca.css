@@ -1,0 +1,1206 @@
+.oq {
+  --paper: var(--ls-surface);
+  --raised: var(--ls-surface-raised);
+  --line: var(--ls-line);
+  --sub: var(--ls-text-secondary);
+  --ink: var(--ls-text);
+  --wash: var(--ls-surface-muted);
+  --link: var(--ls-accent-hover);
+  --sel: var(--ls-surface-selected);
+  --float: 0 8px 26px -6px rgb(37 30 74 / 13%);
+  min-height: 100vh;
+  padding: 12px 16px 24px;
+  background: linear-gradient(var(--ls-canvas-tint), transparent 390px), var(--ls-canvas);
+  color: var(--ink);
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.oq * {
+  min-width: 0;
+}
+.oq :is(a, button, summary, select) {
+  cursor: pointer;
+  transition:
+    background 0.15s,
+    color 0.15s;
+}
+.oq :disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.oq :focus-visible {
+  outline: 2px solid var(--ls-accent);
+  outline-offset: 2px;
+}
+.oq svg {
+  flex-shrink: 0;
+  stroke-width: 1.75;
+}
+.oq svg:not([width="31"]) {
+  width: 18px;
+  height: 18px;
+}
+.oq
+  :is(
+    .oq-logo,
+    .oq-org,
+    .oq-top,
+    .oq-top nav,
+    .oq-search,
+    .oq-account summary,
+    .oq-account button,
+    .oq-account a,
+    .oq-actions,
+    .oq-between,
+    .oq-btn,
+    .oq-tabs,
+    .oq-tabs a,
+    .oq-head,
+    .oq-head h1,
+    .oq-panel h3,
+    .oq-sheet > a,
+    .oq-between > a,
+    .oq-sheet small,
+    .oq-person,
+    .oq-filters,
+    .oq-filters label,
+    .oq-list footer,
+    .oq-question strong,
+    .oq-ok,
+    .oq-tile
+  ) {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.oq-top,
+.oq-rail,
+.oq-panel {
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--paper);
+}
+.oq-top {
+  position: sticky;
+  z-index: 30;
+  top: 8px;
+  height: 56px;
+  padding: 0 17px;
+  gap: 20px;
+  background: var(--raised);
+  backdrop-filter: blur(28px);
+  box-shadow: var(--float);
+}
+.oq-logo {
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.6px;
+  padding-right: 22px;
+  border-right: 1px solid var(--line);
+  white-space: nowrap;
+}
+.oq-org {
+  width: 148px;
+  flex-shrink: 0;
+}
+.oq-org strong {
+  max-width: 112px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.oq-top nav {
+  padding: 3px;
+  background: var(--wash);
+  border-radius: 10px;
+  gap: 2px;
+}
+.oq-top nav a {
+  display: grid;
+  place-items: center;
+  width: clamp(74px, 7vw, 100px);
+  height: 32px;
+  font-weight: 500;
+  border-radius: 8px;
+  color: var(--sub);
+}
+.oq-search {
+  margin-left: auto;
+  width: min(21vw, 310px);
+  height: 34px;
+  border: 1px solid var(--ls-line-strong);
+  padding: 0 12px;
+  border-radius: 10px;
+  color: var(--sub);
+  font-size: 13px;
+  white-space: nowrap;
+}
+.oq-search kbd {
+  margin-left: auto;
+}
+.oq-search span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.oq-account {
+  position: relative;
+  border-left: 1px solid var(--line);
+  padding-left: 16px;
+}
+.oq-account summary {
+  color: var(--link);
+  font-weight: 600;
+}
+.oq-account summary::-webkit-details-marker {
+  display: none;
+}
+.oq-account .oq-panel {
+  position: absolute;
+  top: 40px;
+  right: 0;
+  width: 218px;
+  padding: 8px;
+  box-shadow: var(--float);
+}
+.oq-account :is(button, a) {
+  padding: 9px 12px;
+  border-radius: 9px;
+  width: 100%;
+}
+.oq-rail {
+  position: fixed;
+  top: 80px;
+  left: 16px;
+  width: 64px;
+  bottom: 16px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 14px 0;
+  gap: 14px;
+  overflow: auto;
+}
+.oq-rail :is(a, button) {
+  display: grid;
+  place-items: center;
+  flex: 0 0 42px;
+  width: 42px;
+  color: var(--sub);
+  border-radius: 11px;
+  position: relative;
+}
+.oq-rail button {
+  margin-top: auto;
+}
+.oq-rail svg:not([width="31"]) {
+  width: 22px;
+  height: 22px;
+}
+.oq-rail [aria-current]::before {
+  content: "";
+  width: 3px;
+  background: var(--ls-accent);
+  height: 28px;
+  position: absolute;
+  left: -11px;
+  border-radius: 2px;
+}
+.oq :is(.oq-rail, .oq-top nav, .oq-tabs, .oq-mobile) [aria-current],
+.oq .oq-tile[aria-current] {
+  color: var(--link);
+  background: var(--ls-accent-soft);
+}
+.oq
+  :is(
+    .oq-rail a,
+    .oq-rail button,
+    .oq-account a,
+    .oq-account button,
+    .oq-btn,
+    .oq-tile,
+    .oq-row,
+    .oq-tabs a,
+    .oq-top nav a
+  ):hover {
+  background: var(--sel);
+  color: var(--link);
+}
+.oq main {
+  max-width: 1560px;
+  margin: 0 auto;
+  padding: 26px 16px 0 92px;
+}
+.oq-head,
+.oq-between {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.oq-head {
+  align-items: flex-start;
+  margin-bottom: 24px;
+  gap: 18px;
+}
+.oq-head > div:first-child {
+  flex: 1 1 340px;
+}
+.oq-head h1 {
+  font-size: 31px;
+  line-height: 1.28;
+  font-weight: 700;
+  letter-spacing: -0.7px;
+  gap: 16px;
+}
+.oq-head h1 a {
+  display: inline-flex;
+}
+.oq-head h1 small {
+  letter-spacing: 0;
+  font-size: 14px;
+}
+.oq-head p {
+  margin-top: 10px;
+  color: var(--sub);
+}
+.oq-actions {
+  flex-wrap: wrap;
+  gap: 13px;
+}
+.oq-btn {
+  border: 1px solid var(--ls-line-strong);
+  border-radius: 10px;
+  padding: 8px 17px;
+  min-height: 38px;
+  font-size: 14px;
+  font-weight: 550;
+  background: var(--raised);
+  justify-content: center;
+  text-align: center;
+}
+.oq .oq-btn.primary,
+.oq .oq-btn.primary:hover {
+  color: white;
+  border: 0;
+  box-shadow: var(--float);
+  background: linear-gradient(145deg, #8362fc, #6039eb);
+  flex: 1;
+  min-height: 44px;
+}
+.oq .oq-btn.primary:hover {
+  filter: brightness(1.07);
+}
+.oq-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.83fr) minmax(370px, 1fr);
+  gap: 24px;
+  align-items: start;
+}
+.oq-mine {
+  grid-template-columns: minmax(440px, 1.13fr) minmax(0, 1.6fr);
+}
+.oq-detail {
+  grid-template-columns: minmax(0, 1.5fr) minmax(405px, 1fr);
+  margin-top: 22px;
+}
+.oq-result {
+  max-width: 800px;
+  margin-inline: auto;
+  grid-template-columns: 1fr;
+}
+.oq-workspace {
+  grid-template-columns: minmax(300px, 0.9fr) minmax(0, 2fr);
+}
+.oq-tabs {
+  overflow: auto;
+  border-bottom: 1px solid var(--line);
+  gap: 6px;
+  scrollbar-width: thin;
+}
+.oq-tabs a {
+  border-bottom: 3px solid transparent;
+  border-radius: 9px 9px 0 0;
+  padding: 0 14px;
+  height: 44px;
+  flex-shrink: 0;
+  font-weight: 550;
+  white-space: nowrap;
+}
+.oq .oq-tabs a[aria-current] {
+  border-color: var(--ls-accent);
+  background: var(--sel);
+}
+.oq main > .oq-tabs {
+  margin-bottom: 24px;
+}
+.oq-filters {
+  margin: 20px 0;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.oq :is(select, .oq-filters label, .oq-input, .oq-form textarea) {
+  min-height: 38px;
+  max-width: 100%;
+  border-radius: 10px;
+  background: var(--paper);
+  border: 1px solid var(--ls-line-strong);
+  padding: 8px 12px;
+  font-size: 13px;
+  color: var(--ink);
+  font-weight: 400;
+}
+.oq .oq-filters label {
+  flex: 2 1 160px;
+}
+.oq-filters input {
+  width: 100%;
+  outline: none;
+}
+.oq-filters label:focus-within,
+.oq-form textarea:focus {
+  border-color: var(--ls-accent);
+}
+.oq-filters select {
+  flex: 1 1 92px;
+  width: 110px;
+}
+.oq-filters button {
+  padding: 8px 10px;
+}
+.oq-filters .oq-btn:last-child {
+  display: none;
+}
+.oq-filters.expanded .oq-btn:last-child {
+  display: flex;
+}
+.oq-filters + .oq-tabs {
+  margin-bottom: 10px;
+}
+.oq-panel {
+  padding: 26px;
+  overflow-wrap: anywhere;
+}
+.oq .oq-list {
+  padding: 6px;
+  overflow: hidden;
+}
+.oq-row {
+  display: grid;
+  grid-template-columns: minmax(0, 2.25fr) minmax(90px, 0.87fr) minmax(86px, 0.9fr) minmax(110px, 1fr) 20px;
+  gap: 12px;
+  align-items: center;
+  min-height: 58px;
+  padding: 6px 14px;
+  border-radius: 8px;
+  position: relative;
+}
+.oq-row:not(.oq-columns)::after {
+  content: "";
+  position: absolute;
+  height: 1px;
+  background: var(--line);
+  inset: auto 15px 0;
+}
+.oq-row[aria-current] {
+  background: var(--sel);
+}
+.oq-row[aria-current]::before {
+  content: "";
+  position: absolute;
+  width: 3px;
+  left: 1px;
+  height: 78%;
+  background: var(--ls-accent);
+  border-radius: 4px;
+}
+.oq-columns {
+  font-size: 12px;
+  min-height: 42px;
+  background: var(--wash);
+  font-weight: 550;
+}
+.oq-columns span:first-child {
+  padding-left: 32px;
+}
+.oq-rowtitle {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+}
+.oq-rowtitle strong,
+.oq-rowtitle code,
+.oq-person span {
+  display: block;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.oq-rowtitle svg {
+  color: var(--link);
+}
+.oq-row.human .oq-rowtitle svg {
+  color: var(--ls-warning-text);
+}
+.oq code {
+  color: var(--sub);
+  font-size: 12px;
+  word-break: break-word;
+}
+.oq small,
+.oq-dl dt {
+  font-size: 13px;
+  color: var(--sub);
+  font-weight: 400;
+}
+.oq-row small {
+  font-size: 12px;
+}
+.oq-tag {
+  color: var(--ls-success-text);
+  display: inline-flex;
+  align-items: center;
+  width: fit-content;
+  border-radius: 24px;
+  font-size: 12px;
+  font-weight: 600;
+  gap: 6px;
+  padding: 3px 11px;
+  background: color-mix(in srgb, currentColor 11%, transparent);
+}
+.oq-tag::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  background: currentColor;
+  flex-shrink: 0;
+  border-radius: 100%;
+}
+.oq-tag.red {
+  color: var(--ls-critical-text);
+}
+.oq-tag.gold {
+  color: var(--ls-warning-text);
+}
+.oq-tag.purple {
+  color: var(--link);
+}
+.oq-tag.blue {
+  color: color-mix(in srgb, #448aff, var(--ink) 35%);
+}
+.oq-person {
+  font-size: 13px;
+  font-weight: 550;
+  gap: 8px;
+}
+.oq-person b {
+  display: grid;
+  place-items: center;
+  background: var(--ls-accent-soft);
+  color: var(--link);
+  border-radius: 50%;
+  width: 26px;
+  height: 26px;
+  flex-shrink: 0;
+}
+.oq-row:nth-child(3n) .oq-person b {
+  background: #e5484d22;
+  color: var(--ls-critical-text);
+}
+.oq-row:nth-child(3n + 1) .oq-person b {
+  background: #15986622;
+  color: var(--ls-success-text);
+}
+.oq-list footer {
+  padding: 13px 17px;
+  gap: 18px;
+}
+.oq-list footer small {
+  margin-right: auto;
+}
+.oq-list footer b {
+  color: var(--link);
+}
+.oq :is(.oq-stack, .oq-sheet, .oq-form) {
+  display: flex;
+  flex-direction: column;
+  gap: 19px;
+}
+.oq-sheet {
+  border-radius: 22px;
+  box-shadow: var(--float);
+  gap: 20px;
+}
+.oq-panel h2,
+.oq-stats h2 {
+  font-size: 22px;
+  font-weight: 650;
+  line-height: 1.35;
+}
+.oq-panel h3 {
+  font-size: 16px;
+  font-weight: 600;
+}
+.oq
+  :is(
+    .oq-between a,
+    .oq-sheet > a:not(.oq-btn),
+    .oq-stack > a:not(.oq-btn, .oq-tile),
+    .oq-sheet > .oq-between > code,
+    .oq-panel h3 svg,
+    .oq-notice a
+  ) {
+  font-size: 13px;
+  color: var(--link);
+  font-weight: 550;
+}
+.oq hr {
+  border: 0;
+  height: 1px;
+  background: var(--line);
+}
+.oq-dl {
+  display: grid;
+  grid-template-columns: 100px minmax(0, 1fr);
+  align-items: center;
+  gap: 14px 6px;
+}
+.oq-dl dd {
+  font-weight: 500;
+}
+.oq-question,
+.oq-proof,
+.oq-notice {
+  border-radius: 12px;
+  padding: 16px;
+  background: var(--wash);
+}
+.oq-question {
+  background: color-mix(in srgb, var(--ls-warning) 12%, var(--paper));
+  line-height: 1.75;
+}
+.oq-question strong {
+  color: var(--ls-warning-text);
+  font-size: 13px;
+}
+.oq-question p {
+  font-size: 15px;
+  font-weight: 550;
+  margin: 9px 0;
+  white-space: pre-wrap;
+}
+.oq .oq-ok,
+.oq-center svg {
+  color: var(--ls-success-text);
+  font-size: 13px;
+}
+.oq-progress {
+  display: flex;
+  padding: 10px 0;
+  margin: 0;
+}
+.oq-progress li {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  position: relative;
+  font-size: 12px;
+  color: var(--sub);
+}
+.oq-progress b {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  background: var(--wash);
+  border-radius: 50%;
+  border: 1px solid var(--line);
+  font-size: 11px;
+}
+.oq-progress li:not(:last-child)::after {
+  position: absolute;
+  content: "";
+  height: 2px;
+  background: var(--line);
+  top: 10px;
+  width: calc(100% - 22px);
+  left: calc(50% + 11px);
+}
+.oq-progress li.done::after {
+  background: var(--ls-success);
+}
+.oq-progress .done b {
+  background: #19ad791c;
+  color: var(--ls-success-text);
+  border: none;
+}
+.oq-progress .now {
+  color: var(--link);
+  font-weight: 600;
+}
+.oq-progress .now b {
+  background: #6944ef;
+  color: white;
+}
+.oq-mine .oq-row:not(.oq-columns) {
+  grid-template-columns: 1fr auto 20px;
+  min-height: 100px;
+  padding: 12px 18px;
+}
+.oq-mine .oq-columns,
+.oq-mine .oq-person,
+.oq-mine .oq-rowtitle svg,
+.oq-mine .oq-filters:not(.expanded) select {
+  display: none;
+}
+.oq-mine .oq-row > svg {
+  grid-column: 3;
+  grid-row: 1/3;
+}
+.oq-mine .oq-row small {
+  text-align: right;
+  grid-column: 2;
+  grid-row: 1;
+}
+.oq-mine .oq-tag {
+  grid-row: 2;
+}
+.oq-form label {
+  font-weight: 550;
+}
+.oq :is(.oq-input, .oq-form textarea) {
+  width: 100%;
+  display: block;
+  margin-top: 8px;
+  resize: vertical;
+  font-size: 14px;
+}
+.oq-proof p {
+  white-space: pre-wrap;
+  margin: 6px 0;
+}
+.oq-empty {
+  padding: 36px 14px;
+  text-align: center;
+  color: var(--sub);
+}
+.oq-notice {
+  background: var(--sel);
+  color: var(--sub);
+  line-height: 1.7;
+}
+.oq main > .oq-notice {
+  margin: 14px 0;
+}
+.oq-log {
+  padding: 8px 0 0 10px;
+}
+.oq-log li {
+  position: relative;
+  padding: 0 0 26px 28px;
+  border-left: 1px solid var(--line);
+}
+.oq-log li::before {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: -7px;
+  width: 13px;
+  height: 13px;
+  border: 3px solid var(--paper);
+  outline: 2px solid var(--ls-accent-soft);
+  border-radius: 50%;
+  background: var(--ls-accent);
+}
+.oq-log li:last-child {
+  border: 0;
+  padding-bottom: 0;
+}
+.oq-log code {
+  display: block;
+  margin-top: 7px;
+}
+.oq-log,
+.oq-panel > .oq-dl,
+.oq-panel > details,
+.oq-stack > .oq-filters {
+  margin-block: 6px;
+}
+.oq-pair,
+.oq-tiles,
+.oq-stats {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.oq-stats {
+  grid-template-columns: repeat(4, 1fr);
+}
+.oq-stats h2 {
+  font-size: 26px;
+  margin-top: 8px;
+}
+.oq-tile {
+  background: var(--wash);
+  border-radius: 12px;
+  padding: 16px;
+  gap: 14px;
+  text-align: left;
+  width: 100%;
+}
+.oq-tile + .oq-tile {
+  margin-top: 6px;
+}
+.oq-tiles .oq-tile {
+  margin-top: 0;
+  min-height: 86px;
+}
+.oq-tile > svg:first-child {
+  color: var(--link);
+}
+.oq-tile > :last-child {
+  margin-left: auto;
+}
+.oq-tile small {
+  display: block;
+}
+.oq-tile progress {
+  display: block;
+  width: 105px;
+  max-width: 100%;
+  height: 8px;
+  accent-color: var(--ls-accent);
+}
+.oq-center {
+  text-align: center;
+}
+.oq-center svg:not([width="31"]) {
+  width: 45px;
+  height: 45px;
+  margin: 6px auto 14px;
+}
+.oq-center .oq-btn {
+  margin-top: 18px;
+}
+.oq-drawer {
+  position: fixed;
+  inset: 12px 12px 12px auto;
+  width: min(500px, 96vw);
+  height: fit-content;
+  max-height: calc(100dvh - 24px);
+  background: transparent;
+  color: var(--ink);
+  border: 0;
+  border-radius: 22px;
+  margin-block: auto;
+}
+.oq-drawer::backdrop {
+  background: #17142b55;
+}
+.oq-drawer .oq-enlarge,
+.oq-mobile {
+  display: none !important;
+}
+.oq-x {
+  position: absolute;
+  right: 20px;
+  top: 22px;
+  padding: 6px;
+}
+body:has(.oq-drawer[open]) {
+  overflow: hidden;
+}
+@media (max-width: 1149px) {
+  .oq-rail,
+  .oq-side,
+  .oq-logo,
+  .oq-account span,
+  .oq-top kbd {
+    display: none;
+  }
+  .oq main {
+    padding-inline: 6px;
+  }
+  .oq-grid:not(.oq-workspace, .oq-detail) {
+    grid-template-columns: 1fr;
+  }
+  .oq-top {
+    gap: 14px;
+  }
+  .oq-detail {
+    grid-template-columns: minmax(0, 1.25fr) minmax(345px, 1fr);
+  }
+  .oq-panel {
+    padding: 20px;
+  }
+  .oq-search {
+    width: auto;
+    max-width: 210px;
+  }
+  .oq-actions {
+    gap: 8px;
+  }
+}
+@media (max-width: 860px) {
+  .oq-grid {
+    grid-template-columns: 1fr;
+  }
+  .oq-top nav a {
+    width: 66px;
+  }
+  .oq-search span {
+    display: none;
+  }
+  .oq-org {
+    width: auto;
+  }
+  .oq-logo {
+    display: none !important;
+  }
+  .oq-detail:not(.oq-result) > .oq-sheet {
+    grid-row: 1;
+  }
+  .oq-row:not(.oq-columns) {
+    grid-template-columns: minmax(0, 1fr) auto 16px;
+    min-height: 102px;
+    padding: 13px 15px;
+    gap: 10px;
+  }
+  .oq-row .oq-person,
+  .oq-rowtitle svg,
+  .oq-columns,
+  .oq-filters:not(.expanded) select {
+    display: none;
+  }
+  .oq-row > svg {
+    grid-column: 3;
+    grid-row: 1/3;
+  }
+  .oq-row small {
+    grid-column: 2;
+    grid-row: 2;
+    text-align: right;
+  }
+  .oq-row .oq-tag {
+    grid-column: 1;
+    grid-row: 2;
+  }
+  .oq-rowtitle {
+    grid-column: 1/3;
+  }
+  .oq-mine .oq-row small {
+    grid-row: 2;
+  }
+}
+@media (max-width: 700px) {
+  .oq {
+    padding: 6px 12px calc(86px + env(safe-area-inset-bottom));
+  }
+  .oq main {
+    padding: 22px 3px;
+  }
+  .oq-top {
+    height: 52px;
+    padding: 0 12px;
+    gap: 12px;
+  }
+  .oq-top nav,
+  .oq-head > .oq-actions,
+  .oq-head > .oq-btn {
+    display: none;
+  }
+  .oq-head h1 {
+    font-size: 26px;
+  }
+  .oq-head {
+    margin-bottom: 16px;
+  }
+  .oq-head small {
+    font-size: 12px;
+  }
+  .oq-tiles,
+  .oq-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .oq-tile {
+    gap: 7px;
+    padding: 12px;
+    flex-wrap: wrap;
+  }
+  .oq-tabs a {
+    font-size: 13px;
+    padding: 0 10px;
+  }
+  .oq-mobile {
+    position: fixed;
+    display: flex !important;
+    justify-content: space-around;
+    inset: auto 0 0;
+    z-index: 20;
+    padding: 9px 0 calc(9px + env(safe-area-inset-bottom));
+    background: var(--paper);
+    border-top: 1px solid var(--line);
+  }
+  .oq-mobile a {
+    display: grid;
+    place-items: center;
+    gap: 5px;
+    padding: 6px 16px;
+    color: var(--sub);
+    font-size: 12px;
+    border-radius: 12px;
+  }
+  .oq-mobile svg:not([width="31"]) {
+    width: 21px;
+    height: 21px;
+  }
+  .oq .oq-list {
+    padding: 0;
+    border: 0;
+    background: transparent;
+    display: grid;
+    gap: 12px;
+  }
+  .oq-row:not(.oq-columns) {
+    background: var(--paper);
+    border-radius: 16px;
+    border: 1px solid var(--line);
+  }
+  .oq-row:not(.oq-columns)::after {
+    display: none;
+  }
+  .oq-row[aria-current]::before {
+    left: 0;
+    top: 20%;
+  }
+  .oq-rowtitle {
+    font-size: 16px;
+  }
+  .oq-rowtitle > span {
+    display: flex;
+    flex-direction: column-reverse;
+    gap: 6px;
+  }
+  .oq-list footer {
+    padding: 9px;
+    gap: 11px;
+  }
+  .oq-detail,
+  .oq-stack,
+  .oq-sheet {
+    gap: 16px;
+  }
+  .oq-panel {
+    padding: 17px;
+  }
+  .oq-sheet h2 {
+    font-size: 21px;
+  }
+  .oq-drawer {
+    inset: 0;
+    width: 100%;
+    height: 100dvh;
+    max-width: 100%;
+    max-height: 100dvh;
+    border-radius: 0;
+    background: var(--paper);
+  }
+  .oq-drawer .oq-sheet {
+    border: none;
+    box-shadow: none;
+    padding: 28px 20px;
+  }
+  .oq-drawer .oq-actions .oq-btn {
+    padding: 10px;
+  }
+  .oq-dl {
+    grid-template-columns: 80px minmax(0, 1fr);
+  }
+  .oq-form textarea {
+    font-size: 16px;
+  }
+}
+
+.oq-setup main {
+  max-width: 1230px;
+  padding: 60px 18px;
+}
+.oq-setup .oq-top > :last-child {
+  margin-left: auto;
+}
+.oq-setup aside progress {
+  accent-color: var(--ls-accent);
+  width: 100%;
+}
+.oq-setup ol .oq-tile {
+  background: none;
+}
+.oq-setup ol .oq-tile span {
+  margin: 0;
+}
+.oq-setup .oq-sheet > section {
+  border: 0;
+  border-radius: 14px;
+}
+@media (max-width: 1149px) {
+  .oq .oq-logo {
+    display: none;
+  }
+}
+@media (max-width: 860px) {
+  .oq .oq-mine .oq-row small {
+    grid-row: 2;
+  }
+  .oq-setup main {
+    padding: 25px 6px;
+  }
+  .oq-setup aside ol {
+    display: none;
+  }
+}
+@media (max-width: 700px) {
+  .oq .oq-top nav {
+    display: none;
+  }
+  .oq .oq-head > .oq-actions,
+  .oq .oq-head > .oq-btn {
+    display: none;
+  }
+}
+
+.oq .oq-mine .oq-person {
+  display: none;
+}
+.oq .oq-sheet {
+  gap: 18px;
+}
+.oq .oq-sheet > .oq-actions:last-child .oq-btn {
+  height: 44px;
+}
+.oq .oq-sheet .oq-question small {
+  display: none;
+}
+.oq-detail .oq-sheet .oq-question small {
+  display: flex;
+}
+.oq .oq-panel .oq-tile .oq-person {
+  flex: 1;
+}
+.oq .oq-tile progress,
+.oq progress {
+  appearance: none;
+  border: 0;
+  border-radius: 8px;
+  height: 7px;
+  background: var(--ls-accent-soft);
+}
+.oq progress::-webkit-progress-bar {
+  background: var(--ls-accent-soft);
+  border-radius: 8px;
+}
+.oq progress::-webkit-progress-value {
+  background: var(--ls-accent);
+  border-radius: 8px;
+}
+.oq .oq-rowtitle > span {
+  flex: 1;
+}
+@media (max-width: 860px) {
+  .oq .oq-row .oq-person {
+    display: none;
+  }
+  .oq .oq-mine .oq-row small {
+    grid-column: 2;
+    grid-row: 2;
+  }
+  .oq .oq-mine .oq-rowtitle {
+    grid-column: 1/3;
+  }
+}
+@media (max-width: 700px) {
+  .oq .oq-row:not(.oq-columns) {
+    grid-template-columns: auto 1fr 20px;
+  }
+  .oq .oq-mine .oq-row:not(.oq-columns) {
+    grid-template-columns: auto 1fr 20px;
+  }
+  .oq .oq-rowtitle {
+    grid-column: 1/3;
+  }
+  .oq .oq-rowtitle strong {
+    white-space: normal;
+  }
+  .oq .oq-mine .oq-row:not(.oq-columns) {
+    padding: 11px 15px;
+  }
+  .oq .oq-row small {
+    text-align: left;
+  }
+  .oq:has(.oq-answer-head) .oq-mobile,
+  .oq .oq-answer-head + .oq-tabs {
+    display: none !important;
+  }
+  .oq .oq-answer-head h1 {
+    font-size: 22px;
+  }
+  .oq .oq-answer-head {
+    margin: 0;
+  }
+  .oq .oq-answer-head ~ .oq-detail .oq-sheet > .oq-dl {
+    display: none;
+  }
+  .oq .oq-answer-head ~ .oq-detail .oq-sheet .oq-form textarea {
+    min-height: 84px;
+  }
+  .oq .oq-detail .oq-sheet .oq-tag {
+    flex-shrink: 0;
+  }
+  .oq .oq-mine .oq-tabs {
+    justify-content: space-between;
+  }
+  .oq .oq-mine .oq-tabs a {
+    padding-inline: 8px;
+    font-size: 12px;
+  }
+  .oq .oq-mine .oq-tabs svg {
+    display: none;
+  }
+  .oq .oq-mine .oq-filters {
+    margin-block: 12px;
+  }
+  .oq .oq-mine .oq-list {
+    gap: 9px;
+  }
+  .oq .oq-mine .oq-rowtitle {
+    gap: 0;
+  }
+  .oq .oq-mine .oq-row[aria-current] {
+    border-color: var(--ls-accent);
+  }
+}
+.oq-node-metrics {
+  grid-template-columns: min(46%, 144px) minmax(0, 1fr);
+}
+.oq-capacity {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(142px, 100%), 1fr));
+  gap: 16px;
+  max-height: 156px;
+  overflow: auto;
+}
+.oq-usage {
+  overflow-wrap: anywhere;
+  min-width: 0;
+  text-align: left;
+  padding: 8px 12px;
+  border-radius: 10px;
+}
+.oq-usage[aria-current],
+.oq-usage:hover {
+  background: var(--sel);
+}
+.oq-usage progress {
+  width: 100%;
+  display: block;
+  margin-top: 8px;
+}

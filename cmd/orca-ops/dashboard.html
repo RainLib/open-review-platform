@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Orca 运行管理 · Open Review</title>
+<style>
+body{margin:36px auto;padding:0 20px;max-width:1160px;background:#f1f5f8;color:#132d41;font:15px/1.65 system-ui}
+header,form,section{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}h1,h2,h3,p{margin:0}
+article{background:white;border:1px solid #d2dfe9;border-radius:14px;margin:24px 0;padding:24px}small,aside{color:#4b6377}
+main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,370px),1fr));gap:16px;margin-top:18px}
+div{background:#f5f8fa;padding:18px;border-radius:10px;overflow-wrap:anywhere}b{color:#a84a13}.ready,a{color:#04695d}
+button{background:#134e53;color:white;border:0;border-radius:6px;padding:8px 16px;cursor:pointer}progress{width:100%;accent-color:#038878}
+hr{border:none;border-bottom:1px solid #dae2ea;margin:20px 0}form{justify-content:flex-start;margin-top:12px}
+</style>
+<header><h1>Orca 运行管理</h1><a href="/">刷新状态</a></header>
+<aside>本机管理 · 仅显示已登记的节点池。跨主机指令异步执行，请刷新确认状态。排空停止接新任务，暂停还会阻止后续发布。恢复前须在交付主机复查身份。</aside>
+{{range .}}{{$p:=.}}<article><header><h2>{{.Repo}}</h2><small>{{if .Stale}}报告已过期 · {{end}}{{.Provider}} · {{.Report.Mode}} · {{.Report.At.Format "15:04:05 UTC"}}</small></header>
+<main>{{range .Report.Nodes}}<div><section><h3>{{.Name}}</h3><b class="{{.State}}">{{.State}}</b></section>
+<small>{{.Run}} · {{.Agent}} / {{.Model}}</small>
+<p>执行槽 {{.Active}} / {{.Capacity}} · 账号 {{.Account}} {{.AccountActive}} / {{.AccountLimit}}</p>
+<progress max="{{.Capacity}}" value="{{.Active}}"></progress>
+<p>预留 Token {{.ReservedTokens}} / {{.DailyTokens}}</p>
+{{with .Metrics}}<p>CPU {{.CPU}}% · 可用内存 {{.FreeMB}} MB · 磁盘 {{.DiskMB}} MB</p>
+<p>进程 {{.Processes}} · Thread {{.Threads}} · Turn {{.Active}} · 待答 {{.Waiting}}</p>
+<p>测试槽 {{.Tests}} · 请求/分钟 {{.RPM}}</p>{{else}}<p>暂无有效资源样本</p>{{end}}
+<form method="post"><input type="hidden" name="pool" value="{{$p.Index}}"><input type="hidden" name="policy" value="{{$p.ID}}"><input type="hidden" name="run" value="{{.Run}}"><input type="hidden" name="node" value="{{.Name}}"><button name="action" value="drain">排空</button><button name="action" value="pause">暂停</button></form></div>{{end}}</main>
+<hr><h3>Issue 准入</h3><aside>补偿第 {{.Page}} 页 · 连续失败 {{.Failures}} 次 · {{if .Configured}}已配置{{else}}沿用仓库策略{{end}}</aside>
+<form method="post"><input type="hidden" name="pool" value="{{.Index}}"><input type="hidden" name="policy" value="{{.ID}}">
+<label><input type="checkbox" name="shadow" {{if .Shadow}}checked{{end}}>仅观察</label><label><input type="checkbox" name="scan" {{if .Scan}}checked{{end}}>补偿扫描</label>
+<button name="action" value="settings">保存准入设置</button></form>
+<main><div><h3>最近分流</h3>{{range .Observations}}<p>{{.}}</p>{{else}}暂无记录{{end}}</div><div><h3>任务与合并评估</h3>{{range .Tasks}}<p>{{.}}</p>{{else}}暂无任务{{end}}</div></main></article>{{end}}</html>

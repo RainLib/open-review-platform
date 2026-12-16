@@ -5,14 +5,18 @@ import (
 	"log"
 	"log/slog"
 	stdhttp "net/http"
+	"os"
 	"time"
 
+	"github.com/RainLib/open-review-platform/internal/agenttasksource"
 	"github.com/RainLib/open-review-platform/internal/api"
 	"github.com/RainLib/open-review-platform/internal/config"
 	"github.com/RainLib/open-review-platform/internal/credentialcleanup"
+	"github.com/RainLib/open-review-platform/internal/credentials"
 	"github.com/RainLib/open-review-platform/internal/domain"
 	"github.com/RainLib/open-review-platform/internal/identity"
 	"github.com/RainLib/open-review-platform/internal/observability"
+	"github.com/RainLib/open-review-platform/internal/orcarouting"
 	"github.com/RainLib/open-review-platform/internal/providercredentials"
 	"github.com/RainLib/open-review-platform/internal/store"
 	"github.com/go-kratos/kratos/v2"
@@ -33,6 +37,12 @@ func main() {
 		log.Fatal(err)
 	}
 	defer database.Close()
+	resolver, err := credentials.New(cfg, database)
+	if err != nil {
+		log.Fatal(err)
+	}
+	database.ConfigureParentReader((agenttasksource.Resolver{Resolver: resolver, AllowGitLabHTTP: cfg.GitLab.AllowHTTP}).CheckPlannerParent)
+
 	// The API remains online during the three-container authentication mode.
 	// Keep abandoned OAuth credentials bounded without a separate worker;
 	// the store's row locks and installation recheck make concurrent API
@@ -61,7 +71,22 @@ func main() {
 	mux.Handle("GET /metrics", metrics.PrometheusHandler(database))
 	controlAPI := api.NewWithProviderAPIURLsAndProviderAuthorizationAndGitLabHTTP(database, authenticator, cfg.GitHub.Secret, cfg.GitLab.Secret, cfg.GitHub.APIURL, cfg.GitLab.APIURL, cfg.ProviderAuthorizationSecret, cfg.GitLabInstallationIdentitySecret, cfg.GitLab.AllowHTTP)
 	controlAPI.SetGitLabDeploymentTokenAvailable(cfg.GitLab.DeploymentTokenAvailable)
-	controlAPI.SetAgentTaskAdapterCallback(cfg.AgentTask.AdapterCallbackSecret, cfg.AgentTask.LeaseDuration)
+	catalog, e := orcarouting.Load(os.Getenv("AGENT_TASK_ORCA_ROUTES"))
+	if e != nil {
+		log.Fatal(e)
+	}
+	if catalog != nil {
+		secrets := map[string]string{}
+		for _, route := range catalog {
+			secrets[route.Binding] = os.Getenv(route.SecretEnv)
+		}
+		if cfg.AgentTask.AdapterCallbackSecret != "" || cfg.AgentTask.LeaseDuration < 15*time.Second {
+			log.Fatal("use only scoped callbacks with Orca routes and a valid lease")
+		}
+		controlAPI.SetOrcaCallbacks(secrets, cfg.AgentTask.LeaseDuration)
+	} else {
+		controlAPI.SetAgentTaskAdapterCallback(cfg.AgentTask.AdapterCallbackSecret, cfg.AgentTask.LeaseDuration)
+	}
 	if cfg.ProviderCredentialEncryptionKey != "" {
 		cipher, err := providercredentials.New(cfg.ProviderCredentialEncryptionKey)
 		if err != nil {

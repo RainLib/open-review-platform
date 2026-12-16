@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/RainLib/open-review-platform/internal/domain"
 	"github.com/google/uuid"
@@ -106,6 +107,11 @@ func (s *PostgresStore) ListProviderIssueAnalyses(ctx context.Context, actor, te
 		&counts.DeliveryFailures, &counts.SkippedDeliveries, &counts.ConnectionBlocked, &counts.NeedsAttention); err != nil {
 		return domain.ProviderIssueAnalysisPage{}, fmt.Errorf("count provider issue attention conditions: %w", err)
 	}
+	var beforeTime *time.Time
+	var beforeID uuid.UUID
+	if filter.Before != nil {
+		beforeTime, beforeID = &filter.Before.UpdatedAt, filter.Before.ID
+	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT job.id,job.installation_id,job.provider,job.api_base_url,job.repository,
 		       job.issue_number,job.revision,job.analysis_attempt,job.action,job.title,job.author,job.labels,
@@ -142,9 +148,10 @@ func (s *PostgresStore) ListProviderIssueAnalyses(ctx context.Context, actor, te
 		WHERE job.tenant_id=$1
 		  AND ($2='' OR job.state=$2 OR ($2='needs_attention' AND (job.state='failed' OR delivery.exhausted OR skipped.completed OR connection.blocked)))
 		  AND ($3='' OR lower(concat_ws(' ',job.repository,job.title,job.author,job.issue_number::text)) LIKE '%%' || lower($3) || '%%')
+		  AND ($6::timestamptz IS NULL OR (job.updated_at,job.id)<($6::timestamptz,$7::uuid))
 		GROUP BY job.id,delivery.exhausted,skipped.completed,connection.blocked
 		ORDER BY job.updated_at DESC,job.id DESC
-		LIMIT $4`, tenantID, filter.State, strings.TrimSpace(filter.Query), filter.Limit, domain.QuorumQueueRedeliveryLimit+1)
+		LIMIT $4`, tenantID, filter.State, strings.TrimSpace(filter.Query), filter.Limit+1, domain.QuorumQueueRedeliveryLimit+1, beforeTime, beforeID)
 	if err != nil {
 		return domain.ProviderIssueAnalysisPage{}, fmt.Errorf("list provider issue analyses: %w", err)
 	}
@@ -164,7 +171,13 @@ func (s *PostgresStore) ListProviderIssueAnalyses(ctx context.Context, actor, te
 	if err := rows.Err(); err != nil {
 		return domain.ProviderIssueAnalysisPage{}, fmt.Errorf("iterate provider issue analyses: %w", err)
 	}
-	return domain.ProviderIssueAnalysisPage{Items: items, Counts: counts}, nil
+	page := domain.ProviderIssueAnalysisPage{Items: items, Counts: counts}
+	if len(items) > filter.Limit {
+		page.Items = items[:filter.Limit]
+		last := page.Items[filter.Limit-1]
+		page.Next = &domain.ProviderIssuePosition{UpdatedAt: last.UpdatedAt.UTC(), ID: last.ID}
+	}
+	return page, nil
 }
 
 func (s *PostgresStore) GetProviderIssueAnalysis(ctx context.Context, actor, tenantSlug string, analysisID uuid.UUID) (domain.ProviderIssueAnalysisDetail, error) {
@@ -194,6 +207,9 @@ func (s *PostgresStore) GetProviderIssueAnalysis(ctx context.Context, actor, ten
 	if err != nil {
 		return domain.ProviderIssueAnalysisDetail{}, fmt.Errorf("get provider issue analysis: %w", err)
 	}
+	if canManageAgentTasks(role) {
+		detail.Body = &retainedBody
+	}
 	detail.RetryReadiness.RoleAllowed = canRetryProviderIssue(role)
 	if err := s.pool.QueryRow(ctx, `
 		SELECT EXISTS(SELECT 1 FROM provider_installations
@@ -212,18 +228,17 @@ func (s *PostgresStore) GetProviderIssueAnalysis(ctx context.Context, actor, ten
 	), 'disabled')`, tenantID, detail.Provider, detail.APIBaseURL, detail.Repository).Scan(&detail.AgentAdmission.PolicyMode); err != nil {
 		return domain.ProviderIssueAnalysisDetail{}, fmt.Errorf("load provider Issue Agent policy: %w", err)
 	}
-	issueRevisions := []string{
-		domain.AgentIssueRevision(detail.Provider, detail.APIBaseURL, detail.Repository, detail.IssueNumber, detail.Title, retainedBody),
-		domain.AgentAutomaticIssueRevision(detail.Provider, detail.APIBaseURL, detail.Repository, detail.IssueNumber, detail.Title, retainedBody, detail.Labels),
-	}
+	textRevision := domain.AgentIssueRevision(detail.Provider, detail.APIBaseURL, detail.Repository, detail.IssueNumber, detail.Title, retainedBody)
+	automaticRevision := domain.AgentAutomaticIssueRevision(detail.Provider, detail.APIBaseURL, detail.Repository, detail.IssueNumber, detail.Title, retainedBody, detail.Labels)
 	taskRows, err := s.pool.Query(ctx, `
 		SELECT id,state FROM agent_tasks
 		WHERE tenant_id=$1 AND installation_id=$2 AND provider=$3 AND api_base_url=$4
 		  AND repository=$5 AND origin_kind='issue' AND origin_number=$6
-		  AND origin_revision=ANY($7::text[]) AND intent='implement'
+		  AND intent='implement' AND (origin_revision IN ($7,$8) OR EXISTS (
+			SELECT 1 FROM agent_task_interactions i WHERE i.task_id=agent_tasks.id AND i.label_event_text_revision=$7))
 		ORDER BY created_at DESC,id DESC LIMIT 2`, tenantID, detail.InstallationID,
 		detail.Provider, detail.APIBaseURL, detail.Repository, detail.IssueNumber,
-		issueRevisions)
+		textRevision, automaticRevision)
 	if err != nil {
 		return domain.ProviderIssueAnalysisDetail{}, fmt.Errorf("load provider Issue Agent task: %w", err)
 	}
@@ -507,7 +522,7 @@ func (s *PostgresStore) RecordProviderIssueReaction(ctx context.Context, input d
 }
 
 func (s *PostgresStore) EnqueueProviderIssueAnalysis(ctx context.Context, event domain.ProviderIssueEvent) (domain.ProviderIssueAnalysisEnqueue, error) {
-	if !event.Valid() {
+	if !event.Valid() || !providerIssueScope(event.Provider, event.APIBaseURL, event.Repository).Valid() {
 		return domain.ProviderIssueAnalysisEnqueue{}, fmt.Errorf("provider issue event is invalid")
 	}
 	tx, err := s.pool.Begin(ctx)
@@ -520,12 +535,7 @@ func (s *PostgresStore) EnqueueProviderIssueAnalysis(ctx context.Context, event 
 	if err != nil {
 		return domain.ProviderIssueAnalysisEnqueue{}, err
 	}
-	var deliveryID uuid.UUID
-	err = tx.QueryRow(ctx, `
-		INSERT INTO webhook_deliveries (provider, delivery_id, event_name, payload, received_at)
-		VALUES ($1,$2,$3,$4::jsonb,$5)
-		ON CONFLICT (provider,delivery_id) DO NOTHING
-		RETURNING id`, event.Provider, event.DeliveryID, event.EventName, string(event.Payload), event.ReceivedAt).Scan(&deliveryID)
+	deliveryID, err := recordProviderIssueDeliveryTx(ctx, tx, event)
 	if errors.Is(err, pgx.ErrNoRows) {
 		if err := tx.Commit(ctx); err != nil {
 			return domain.ProviderIssueAnalysisEnqueue{}, fmt.Errorf("commit duplicate provider issue delivery: %w", err)

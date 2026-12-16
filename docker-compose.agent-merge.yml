@@ -1,0 +1,31 @@
+# Explicit opt-in overlay for the trusted merge writer; combine with the core
+# compose file after deploying the matching merge-store migration.
+services:
+  agent-merge-worker:
+    profiles: [agent-merge]
+    image: ${OPEN_REVIEW_AGENT_MERGE_IMAGE:-open-review-platform-agent-merge:local}
+    build:
+      context: .
+      dockerfile: Dockerfile.agent-merge-worker
+    environment:
+      CONTROL_DATABASE_URL: postgres://openreview:openreview@postgres:5432/openreview?sslmode=disable
+      AGENT_MERGE_GITHUB_ENABLED: ${AGENT_MERGE_GITHUB_ENABLED:-false}
+      AGENT_MERGE_GITLAB_ENABLED: ${AGENT_MERGE_GITLAB_ENABLED:-false}
+      AGENT_MERGE_GITLAB_PROJECT_IDS: ${AGENT_MERGE_GITLAB_PROJECT_IDS:-}
+      AGENT_MERGE_GITLAB_VERSION: ${AGENT_MERGE_GITLAB_VERSION:-}
+      AGENT_MERGE_GITHUB_WRITE_ENABLED: ${AGENT_MERGE_GITHUB_WRITE_ENABLED:-false}
+      AGENT_MERGE_GITLAB_WRITE_ENABLED: ${AGENT_MERGE_GITLAB_WRITE_ENABLED:-false}
+      AGENT_MERGE_ALLOW_PRIVATE_NETWORKS: ${AGENT_MERGE_ALLOW_PRIVATE_NETWORKS:-false}
+      GITLAB_API_URL: ${GITLAB_API_URL:-}
+      GITLAB_OAUTH_BASE_URL: ${GITLAB_OAUTH_BASE_URL:-}
+      GITLAB_OAUTH_CLIENT_ID: ${GITLAB_OAUTH_CLIENT_ID:-}
+      GITLAB_OAUTH_CLIENT_SECRET: ${GITLAB_OAUTH_CLIENT_SECRET:-}
+      PROVIDER_CREDENTIAL_ENCRYPTION_KEY: ${PROVIDER_CREDENTIAL_ENCRYPTION_KEY:-}
+      AGENT_MERGE_WORKER_ID: ${AGENT_MERGE_WORKER_ID:-agent-merge-worker-1}
+      OPEN_REVIEW_BUILD_VERSION: ${OPEN_REVIEW_BUILD_VERSION:-development}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]

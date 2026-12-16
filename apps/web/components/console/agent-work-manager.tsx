@@ -3,6 +3,8 @@
 import { useUiLanguage, useWorkflowStatus, useWorkflowText } from "@/components/console/ui-language-context";
 
 import Link from "next/link";
+import { TaskBoard, TaskPath } from "./agent-task-flow";
+import { nextStep, taskURL } from "@/lib/agent-flow";
 import { SectionDisclosure } from "./section-disclosure";
 import { TabStateRouter } from "./tab-state-router";
 import { useCallback, useEffect, useState, useTransition } from "react";
@@ -23,6 +25,7 @@ import {
 import type {
   AgentTask,
   AgentTaskData,
+  TaskQueue,
   AgentTaskDetail,
   AgentTaskPolicy,
   AgentTaskPlanSections,
@@ -42,16 +45,22 @@ type Notice = { tone: "error" | "success"; message: string } | undefined;
 export function AgentWorkManager({
   data,
   org,
+  waiting = "",
 }: {
   data: AgentTaskData;
+  waiting?: TaskQueue;
   org: string;
 }) {
   const t = useWorkflowText();
   const router = useRouter();
   const [notice, setNotice] = useState<Notice>();
   const [pending, startTransition] = useTransition();
+  const zh = useUiLanguage() === "zh-CN";
+  const humanOnly = waiting !== "";
   const isOperational = data.source === "live" || data.source === "partial";
-  const watching = isOperational && agentTaskNeedsLiveRefresh(data.tasks, data.selected?.task);
+  const watching = isOperational && (humanOnly || data.tasks.some(task => task.flow?.action || task.flow?.delivery === "reviewing") || agentTaskNeedsLiveRefresh(data.tasks, data.selected?.task) ||
+    data.selected?.sessions?.some(s => (s.controller === "orca" && !s.detached) ||
+      s.question || s.turns?.some(turn => ["queued", "running", "stopping"].includes(turn.state))));
   const emptyQueueStage = agentTaskEmptyQueueStage(data);
 
   const refresh = () => startTransition(() => router.refresh());
@@ -108,11 +117,22 @@ export function AgentWorkManager({
               </button>
             </div>
           </div>
-          {data.tasks.length ? (
+          <nav className="flex flex-wrap items-center gap-2 border-b border-[var(--ls-line)] px-4 py-3 text-xs font-semibold">
+            {([["", "全部任务", "All tasks"], ["human", "待人工处理", "Needs input"], ["mine", "我的待办", "My tasks"], ["escalated", "已升级", "Escalated"], ["unassigned", "缺少处理人", "No handler"]] as const).map(([key, cnLabel, enLabel]) =>
+              <Link key={key} aria-current={waiting === key ? "page" : undefined}
+              className={cn("luminous-focus rounded-lg px-3 py-2", waiting === key ? "bg-[var(--ls-accent)] text-white" : "bg-[var(--ls-surface-muted)] hover:underline")}
+              href={taskURL(org, key)}>
+              {zh ? cnLabel : enLabel}
+            </Link>)}
+            {data.selectedTaskRequested && <Link className="luminous-focus text-[var(--ls-accent)]" href={taskURL(org,waiting,data.taskCursor)}>{zh ? "返回看板" : "Back to board"}</Link>}
+          </nav>
+          {data.tasks.length && !data.selectedTaskRequested ? (
+            <TaskBoard org={org} waiting={waiting} tasks={data.tasks} cursor={data.taskCursor} />
+          ) : data.tasks.length ? (
             <div className="divide-y divide-[var(--ls-line)] xl:max-h-[65vh] xl:overflow-y-auto">
               {data.tasks.map((task) => (
                 <TaskRow
-                  href={`/${encodeURIComponent(org)}/agent-work?task=${encodeURIComponent(task.id)}${data.taskCursor ? `&cursor=${encodeURIComponent(data.taskCursor)}` : ""}`}
+                  href={taskURL(org,waiting,data.taskCursor,task.id)}
                   key={task.id}
                   selected={data.selected?.task.id === task.id}
                   task={task}
@@ -121,6 +141,11 @@ export function AgentWorkManager({
             </div>
           ) : data.availability.tasks && data.taskCursor ? (
             <p className="px-5 py-8 text-sm text-[var(--ls-text-secondary)]">{t("No older Agent tasks on this page. Return to the latest tasks below.")}</p>
+          ) : data.availability.tasks && humanOnly ? (
+            <p className="p-5 text-sm text-[var(--ls-text-secondary)]">{waiting === "mine" ? (zh ? "当前没有需要你跟进或处理的任务" : "No tasks assigned to you") :
+              waiting === "escalated" ? (zh ? "当前没有已升级的任务" : "No escalated tasks") :
+              waiting === "unassigned" ? (zh ? "当前没有缺少处理人的任务" : "No tasks are missing a handler") :
+              (zh ? "当前没有待人工处理的任务" : "No tasks need human input")}</p>
           ) : data.availability.tasks ? (
             <div className="px-5 py-8 text-sm text-[var(--ls-text-secondary)]">
               <p className="font-medium text-[var(--ls-text)]">{t("No Agent tasks yet")}</p>
@@ -142,8 +167,8 @@ export function AgentWorkManager({
           )}
           {data.taskCursor || (data.availability.tasks && data.nextTaskCursor) ? (
             <nav aria-label={t("Agent task history")} className="flex items-center justify-between gap-3 border-t border-[var(--ls-line)] px-5 py-3 text-xs font-semibold">
-              {data.taskCursor ? <Link className="luminous-focus text-[var(--ls-accent)] hover:underline" href={`/${encodeURIComponent(org)}/agent-work`}>{t("Latest tasks")}</Link> : <span />}
-              {data.nextTaskCursor ? <Link className="luminous-focus text-[var(--ls-accent)] hover:underline" href={`/${encodeURIComponent(org)}/agent-work?cursor=${encodeURIComponent(data.nextTaskCursor)}`}>{t("Older tasks →")}</Link> : <span className="text-[var(--ls-text-tertiary)]">{t("End of history")}</span>}
+              {data.taskCursor ? <Link className="luminous-focus text-[var(--ls-accent)] hover:underline" href={taskURL(org,waiting)}>{t("Latest tasks")}</Link> : <span />}
+              {data.nextTaskCursor ? <Link className="luminous-focus text-[var(--ls-accent)] hover:underline" href={taskURL(org,waiting,data.nextTaskCursor)}>{t("Older tasks →")}</Link> : <span className="text-[var(--ls-text-tertiary)]">{t("End of history")}</span>}
             </nav>
           ) : null}
         </section>
@@ -213,7 +238,7 @@ function agentInstallationLabel(installation: ProviderInstallation): string {
   return `${provider} · ${installation.repository_scope} · ${endpoint} · ${installation.id.slice(-8)}`;
 }
 
-function PolicyForm({
+export function PolicyForm({
   disabled,
   installations,
   policies,
@@ -226,6 +251,7 @@ function PolicyForm({
   onSaved: () => void;
   org: string;
 }) {
+  const policyLanguage = useUiLanguage();
   const t = useWorkflowText();
   const [installationID, setInstallationID] = useState(
     installations[0]?.id ?? "",
@@ -250,6 +276,7 @@ function PolicyForm({
   const [maxAttempts, setMaxAttempts] = useState(1);
   const [workflowEnabled, setWorkflowEnabled] = useState(false);
  const [requireCriterionEvidence,setRequireCriterionEvidence]=useState(true);
+  const [autoMergeLowRisk, setAutoMergeLowRisk] = useState(false);
   const [repairCycles, setRepairCycles] = useState(2);
   const [taskAttempts, setTaskAttempts] = useState(3);
   const [requiredChecks, setRequiredChecks] = useState("");
@@ -326,6 +353,7 @@ function PolicyForm({
     setMaxAttempts(existing?.max_attempts ?? 1);
     setWorkflowEnabled(existing?.workflow?.enabled ?? false);
  setRequireCriterionEvidence(existing?.workflow ? existing.workflow.require_criterion_evidence===true : true);
+    setAutoMergeLowRisk(existing?.workflow?.auto_merge_low_risk === true);
     setRepairCycles(existing?.workflow?.max_repair_cycles ?? 2);
     setTaskAttempts(existing?.workflow?.max_task_attempts ?? 3);
     setRequiredChecks(existing?.workflow?.required_checks?.join(", ") ?? "");
@@ -387,6 +415,10 @@ function PolicyForm({
         setMessage(t("Wait for the exact repository policy revision before saving."));
         return;
       }
+      if (autoMergeLowRisk && workflowEnabled && mode === "manual" && (!requireCriterionEvidence || !requiredChecks.split(",").some(value => value.trim()))) {
+        setMessage(t("Low-risk auto-merge requires criterion evidence and named independent CI checks."));
+        return;
+      }
       try {
         const response = await fetch(
           `/api/tenants/${encodeURIComponent(org)}/agent-task-policies`,
@@ -398,7 +430,7 @@ function PolicyForm({
               api_base_url: baseURL,
               repository,
               mode,
-              workflow: workflowEnabled && mode === "manual" ? {enabled:true,require_criterion_evidence:requireCriterionEvidence,max_repair_cycles:repairCycles,max_task_attempts:taskAttempts,required_checks:requiredChecks.split(",").map(value=>value.trim()).filter(Boolean)} : {enabled:false,max_repair_cycles:0,max_task_attempts:0},
+              workflow: workflowEnabled && mode === "manual" ? {enabled:true,auto_merge_low_risk:autoMergeLowRisk,require_criterion_evidence:requireCriterionEvidence,max_repair_cycles:repairCycles,max_task_attempts:taskAttempts,required_checks:requiredChecks.split(",").map(value=>value.trim()).filter(Boolean)} : {enabled:false,max_repair_cycles:0,max_task_attempts:0},
 max_attempts: maxAttempts,
               max_execution_seconds: maxExecutionSeconds,
               max_feedback_cycles: mode === "manual" ? maxFeedbackCycles : 0,
@@ -505,11 +537,14 @@ max_attempts: maxAttempts,
         <legend className="px-1 text-sm font-semibold"><span className="flex items-center gap-2">{t("Task delivery workflow")}{workflowEnabled ? <HelpHint label={t("Task delivery workflow")}>{t("New tasks require a deployment-approved verification profile. Initial and repair plans still need owner/admin approval. Blocking findings, diagnosed code CI failures and owner acceptance feedback prepare repair tasks automatically. A blank CI list requires at least one independent check and all observed independent checks to pass. Existing task budgets stay frozen.")}</HelpHint> : null}</span></legend>
         <label className="flex items-center gap-3 text-sm"><input type="checkbox" checked={workflowEnabled} disabled={disabled || pending || mode !== "manual"} onChange={event=>setWorkflowEnabled(event.target.checked)} />{t("Auto-plan, verify and repair, re-review, then human acceptance")}</label>
         {workflowEnabled ? <>
-          <div className="flex items-center gap-2"><label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={requireCriterionEvidence} disabled={disabled || pending} onChange={event=>setRequireCriterionEvidence(event.target.checked)} />{t("Require independent evidence for every acceptance criterion")}</label><HelpHint label={t("Require independent evidence for every acceptance criterion")}>{t("The fixed verifier must report a passing result for each criterion. A general test-suite pass alone cannot satisfy this option.")}</HelpHint></div>
+          <div className="flex items-center gap-2"><label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={requireCriterionEvidence} disabled={disabled || pending} onChange={event=>{ setRequireCriterionEvidence(event.target.checked); if (!event.target.checked) setAutoMergeLowRisk(false); }} />{t("Require independent evidence for every acceptance criterion")}</label><HelpHint label={t("Require independent evidence for every acceptance criterion")}>{t("The fixed verifier must report a passing result for each criterion. A general test-suite pass alone cannot satisfy this option.")}</HelpHint></div>
           <label className="grid gap-1 text-xs">{t("Verification repair cycles")}<input className="luminous-focus h-10 rounded-lg border border-[var(--ls-line)] px-3" type="number" min={0} max={3} value={repairCycles} disabled={disabled || pending} onChange={event=>setRepairCycles(Number(event.target.value))} /></label>
           <label className="grid gap-1 text-xs">{t("Total attempts across plans and feedback")}<input className="luminous-focus h-10 rounded-lg border border-[var(--ls-line)] px-3" type="number" min={1} max={5} value={taskAttempts} disabled={disabled || pending} onChange={event=>setTaskAttempts(Number(event.target.value))} /></label>
-          <label className="grid gap-1 text-xs">{t("Required independent CI checks, separated by commas")}<input className="luminous-focus h-10 rounded-lg border border-[var(--ls-line)] px-3" value={requiredChecks} maxLength={1800} disabled={disabled || pending} onChange={event=>setRequiredChecks(event.target.value)} placeholder="CI / tests, CI / build" /></label>
+          <label className="grid gap-1 text-xs">{t("Required independent CI checks, separated by commas")}<input className="luminous-focus h-10 rounded-lg border border-[var(--ls-line)] px-3" value={requiredChecks} maxLength={1800} disabled={disabled || pending} onChange={event=>{ setRequiredChecks(event.target.value); if (!event.target.value.split(",").some(value => value.trim())) setAutoMergeLowRisk(false); }} placeholder="CI / tests, CI / build" /></label>
+
         </> : null}
+          <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={autoMergeLowRisk && workflowEnabled && mode === "manual"} disabled={disabled || pending || !workflowEnabled || mode !== "manual" || !requireCriterionEvidence || !requiredChecks.split(",").some(value => value.trim())} onChange={event=>setAutoMergeLowRisk(event.target.checked)} />{policyLanguage === "zh-CN" ? "评估低风险合并资格，写入需逐次批准" : "Assess low-risk merges. Each write requires separate approval."}</label>
+          <p className="text-xs text-[var(--ls-text-secondary)]">{t("Low-risk auto-merge requires criterion evidence and named independent CI checks.")}</p>
       </fieldset>
       <select
         aria-label={t("Agent executor profile")}
@@ -732,6 +767,8 @@ function TaskRow({
   task: AgentTask;
 }) {
   const t = useWorkflowText();
+  const zh = useUiLanguage() === "zh-CN";
+  const step = nextStep(task, zh);
   return (
     <Link
       aria-current={selected ? "page" : undefined}
@@ -751,6 +788,7 @@ function TaskRow({
           </span>
         </p>
         <div className="mt-2 flex flex-wrap items-center gap-2"><StatePill state={task.state} /><span className="text-xs text-[var(--ls-text-tertiary)]">{task.executor_profile}</span></div>
+        {step && <p className="mt-1 text-xs text-[var(--ls-warning-text)]">{task.flow?.escalated_at && (zh ? "已升级 · " : "Escalated · ")}{step.label} · {task.flow?.handler || (zh ? "缺少处理人" : "No handler")}</p>}
       </div>
       <ChevronRight className="size-4 text-[var(--ls-text-tertiary)]" />
     </Link>
@@ -773,7 +811,7 @@ function TaskInspector({
   const t = useWorkflowText();
   const language = useUiLanguage();
   const status = useWorkflowStatus();
-  const [view, setView] = useState(detail?.task.state === "awaiting_approval" ? "plan" : "overview");
+  const [view, setView] = useState<string>((detail && nextStep(detail.task, false)?.panel) ?? (detail?.task.state === "awaiting_approval" ? "plan" : "overview"));
   if (selectionUnavailable)
     return (
       <aside className="h-fit rounded-[18px] border border-amber-500/25 bg-amber-500/[0.045] p-6 text-sm text-[var(--ls-text-secondary)]">
@@ -797,6 +835,20 @@ function TaskInspector({
   const originGuidance = agentTaskOriginGuidance(detail.task.origin_kind);
   const admissionEvidence = classification ? agentAdmissionEvidence(classification.evaluation) : undefined;
   const newestPlan = detail.plans[0];
+  const conversation = detail.sessions?.find(
+    (session) => session.controller === "codex" && session.plan_id === newestPlan?.id,
+  );
+  const sessionKey = [
+    detail.task.id,
+    detail.task.revision,
+    conversation?.id,
+    conversation?.turns?.[0]?.id,
+    conversation?.question?.id,
+    detail.attempts?.[0]?.orca_question?.id,
+    detail.handoff_request?.id,
+    detail.handoff_request?.state,
+    detail.attempts?.[0]?.orca_question?.state,
+  ].join("/");
   const admissionBlocked =
     classification !== undefined && classification.decision !== "requires_human";
   const sourceReady =
@@ -863,12 +915,17 @@ function TaskInspector({
         </div>
 
       </div>
+      <TaskPath detail={detail} org={org} onView={setView} />
       <div className="border-b border-[var(--ls-line)] px-5 pt-3">
         <TabStateRouter label={t("Task detail views")} className="flex gap-1 overflow-x-auto">
           {[{key:"overview",label:t("Overview")},{key:"plan",label:t("Plan and approval")},{key:"execution",label:t("Execution history")},{key:"source",label:t("Source and admission")}].map(tab => <button key={tab.key} id={`task-tab-${tab.key}`} role="tab" aria-selected={view === tab.key} aria-controls={`task-panel-${tab.key}`} tabIndex={view === tab.key ? 0 : -1} className={cn("luminous-focus shrink-0 border-b-2 px-3 py-3 text-sm font-medium",view===tab.key?"border-[var(--ls-accent)] text-[var(--ls-accent)]":"border-transparent text-[var(--ls-text-secondary)]")} onClick={()=>setView(tab.key)}>{tab.label}</button>)}
         </TabStateRouter>
       </div>
       <div className="space-y-5 p-4 sm:p-5">
+        {view !== "execution" && detail.sessions?.some(s => s.question) &&
+          <button className="luminous-focus rounded-lg border border-amber-500/40 p-3 text-sm" type="button" onClick={() => setView("execution")}>
+            {t("Waiting for clarification")}
+          </button>}
 		{detail.execution_budget ? (
 		  <section className="rounded-[12px] border border-[var(--ls-line)] bg-[var(--ls-surface-muted)] p-4">
 			<h3 className="text-sm font-semibold text-[var(--ls-text)]">{t("Execution budget · ")}{detail.execution_budget.used}/{detail.execution_budget.limit}</h3>
@@ -964,7 +1021,9 @@ function TaskInspector({
         )}
         </div>
         <div id="task-panel-execution" role="tabpanel" aria-labelledby="task-tab-execution" hidden={view!=="execution"} className="space-y-5">
-		<AttemptHistory attempts={detail.attempts} checkpoints={detail.publication_checkpoints ?? []} />
+        <AutomationControls detail={detail} org={org} disabled={disabled} onChanged={onChanged} />
+        <TaskSessions key={sessionKey} detail={detail} org={org} disabled={disabled} onChanged={onChanged} />
+        <AttemptHistory attempts={detail.attempts} checkpoints={detail.publication_checkpoints ?? []} />
 
         </div>
         <div id="task-panel-source" role="tabpanel" aria-labelledby="task-tab-source" hidden={view!=="source"} className="space-y-5">
@@ -1290,6 +1349,14 @@ function AttemptSummary({
           {t(" Execution deadline · ")}{formatTime(attempt.deadline_at, language)}
         </p>
       ) : null}
+      {attempt.orca ? (
+        <div className="mt-3 rounded-lg border border-[var(--ls-border)] p-3">
+          <p className="text-xs font-semibold">{t("Managed by Orca")}</p>
+          <p className="mt-1 break-all font-mono text-xs text-[var(--ls-text-secondary)]">
+            {attempt.orca.node && `${attempt.orca.node} · `}{attempt.orca.run_id} · {attempt.orca.task_id} · {attempt.orca.dispatch_id}
+          </p>
+        </div>
+      ) : null}
       {attempt.adapter_job_id ? (
         <p className="mt-2 break-all font-mono text-[11px] text-[var(--ls-text-tertiary)]">
           {t(" adapter job · ")}{attempt.adapter_job_id}
@@ -1380,7 +1447,8 @@ function ApprovedVerificationEvidence({
   );
 }
 
-function PlanControls({
+export function PlanControls({
+  compact = false,
   detail,
   disabled,
   newestPlan,
@@ -1390,6 +1458,7 @@ function PlanControls({
   detail: AgentTaskDetail;
   disabled: boolean;
   newestPlan?: AgentTaskDetail["plans"][number];
+  compact?: boolean;
   onChanged: (message: string) => void;
   org: string;
 }) {
@@ -1458,7 +1527,7 @@ function PlanControls({
         <Sparkles className="size-4 text-[var(--ls-accent)]" /> {t(" Bounded plan ")}</h3>
       {newestPlan ? (
         <>
-          {newestPlan.sections?.objective ? (
+          {!compact && <>{newestPlan.sections?.objective ? (
             <dl className="mt-3 grid gap-3 text-sm">
               {([
                 ["objective", t("Objective")], ["scope", t("Scope and impact")],
@@ -1476,7 +1545,7 @@ function PlanControls({
           )}
           {newestPlan.sections?.acceptance_criteria?.length ? <ol className="mt-3 list-decimal space-y-1 pl-5 text-xs">{newestPlan.sections.acceptance_criteria.map((criterion,index)=><li key={index}>{criterion}</li>)}</ol> : null}
           {newestPlan.sections.source_requirements ? <details className="mt-3 text-xs"><summary className="cursor-pointer font-semibold">{t("Full frozen requirements")}</summary><pre className="mt-2 whitespace-pre-wrap break-words">{newestPlan.sections.source_requirements}</pre></details> : null}
-          {newestPlan.sections.repository_evidence ? <details className="mt-3 text-xs"><summary className="cursor-pointer font-semibold">{t("Repository evidence at the frozen commit")}</summary><pre className="mt-2 whitespace-pre-wrap break-words">{newestPlan.sections.repository_evidence}</pre></details> : null}
+          {newestPlan.sections.repository_evidence ? <details className="mt-3 text-xs"><summary className="cursor-pointer font-semibold">{t("Repository evidence at the frozen commit")}</summary><pre className="mt-2 whitespace-pre-wrap break-words">{newestPlan.sections.repository_evidence}</pre></details> : null}</>}
           <p className="mt-2 text-xs text-[var(--ls-text-tertiary)]">
             {t(" revision ")}{newestPlan.revision} · {status(newestPlan.state)}
           </p>
@@ -1581,6 +1650,7 @@ function PlanControls({
 function agentPlanBlockMessage(reason: string | undefined, action: "create" | "approve", originKind: AgentTask["origin_kind"]): string {
   const guidance = agentTaskOriginGuidance(originKind);
   switch (reason) {
+    case "question_open": return "Answer the pending question in Execution history or replace the plan.";
     case "reviewer_role_required": return "A workspace reviewer, admin, or owner must write the plan.";
     case "owner_admin_required": return "Only a workspace owner or admin may approve the plan.";
     case "source_not_ready": return guidance.planSource;
@@ -1671,7 +1741,7 @@ function NoticeBanner({ notice }: { notice: Exclude<Notice, undefined> }) {
   );
 }
 
-function AcceptanceControls({ detail, disabled, onChanged, org }: {
+export function AcceptanceControls({ detail, disabled, onChanged, org }: {
   detail: AgentTaskDetail;
   disabled: boolean;
   onChanged: (message: string) => void;
@@ -1685,6 +1755,9 @@ function AcceptanceControls({ detail, disabled, onChanged, org }: {
   const [pending, startTransition] = useTransition();
   const acceptance = detail.acceptance;
   if (!acceptance) return null;
+  const originalReview = new Map(acceptance.criterion_review?.map((row, index) => [row.criterion, { ...row, number: index + 1 }]));
+  const verifierReady = !detail.task.workflow?.require_criterion_evidence || acceptance.criteria.every(criterion =>
+    acceptance.verification_criteria?.some(result => result.criterion === criterion && result.status === "passed"));
   const canDecide = acceptance.can_decide === true;
   const decide = (decision: "accepted" | "changes_requested") => startTransition(async () => {
     setError(undefined);
@@ -1717,6 +1790,15 @@ function AcceptanceControls({ detail, disabled, onChanged, org }: {
     <section className="space-y-3 rounded-xl border border-[var(--ls-line)] bg-[var(--ls-surface-muted)] p-4">
       <h3 className="text-sm font-semibold">{t("Requirement acceptance · ")}{status(acceptance.state)}</h3>
       <p className="break-all font-mono text-[11px] text-[var(--ls-text-tertiary)]">{t("Commit ")}{acceptance.head_sha}</p>
+      {detail.merge ? <div className="flex flex-wrap items-center gap-2 text-xs" aria-live="polite">
+        <span className="rounded-full bg-[var(--ls-surface)] px-2.5 py-1">{t({
+          ready: "Automatic merge queued",
+          retry: "Rechecking merge conditions",
+          needs_attention: "Automatic merge needs attention",
+          merged: "Provider confirmed merge",
+        }[detail.merge.state])}</span>
+        {detail.merge.provider_sha ? <code title={detail.merge.provider_sha}>{detail.merge.provider_sha.slice(0, 12)}</code> : null}
+      </div> : null}
       <p className="text-xs leading-5 text-[var(--ls-text-secondary)]">{acceptance.decision ? acceptance.reason : t(acceptance.reason ?? "")}</p>
       {acceptance.decision && acceptance.state!==acceptance.decision ? <p className="text-xs">{t("Recorded decision: ")}{status(acceptance.decision)} · {acceptance.decision_reason}{t(". Current checks must recover before it is effective.")}</p> : null}
       {acceptance.recovery_reason ? <p className="text-xs">{acceptance.recovery_reason}</p> : null}
@@ -1725,23 +1807,30 @@ function AcceptanceControls({ detail, disabled, onChanged, org }: {
         try {const response=await fetch(`/api/tenants/${encodeURIComponent(org)}/agent-tasks/${encodeURIComponent(detail.task.id)}/retry-checks`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({revision:acceptance.revision})});if(!response.ok){setError(await mutationError(response,t("Check observation is not retryable.")));return}onChanged(t("Independent CI refresh queued. No coding Agent was started."))}catch{setError(t("Check refresh could not be queued."))}
       })}>{t("Refresh independent CI")}</button> : null}
       <p className="text-xs leading-5 text-[var(--ls-text-secondary)]">
-        {t(" Draft delivery is separate from requirement completion. Verify each criterion at this commit; owner or administrator approval is required. ")}</p>
-      {acceptance.criteria.map((criterion, index) => (
-        <label className="grid gap-1 text-xs" key={`${acceptance.head_sha}:${index}`}>
-          <span>{index + 1}. {criterion}</span>
-          {acceptance.verification_criteria?.filter(result=>result.criterion===criterion).map(result=><p key={result.criterion} className="font-normal text-[var(--ls-text-secondary)]">{t("Independent verifier: ")}{status(result.status)} · {result.evidence}</p>)}
-          {canDecide ? (
-            <textarea
-              className="luminous-focus min-h-20 rounded-lg border border-[var(--ls-line)] p-2"
-              maxLength={2000} value={evidence[index] ?? ""} disabled={disabled || pending}
-              onChange={event => setEvidence(values => ({ ...values, [index]: event.target.value }))}
-              placeholder={t("Test result or observation supporting this criterion")}
-            />
-          ) : acceptance.evidence?.[index] ? (
-            <p className="font-normal text-[var(--ls-text-secondary)]">{acceptance.evidence[index]}</p>
-          ) : null}
-        </label>
-      ))}
+        {detail.merge ? t("This merge decision uses the independent evidence for the commit shown above.") : t("Verify each requirement against the evidence for this commit.")}</p>
+      <p className="text-xs text-[var(--ls-text-secondary)]">{t("Independent CI must match this PR or MR and commit. Workspace acceptance does not replace GitHub or GitLab approvals or merge rules.")}</p>
+      {acceptance.criteria.map((criterion, index) => {
+        const row = originalReview.get(criterion);
+        const proof = row ?? acceptance.verification_criteria?.find(result => result.criterion === criterion);
+        return (
+          <label className="grid gap-1 text-xs" key={`${acceptance.head_sha}:${index}`}>
+            <span>{row ? t("Original criterion {number}", { number: row.number }) : index + 1} · {criterion}</span>
+            {proof ? <p className="font-normal text-[var(--ls-text-secondary)]">
+              {t("Independent verifier: ")}{status(proof.status)}{proof.evidence ? ` · ${proof.evidence}` : ""}
+            </p> : null}
+            {canDecide ? (
+              <textarea
+                className="luminous-focus min-h-20 rounded-lg border border-[var(--ls-line)] p-2"
+                maxLength={2000} value={evidence[index] ?? ""} disabled={disabled || pending}
+                onChange={event => setEvidence(values => ({ ...values, [index]: event.target.value }))}
+                placeholder={t("Test result or observation supporting this criterion")}
+              />
+            ) : acceptance.evidence?.[index] ? (
+              <p className="font-normal text-[var(--ls-text-secondary)]">{acceptance.evidence[index]}</p>
+            ) : null}
+          </label>
+        );
+      })}
       {canDecide ? (
         <>
           <label className="grid gap-1 text-xs">{t("Decision reason ")}<textarea className="luminous-focus min-h-20 rounded-lg border border-[var(--ls-line)] p-2"
@@ -1750,7 +1839,7 @@ function AcceptanceControls({ detail, disabled, onChanged, org }: {
           </label>
           <div className="flex flex-wrap gap-2">
             <button className="luminous-focus rounded-lg border border-[var(--ls-line)] px-3 py-2 text-xs"
-              disabled={disabled || pending || acceptance.state !== "awaiting_acceptance" || reason.trim().length < 3 || acceptance.criteria.some((_, index) => (evidence[index] ?? "").trim().length < 3)}
+              disabled={disabled || pending || !verifierReady || acceptance.state !== "awaiting_acceptance" || reason.trim().length < 3 || acceptance.criteria.some((_, index) => (evidence[index] ?? "").trim().length < 3)}
               onClick={() => decide("accepted")}>{t("Accept requirements")}</button>
             <button className="luminous-focus rounded-lg border border-[var(--ls-line)] px-3 py-2 text-xs"
               disabled={disabled || pending || reason.trim().length < 3}
@@ -1767,6 +1856,267 @@ function AcceptanceControls({ detail, disabled, onChanged, org }: {
         <p className="text-xs">{t("The recorded feedback prepares a repair plan when the current Draft and budget allow it. Approve that plan; the updated commit will be verified and reviewed again.")}</p>
       ) : null}
       {error ? <p role="alert" className="text-xs text-[var(--ls-danger-text)]">{error}</p> : null}
+    </section>
+  );
+}
+
+export function TaskSessions({detail, org, disabled, onChanged,requestOnly}: {
+  requestOnly?: boolean;
+  detail: AgentTaskDetail;
+  org: string;
+  disabled: boolean;
+  onChanged: (message: string) => void;
+}) {
+  const t = useWorkflowText();
+  const status = useWorkflowStatus();
+  const language = useUiLanguage();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(false);
+  const sessions = detail.sessions ?? [];
+  const plan = detail.plans[0];
+  const pending = sessions.some(s => s.turns?.some(turn => ["queued", "running", "stopping"].includes(turn.state)));
+  const [message, setMessage] = useState("");
+  const [taking, setTaking] = useState(false);
+  const [inspection, setInspection] = useState("");
+  const handoff = detail.handoff_request;
+  const current = sessions.find(s => s.controller === "codex" && s.plan_id === plan?.id);
+  const native = detail.attempts?.[0]?.orca_question;
+  const openNative = native?.state === "open" && detail.task.state === "executing" &&
+    (!detail.task.flow || detail.task.flow.action === "answer");
+  const question = openNative ? native : current?.question;
+  const zh = language === "zh-CN";
+  const takeover = detail.manage_sessions && ["received","awaiting_approval","execution_queued","executing","needs_attention"].includes(detail.task.state);
+  if (!sessions.length && !detail.analysis_available && !takeover && !detail.handoff && !native && !detail.can_request_handoff && !handoff) return null;
+  const button = "luminous-focus rounded-lg border border-[var(--ls-line-strong)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--ls-surface-muted)] disabled:opacity-50";
+  async function update(action: "request_takeover" | "approve_takeover" | "decline_takeover" | "confirm_takeover" | "analysis" | "verification" | "interrupt" | "detach" | "takeover" | "answer" | "followup", session_id?: string, turn_id?: string) {
+    setBusy(true);
+    setError(false);
+    try {
+      const response = await fetch(
+        `/api/tenants/${encodeURIComponent(org)}/agent-tasks/${encodeURIComponent(detail.task.id)}/sessions`,
+        { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({action, request_id: crypto.randomUUID(), plan_id: plan?.id, session_id, turn_id,
+            revision: detail.task.revision, handoff_id: handoff?.id, question_id: action === "answer" ? question?.id : undefined,
+            text: action === "confirm_takeover" ? inspection.trim() : action === "answer" || action === "followup" ? message.trim() : undefined}) },
+      );
+      if (!response.ok) setError(true);
+      else {
+        setTaking(false);
+        setMessage("");
+        onChanged(t("Session updated"));
+      }
+    } catch {
+      setError(true);
+    } finally {
+      setBusy(false);
+    }
+  }
+  if (requestOnly) return detail.can_request_handoff && (!handoff || handoff.state==="declined") ? <div>
+    <button type="button" className={button} disabled={busy || disabled} onClick={() => update("request_takeover")}>{zh ? "申请人工接管" : "Request takeover"}</button>
+    {error && <p role="alert">{t("Could not update the session. Refresh and check the plan and node.")}</p>}
+  </div> : null;
+  return (
+    <section className="space-y-3 rounded-xl border border-[var(--ls-line)] p-4 text-sm">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="font-semibold">{t("Read-only analysis and sessions")}</h3>
+        {detail.analysis_available && !question && plan && (
+          <button className={button} type="button" disabled={disabled || busy || pending} onClick={() => update("analysis")}>{t("Analyze plan")}</button>
+        )}
+      </div>
+      {detail.analysis_available && <p className="text-xs leading-5 text-[var(--ls-text-secondary)]">{t("The analysis uses the pending plan and its evidence. It cannot approve a plan or change code.")}</p>}
+      {error && <p role="alert" className="text-[var(--ls-warning-text)]">{t("Could not update the session. Refresh and check the plan and node.")}</p>}
+      {detail.can_request_handoff && detail.task.flow?.action !== "handoff" && (!handoff || handoff.state === "declined") && (
+        <button className={button} type="button" disabled={busy || disabled} onClick={() => update("request_takeover")}>{zh ? "申请人工接管" : "Request takeover"}</button>
+      )}
+      {handoff && <section className="space-y-2 rounded-lg border border-[var(--ls-line)] p-3">
+        <strong>{handoff.requester} · {({
+          requested: zh ? "等待管理员审批，自动化仍在运行" : "Pending approval. Automation remains enabled.",
+          declined: zh ? "接管申请已被拒绝" : "Takeover declined",
+          reconciling: zh ? "已撤权，等待核对在途写入" : "Automation revoked. Check in-flight writes before editing.",
+          ready: zh ? "管理员已确认交接" : "Handoff confirmed by administrator",
+        } as Record<string, string>)[handoff.state]}</strong>
+        {handoff.reconciliation && <p className="break-words">{handoff.confirmed_by} · {handoff.reconciliation}</p>}
+        {detail.manage_sessions && handoff.state === "requested" && <div className="flex flex-wrap gap-2">
+          <button type="button" className={button} disabled={busy || disabled} onClick={() => update("approve_takeover")}>{zh ? "批准接管并撤销自动任务" : "Approve handoff and revoke automation"}</button>
+          <button type="button" className={button} disabled={busy || disabled} onClick={() => update("decline_takeover")}>{zh ? "拒绝接管" : "Decline takeover"}</button>
+        </div>}
+        {detail.manage_sessions && handoff.state === "reconciling" && <form className="space-y-2" onSubmit={event => {event.preventDefault(); void update("confirm_takeover");}}>
+          {(zh ? ["Worker 已停止，自动执行权已撤销", "已核对分支、Draft 及在途写入", "已确认恢复点和未完成事项"] :
+            ["Worker stopped and authority revoked", "Branch, Draft and in-flight writes checked", "Recovery point and remaining work confirmed"]).map(item =>
+              <label className="flex items-center gap-2" key={item}><input required type="checkbox" />{item}</label>)}
+          <label className="block">{zh ? "核对 Worker 停止状态、分支、Draft 和未完成项，记录可恢复的提交" : "Check the stopped Worker, branch, Draft and outstanding work. Record the recovery commit."}
+            <textarea className="mt-1 block w-full rounded-lg border p-2" value={inspection} onChange={e => setInspection(e.target.value)} required minLength={8} maxLength={1800} />
+          </label>
+          <button className={button} disabled={busy || disabled || inspection.trim().length < 8 || new TextEncoder().encode(inspection).length > 1800}>{zh ? "确认交接检查已完成" : "Confirm handoff checks"}</button>
+        </form>}
+      </section>}
+      {detail.handoff && (
+        <div className="space-y-2 rounded-lg bg-[var(--ls-surface-muted)] p-3">
+          <strong>{handoff?.state === "reconciling" ? (zh ? "交接尚未完成" : "Handoff pending") : t("Taken over by {actor}", {actor: detail.handoff.actor})}</strong>
+          <p className="text-xs">{status(detail.handoff.previous_state)} · {formatTime(detail.handoff.created_at, language)}</p>
+          <code className="block break-all text-xs">{detail.task.execution_branch} · {detail.attempts[0]?.head_sha || detail.task.source_base_sha}</code>
+          <p>{handoff?.state === "ready" ? (zh ? "请按已记录的恢复点在个人分支接续。" : "Continue from the recorded recovery point on a personal branch.") : t("Check the branch and Draft for in-flight writes before editing.")}</p>
+        </div>
+      )}
+      {native && detail.task.state !== "awaiting_approval" && <div role="status" className="space-y-1 rounded-lg bg-[var(--ls-surface-muted)] p-3">
+        <strong>{t("Managed by Orca")} · {detail.attempts[0]?.orca?.dispatch_id}</strong>
+        <p>{({
+          open: zh ? "等待业务选择。工具授权和登录请回到原工作区。" : "Business decision pending. Use the original workspace for permissions and login.",
+          answered: zh ? "已记录答复，等待派送。" : "Answer saved. Delivery pending.",
+          sent: zh ? "答复已送达，等待确认执行进度。" : "Answer delivered. Waiting for progress.",
+          resumed: zh ? "已确认原任务继续执行。" : "Progress confirmed on the original task.",
+          expired: zh ? "问题已过期。" : "Question expired.",
+          revoked: zh ? "原授权已撤销。" : "Authorization revoked.",
+        } as Record<string, string>)[native.state]}</p>
+      </div>}
+      {question && <div role="status" className="space-y-1 border-l-2 border-amber-500 pl-3">
+        <strong>{t("Waiting for clarification")}</strong>
+        <p className="break-words">{question.question}</p>
+        <p className="text-xs">{t("Reply before {time}", {time: formatTime(question.expires_at, language)})}</p>
+      </div>}
+      {(openNative ? detail.manage_sessions : (current && detail.task.state === "awaiting_approval" && detail.analysis_available && !pending && current.turns?.[0]?.state === "completed")) && (
+        <form className="space-y-2" onSubmit={e => {e.preventDefault(); void update(question ? "answer" : "followup", openNative ? undefined : current?.id);}}>
+          <label className="block text-xs font-medium">{question ? t("Your answer") : t("Ask a follow-up")}
+            <textarea value={message} onChange={e => setMessage(e.target.value)} maxLength={2000} required rows={2}
+              className="mt-2 block w-full rounded-lg border border-[var(--ls-line-strong)] bg-[var(--ls-surface)] p-2 text-sm" />
+          </label>
+          <button type="submit" disabled={busy || disabled || !message.trim() || new TextEncoder().encode(message).length > 2000} className={button}>
+            {question ? t("Answer and continue") : t("Ask a follow-up")}
+          </button>
+        </form>
+      )}
+      {takeover && handoff?.state !== "requested" && <div className="border-t border-[var(--ls-line)] pt-3">
+        {!taking ? <button className={button} type="button" disabled={busy || disabled} onClick={() => setTaking(true)}>{t("Take over manually")}</button> :
+          <div className="space-y-2">
+            <p>{t("Taking over cancels this task and revokes automated execution. Check for any Draft already published.")}</p>
+            <div className="flex gap-2">
+              <button className={button} type="button" disabled={busy || disabled} onClick={() => update("takeover")}>{t("Confirm takeover")}</button>
+              <button className={button} type="button" disabled={busy} onClick={() => setTaking(false)}>{t("Close")}</button>
+            </div>
+          </div>}
+      </div>}
+      {sessions.map(s => (
+        <article key={s.id} className="space-y-2 border-t border-[var(--ls-line)] pt-3">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <strong>{s.controller === "orca" ? t("Orca observation") : "Codex"}</strong>
+            <code className="break-all">{s.node} · {s.id.slice(0, 8)}</code>
+            {s.parent_session_id && <span>{t("Continued from {id}", {id: s.parent_session_id.slice(0,8)})}</span>}
+            {s.plan_id && s.plan_id !== plan?.id && <span>{t("Previous plan")}</span>}
+            {s.controller === "orca" && <>
+              <span>{s.detached ? t("Tracking stopped") : status(s.observation ?? "unknown")}</span>
+              {s.observed_at && <time>{formatTime(s.observed_at, language)}</time>}
+              {detail.manage_sessions && !s.detached && <button type="button" className={button} disabled={disabled || busy} onClick={() => update("detach", s.id)}>{t("Stop tracking")}</button>}
+            </>}
+            {detail.analysis_available && !question && s.online && s.plan_id === plan?.id && s.turns?.[0]?.state === "completed" &&
+              <button type="button" className={button} disabled={disabled || busy || pending} onClick={() => update("verification", s.id)}>{t("Review in this thread")}</button>}
+          </div>
+          {s.turns?.map(turn => (
+            <div key={turn.id} className="rounded-lg bg-[var(--ls-surface-muted)] p-3">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span>{turn.purpose === "analysis" ? t("Plan analysis") : turn.purpose === "answer" ? t("Clarification") : turn.purpose === "followup" ? t("Follow-up") : t("Analysis review")}</span>
+                <strong>{status(turn.state)}</strong>
+                <time>{formatTime(turn.created_at, language)}</time>
+                {detail.manage_sessions && ["queued", "running"].includes(turn.state) &&
+                  <button type="button" className={button} disabled={disabled || busy} onClick={() => update("interrupt", s.id, turn.id)}>{t("Stop this turn")}</button>}
+              </div>
+              {turn.instruction && <p className="mt-2 break-words font-medium">{turn.instruction}</p>}
+              {turn.result && <p className="mt-2 whitespace-pre-wrap break-words text-sm leading-6">{analysisText(turn.result)}</p>}
+            </div>
+          ))}
+        </article>
+      ))}
+    </section>
+  );
+}
+
+function analysisText(result: string) {
+  try {
+    const data = JSON.parse(result);
+    if (typeof data?.question === "string" && typeof data?.analysis === "string") return [data.analysis, data.question].join("\n");
+  } catch { /* Plain-text results need no conversion. */ }
+  return result;
+}
+
+function AutomationControls({detail, org, disabled, onChanged}: {
+  detail: AgentTaskDetail;
+  org: string;
+  disabled: boolean;
+  onChanged: (message: string) => void;
+}) {
+  const language = useUiLanguage();
+  const zh = language === "zh-CN";
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const merge = detail.automation?.merge;
+  const gate = merge ?? detail.automation?.analysis;
+  if (!gate) return null;
+
+  const states: Record<string, string> = {
+    observing: zh ? "正在核对平台规则" : "Reading provider rules",
+    policy_hold: zh ? "策略或证据不满足，转人工处理" : "Policy or evidence requires manual review",
+    blocked: zh ? "平台条件不满足，转人工处理" : "Provider checks require manual review",
+    retry: zh ? "平台结果不明确，等待重新读取" : "Waiting for a fresh provider observation",
+    ready: zh ? "等待原生审批或检查" : "Waiting for native approvals or checks",
+    draft: zh ? "仅可申请转为可审" : "Eligible for review readiness only",
+    eligible: zh ? "评估通过，尚未授权" : "Eligible, awaiting separate approval",
+    approved: zh ? "已授权，执行前仍须复核" : "Approved, pending final checks",
+    used: zh ? "已使用一次性授权" : "One-time authorization used",
+    revoked: zh ? "已撤销" : "Revoked",
+    expired: zh ? "证据或授权已失效" : "Evidence or authorization expired",
+    reconcile: zh ? "写入已发起，等待平台确认，请勿重复操作" : "Write started. Check the provider before acting.",
+    merged: zh ? "平台已确认合并" : "Merge confirmed by provider",
+  };
+  const action = merge ? (gate.outcome === "draft" ? "approve_ready" : "approve_merge") : "permit_analysis";
+  const label = action === "approve_ready" ? (zh ? "批准转为可审" : "Approve marking ready") :
+    merge ? (zh ? "批准合并当前提交" : "Approve this merge") :
+      (zh ? "预授权一次只读分析" : "Authorize one read-only analysis");
+  async function send(command: string) {
+    if (!gate || busy || disabled) return;
+    if (command === action && merge && !window.confirm([label, detail.task.repository, gate.digest].join("\n"))) return;
+    setBusy(true);
+    setFailed(false);
+    try {
+      const response = await fetch(`/api/tenants/${encodeURIComponent(org)}/agent-tasks/${detail.task.id}/sessions`, {
+        method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({
+          action: command, request_id: crypto.randomUUID(), permit_id: gate.id,
+          revision: detail.task.revision, digest: gate.digest, plan_id: detail.plans[0]?.id,
+        }),
+      });
+      if (!response.ok) setFailed(true);
+      else onChanged(zh ? "授权状态已更新" : "Authorization updated");
+    } catch {
+      setFailed(true);
+    } finally {
+      setBusy(false);
+    }
+  }
+  const button = "luminous-focus rounded-lg border border-[var(--ls-line-strong)] px-3 py-2 text-xs font-medium disabled:opacity-50";
+  return (
+    <section className="space-y-3 rounded-xl border border-[var(--ls-line)] p-4 text-sm">
+      <h3 className="font-semibold">{merge ? (zh ? "合并资格" : "Merge eligibility") : (zh ? "只读分析预授权" : "Read-only analysis authorization")}</h3>
+      <p role="status">{states[gate.outcome] ?? gate.outcome}</p>
+      <p className="text-xs text-[var(--ls-text-secondary)]">{merge
+        ? (zh ? "仅限本次审查和提交，有效期 5 分钟。转为可审和合并分别批准。可在代码平台手动合并。" : "Valid for 5 minutes on this review and commit. Marking ready and merging need separate approvals. Manual merge remains available.")
+        : (zh ? "允许当前工作区的审核员在 10 分钟内发起一次计划分析。不会批准编码或合并。" : "A workspace reviewer may run one analysis of this plan within 10 minutes. Coding and merging require separate approval.")}</p>
+      <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-xs">
+        <dt>{zh ? "仓库" : "Repository"}</dt><dd>{detail.task.provider} · {detail.task.repository}</dd>
+        <dt>{merge ? (zh ? "当前提交" : "Head") : (zh ? "计划摘要" : "Plan")}</dt><dd className="break-all font-mono">{gate.digest}</dd>
+        {gate.base_sha && <><dt>{zh ? "基线提交" : "Base"}</dt><dd className="break-all font-mono">{gate.base_sha}</dd></>}
+        {gate.result_sha && <><dt>{zh ? "合并提交" : "Merge"}</dt><dd className="break-all font-mono">{gate.result_sha}</dd></>}
+        {gate.observed_at && <><dt>{zh ? "观察时间" : "Observed"}</dt><dd>{formatTime(gate.observed_at, language)}</dd></>}
+        {gate.approved_by && <><dt>{zh ? "批准人" : "Approved by"}</dt><dd>{gate.approved_by}</dd></>}
+        {gate.expires_at && <><dt>{zh ? "到期时间" : "Expires"}</dt><dd>{formatTime(gate.expires_at, language)}</dd></>}
+      </dl>
+      <div className="flex flex-wrap gap-2">
+        {detail.manage_sessions && ["eligible", "draft"].includes(gate.outcome) &&
+          <button type="button" className={button} disabled={disabled || busy} onClick={() => send(action)}>{label}</button>}
+        {!merge && gate.outcome === "approved" &&
+          <button type="button" className={button} disabled={disabled || busy} onClick={() => send("use_analysis")}>{zh ? "运行只读分析" : "Run read-only analysis"}</button>}
+        {detail.manage_sessions && (gate.outcome === "approved" || (!merge && gate.outcome === "used")) &&
+          <button type="button" className={button} disabled={disabled || busy} onClick={() => send(merge ? "revoke_merge" : "revoke_analysis")}>{zh ? "撤销授权" : "Revoke authorization"}</button>}
+      </div>
+      {failed && <p role="alert">{zh ? "请求未通过，请刷新并核对权限、当前版本和可用节点。" : "Request failed. Refresh and check permissions, revision and node availability."}</p>}
     </section>
   );
 }

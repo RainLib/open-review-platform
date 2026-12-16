@@ -1,0 +1,9 @@
+*
+!Dockerfile
+!cli-tools.lock.json
+!install-cli-tools.sh
+!register-projects.sh
+!preflight.sh
+!provider-login.sh
+!boot.sh
+!check-workspace-dependencies.sh

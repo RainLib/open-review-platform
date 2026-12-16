@@ -21,8 +21,9 @@ import (
 )
 
 type Credential struct {
-	WebhookURL    string `json:"webhook_url"`
-	SigningSecret string `json:"signing_secret,omitempty"`
+	DM            *DirectCredential `json:"dm,omitempty"`
+	WebhookURL    string            `json:"webhook_url"`
+	SigningSecret string            `json:"signing_secret,omitempty"`
 }
 
 type CredentialResolver interface {
@@ -49,6 +50,9 @@ func (EnvResolver) Resolve(_ context.Context, ref string) (Credential, error) {
 			return Credential{}, fmt.Errorf("decode notification credential %s: %w", name, err)
 		}
 	}
+	if credential.DM != nil {
+		return Credential{DM: credential.DM}, nil
+	}
 	if err := validateWebhookURL(credential.WebhookURL); err != nil {
 		return Credential{}, fmt.Errorf("notification credential %s: %w", name, err)
 	}
@@ -56,9 +60,10 @@ func (EnvResolver) Resolve(_ context.Context, ref string) (Credential, error) {
 }
 
 type Sender struct {
-	Client   *http.Client
-	Resolver CredentialResolver
-	Now      func() time.Time
+	EnableReplies bool
+	Client        *http.Client
+	Resolver      CredentialResolver
+	Now           func() time.Time
 }
 
 func (s Sender) Send(ctx context.Context, delivery domain.NotificationDelivery) (int, error) {
@@ -68,6 +73,12 @@ func (s Sender) Send(ctx context.Context, delivery domain.NotificationDelivery) 
 	credential, err := s.Resolver.Resolve(ctx, delivery.Destination.SecretRef)
 	if err != nil {
 		return 0, err
+	}
+	if delivery.Destination.Provider.Direct() {
+		return s.direct(ctx, delivery, credential.DM)
+	}
+	if credential.DM != nil || delivery.Recipient != "" {
+		return 0, fmt.Errorf("invalid delivery mode")
 	}
 	now := time.Now
 	if s.Now != nil {
@@ -84,6 +95,9 @@ func (s Sender) Send(ctx context.Context, delivery domain.NotificationDelivery) 
 	}
 	request.Header.Set("Content-Type", "application/json; charset=utf-8")
 	request.Header.Set("User-Agent", "open-review-notifier/1")
+	if delivery.Event.Duty != nil {
+		request.Header.Set("Idempotency-Key", delivery.ID.String())
+	}
 	if delivery.Destination.Provider == domain.NotificationWebhook && credential.SigningSecret != "" {
 		timestamp := strconv.FormatInt(sentAt.Unix(), 10)
 		request.Header.Set("X-Open-Review-Timestamp", timestamp)
@@ -171,6 +185,9 @@ func payload(provider domain.NotificationProvider, credential Credential, event 
 		value = map[string]string{"text": "*" + title + "*\n\n" + message}
 	case domain.NotificationWebhook:
 		value = event
+		if event.Duty != nil {
+			value = event.Duty
+		}
 	default:
 		return nil, "", fmt.Errorf("unsupported notification provider %q", provider)
 	}
@@ -182,6 +199,18 @@ func payload(provider domain.NotificationProvider, credential Credential, event 
 }
 
 func notificationTitle(event domain.NotificationEvent) string {
+	if n := event.Duty; n != nil {
+		switch n.Kind {
+		case "reminder":
+			return "Orca · 待办即将超时"
+		case "escalated":
+			return "Orca · 待办已升级"
+		case "reassigned":
+			return "Orca · 待办已改派"
+		default:
+			return "Orca · 新的人工待办"
+		}
+	}
 	if event.Test {
 		return "Open Review test notification"
 	}
@@ -198,6 +227,22 @@ func notificationTitle(event domain.NotificationEvent) string {
 }
 
 func notificationMessage(event domain.NotificationEvent) string {
+	if n := event.Duty; n != nil {
+		safe := strings.NewReplacer("\n", " ", "\r", " ", "<", "＜", ">", "＞", "@", "＠", "[", "［", "]", "］")
+		action := map[string]string{"route_wait":"检查执行路由","quota_wait":"核对工作区或账号配额","capacity_wait":"核对节点容量","bot_failure":"修复 Bot 连接","bot_offline":"恢复 Bot 心跳","bot_backlog":"检查事件队列","admission_stalled":"检查子单准入","delivery_stalled": "排查投递积压", "stale_report": "核对过期节点报告", "missing_report": "核对缺失节点报告", "pool_unavailable": "恢复节点池容量", "plan": "拟定计划", "approve": "审批计划", "clarify": "澄清需求", "answer": "答复 Orca", "expired": "核对已过期的问题", "handoff": "审批接管", "reconcile": "核对交接", "investigate": "排查阻塞", "accept": "验收交付", "review": "核对检查结果", "merge_check": "核对合并条件", "merge": "核准发布"}[n.Action]
+		handler := n.Handler
+		if handler == "" {
+			handler = "缺少合格处理人"
+		}
+		lines := []string{fmt.Sprintf("%s #%d · %s", safe.Replace(n.Repository), n.Number, action), "处理人 · " + safe.Replace(handler)}
+		if n.Assignee != "" && n.Assignee != n.Handler {
+			lines = append(lines, "跟进人 · "+safe.Replace(n.Assignee))
+		}
+		if n.Supervisor != "" {
+			lines = append(lines, "升级协调人 · "+safe.Replace(n.Supervisor))
+		}
+		return strings.Join(append(lines, "期限 · "+n.DueAt.UTC().Format(time.RFC3339), n.URL), "\n\n")
+	}
 	if event.Test {
 		return "This is a test notification from Open Review. No review data was evaluated or published. Check the delivery receipt in the Open Review console for the final provider result."
 	}

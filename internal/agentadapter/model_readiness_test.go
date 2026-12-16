@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RainLib/open-review-platform/internal/domain"
 	"github.com/google/uuid"
 )
 
@@ -57,12 +58,23 @@ func TestModelReadinessRequiresCompleteResponseAndKeepsDenialCode(t *testing.T) 
 
 type readinessExecutor struct {
 	calls                  atomic.Int32
+	orcaCalls              atomic.Int32
 	readyErr, executionErr error
 }
 
 func (e *readinessExecutor) CheckExecutionReady(context.Context) error {
 	e.calls.Add(1)
 	return e.readyErr
+}
+func (e *readinessExecutor) CheckOrcaRoute(ctx context.Context, r domain.OrcaRouteScope) error {
+	if r.Run != "run_ok" || r.Repository != "team/project" {
+		return errors.New("wrong route")
+	}
+	return nil
+}
+func (e *readinessExecutor) CheckOrcaExecutionReady(context.Context) error {
+	e.orcaCalls.Add(1)
+	return nil
 }
 func (e *readinessExecutor) Execute(context.Context, string, Submission) (ExecutionResult, error) {
 	return ExecutionResult{}, e.executionErr
@@ -100,6 +112,36 @@ func TestReadinessDoesNotSpendModelTokensForHeartbeatsAndLatchesAccessDenial(t *
 		}
 		server.Close()
 		_ = service.Close()
+	}
+}
+
+func TestOrcaReadinessDoesNotConsultLatchedAdapterModel(t *testing.T) {
+	const secret = "0123456789abcdef0123456789abcdef"
+	executor := &readinessExecutor{readyErr: &modelUpstreamFailure{status: 403, cause: errors.New("fixture model unavailable")}}
+	service, err := NewService(ServiceConfig{Secret: secret, CallbackURL: "https://example.invalid/events", StartGateURL: "https://example.invalid/starts", Executor: executor, ReceiptDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = service.Close() })
+	server := httptest.NewServer(service.Handler())
+	t.Cleanup(server.Close)
+	client, err := NewClient(server.URL, secret, "https://example.invalid/events", time.Second, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.CheckExecutionReady(t.Context()); err == nil {
+		t.Fatal("fixture did not latch the legacy model denial")
+	}
+	scope := domain.OrcaRouteScope{Repository: "team/project", Run: "run_draining"}
+	if client.CheckOrcaRoute(t.Context(), scope) == nil {
+		t.Fatal("draining Run accepted")
+	}
+	scope.Run = "run_ok"
+	if e := client.CheckOrcaRoute(t.Context(), scope); e != nil {
+		t.Fatal(e)
+	}
+	if err := client.CheckOrcaExecutionReady(t.Context()); err != nil || executor.calls.Load() != 1 || executor.orcaCalls.Load() != 1 {
+		t.Fatalf("Orca readiness touched the unrelated coding model: %v, legacy probes %d, Orca probes %d", err, executor.calls.Load(), executor.orcaCalls.Load())
 	}
 }
 

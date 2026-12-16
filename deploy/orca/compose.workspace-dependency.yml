@@ -1,0 +1,10 @@
+# Add a trusted, pinned sibling to an Orca project's workspace parent.
+services:
+  runtime:
+    volumes:
+      - type: bind
+        source: ${ORCA_WORKSPACE_DEPENDENCY_HOST_PATH:?Set a pinned dependency snapshot directory}
+        target: ${ORCA_WORKSPACE_DEPENDENCY_CONTAINER_PATH:?Set its exact sibling path on the Orca server}
+        read_only: true
+        bind:
+          create_host_path: false

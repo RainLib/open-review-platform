@@ -81,14 +81,27 @@ Admission captures the effective policy and its hashes. Publishing a new rule do
 
 ### Agent lifecycle
 
+In [Orca-managed delivery](docs/runbooks/orca-delivery.md), Orca owns the Run, Task, Dispatch and coding worktree. Open Review validates the returned candidate and publishes the Draft.
+
+See the [Orca fleet runbook](docs/runbooks/orca-fleet.md) for shadow admission, Issue reconciliation, placement, quotas, draining and recovery.
+
+See the [Orca collaboration runbook](docs/runbooks/orca-collaboration.md) for aggregate planning, human assignment, business questions, Draft revisions, cross-repository evidence and handoffs.
+
+The [Orca automation runbook](docs/runbooks/orca-automation.md) covers one-time read-only analysis, merge previews, per-commit approvals, provider switches and recovery.
+
+The [session runbook](docs/runbooks/agent-sessions.md) covers Orca tracking, concurrent Codex threads, and read-only failover. Admins can ask questions, reply, and take over tasks from GitHub or GitLab Issues and Agent Work. Optional shared patch generation keeps a separate checkout and verifier for each task.
+
 ```mermaid
 flowchart TD
   SOURCE[Trusted source snapshot and repository policy] --> PLAN[Automatic structured plan and criteria]
   PLAN --> APPROVE[Human approves exact plan revision/hash]
-  APPROVE --> READY[Sandbox and model readiness]
-  READY --> CODE[Bounded coding attempt]
+  APPROVE --> READY[Route and verifier readiness]
+  READY -->|Orca mode| ORCA[Orca Run and Task]
+  ORCA --> WORKER[Dispatch · Dedicated worktree and configured agent]
+  WORKER -->|Confirmed candidate| VERIFY
+  READY -->|Standalone adapter| CODE[Bounded coding attempt]
   CODE --> VERIFY[Independent fixed verifier]
-  VERIFY -->|Failure within repair budget| REPAIR[Bounded repair]
+  VERIFY -->|Standalone adapter within repair budget| REPAIR[Bounded repair]
   REPAIR --> VERIFY
   VERIFY -->|Passing evidence| DRAFT[Create or update owned Draft PR/MR]
   DRAFT --> REVIEW[Review and configured CI for exact head]

@@ -20,6 +20,7 @@ import (
 
 	"github.com/RainLib/open-review-platform/internal/domain"
 	"github.com/RainLib/open-review-platform/internal/httpguard"
+	"github.com/RainLib/open-review-platform/internal/orcafleet"
 	"github.com/google/uuid"
 )
 
@@ -52,6 +53,7 @@ type ExecutionResult struct {
 // It proves which locally validated commit may be reconciled after a crash;
 // the checkpoint alone never proves that a branch or Draft was published.
 type PublicationCheckpoint struct {
+	AggregateProof            *domain.AgentAggregateProof   `json:"aggregate_proof,omitempty"`
 	VerificationCriteria      []domain.AgentCriterionResult `json:"verification_criteria,omitempty"`
 	HeadSHA                   string                        `json:"head_sha"`
 	PatchSHA256               string                        `json:"patch_sha256"`
@@ -365,8 +367,10 @@ func (service *Service) RetryPending(ctx context.Context) {
 
 func (service *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/open-review/readiness/orca-route", service.probe)
 	mux.HandleFunc("POST /v1/open-review/health", service.probe)
 	mux.HandleFunc("POST /v1/open-review/readiness", service.probe)
+	mux.HandleFunc("POST /v1/open-review/readiness/orca", service.probe)
 	mux.HandleFunc("POST /v1/open-review/tasks", service.submit)
 	mux.HandleFunc("POST /v1/open-review/tasks/{jobID}/start", service.start)
 	mux.HandleFunc("POST /v1/open-review/tasks/{jobID}/cancel", service.cancel)
@@ -374,12 +378,17 @@ func (service *Service) Handler() http.Handler {
 }
 
 func (service *Service) probe(writer http.ResponseWriter, request *http.Request) {
-	body, err := io.ReadAll(io.LimitReader(request.Body, 3))
+	routeProbe := request.URL.Path == "/v1/open-review/readiness/orca-route"
+	limit := int64(2)
+	if routeProbe {
+		limit = 4096
+	}
+	body, err := io.ReadAll(io.LimitReader(request.Body, limit+1))
 	if err != nil || !Verify(service.secret, request.Header.Get(HeaderTimestamp), request.Header.Get(HeaderSignature), body, time.Now(), service.maxSkew) {
 		writeServiceError(writer, http.StatusUnauthorized, "invalid adapter signature")
 		return
 	}
-	if !bytes.Equal(body, []byte("{}")) {
+	if int64(len(body)) > limit || !routeProbe && !bytes.Equal(body, []byte("{}")) {
 		writeServiceError(writer, http.StatusBadRequest, "invalid adapter probe")
 		return
 	}
@@ -388,6 +397,27 @@ func (service *Service) probe(writer http.ResponseWriter, request *http.Request)
 	service.mu.Unlock()
 	if closed {
 		writeServiceError(writer, http.StatusServiceUnavailable, "adapter is shutting down")
+		return
+	}
+	if routeProbe {
+		var r domain.OrcaRouteScope
+		ready, ok := service.executor.(interface {
+			CheckOrcaRoute(context.Context, domain.OrcaRouteScope) error
+		})
+		if json.Unmarshal(body, &r) != nil || !ok || ready.CheckOrcaRoute(request.Context(), r) != nil {
+			writeServiceError(writer, http.StatusServiceUnavailable, "Orca route, Run or model unavailable")
+			return
+		}
+		writer.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if request.URL.Path == "/v1/open-review/readiness/orca" {
+		readiness, ok := service.executor.(interface{ CheckOrcaExecutionReady(context.Context) error })
+		if !ok || readiness.CheckOrcaExecutionReady(request.Context()) != nil {
+			writeServiceError(writer, http.StatusServiceUnavailable, "Orca handoff or its verifier is unavailable")
+			return
+		}
+		writer.WriteHeader(http.StatusNoContent)
 		return
 	}
 	service.readinessMu.Lock()
@@ -400,6 +430,10 @@ func (service *Service) probe(writer http.ResponseWriter, request *http.Request)
 	}
 	if request.URL.Path == "/v1/open-review/health" {
 		writer.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if guard, ok := service.executor.(interface{ CheckDispatchReady() error }); ok && guard.CheckDispatchReady() != nil {
+		writeServiceError(writer, http.StatusServiceUnavailable, "dispatch route unavailable")
 		return
 	}
 	if err := service.checkExecutionReadiness(request.Context()); err != nil {
@@ -461,6 +495,10 @@ func (service *Service) submit(writer http.ResponseWriter, request *http.Request
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&submission); err != nil || decoder.Decode(&struct{}{}) != io.EOF || !service.validSubmission(submission) {
 		writeServiceError(writer, http.StatusBadRequest, "invalid immutable task submission")
+		return
+	}
+	if len(submission.Task.LegacyAggregate) > 0 {
+		writeServiceError(writer, http.StatusBadRequest, "shared multi-repository execution was retired")
 		return
 	}
 	canonical, err := json.Marshal(submission)
@@ -670,6 +708,12 @@ func (service *Service) cancel(writer http.ResponseWriter, request *http.Request
 
 func (service *Service) run(ctx context.Context, job *serviceJob) {
 	defer service.active.Done()
+	ctx = orcafleet.WithQuestionHandler(ctx, func(parent context.Context, r orcafleet.Receipt, q domain.OrcaQuestion) (*domain.OrcaAnswer, error) {
+		event := domain.AgentTaskAdapterEvent{AttemptID: parseAdapterUUID(job.submission.AttemptID), AdapterJobID: job.id, DeliveryID: "question:" + uuid.NewString(), Kind: "heartbeat", Orca: &domain.OrcaDispatch{Node: r.Node, Run: r.Run, Task: r.Task, Dispatch: r.Dispatch}, Question: &q}
+		var answer *domain.OrcaAnswer
+		err := service.callbackWithAnswer(parent, job, event, &answer)
+		return answer, err
+	})
 	heartbeatDone := make(chan struct{})
 	go service.heartbeats(ctx, job, heartbeatDone)
 	ctx = context.WithValue(ctx, publicationLeaseGuardKey{}, publicationLeaseGuard(func(checkCtx context.Context, checkpoint string) error {
@@ -677,6 +721,7 @@ func (service *Service) run(ctx context.Context, job *serviceJob) {
 			AttemptID: parseAdapterUUID(job.submission.AttemptID), AdapterJobID: job.id,
 			DeliveryID: "adapter:" + job.id + ":" + checkpoint, Kind: "heartbeat",
 		}
+		event.Orca, _ = checkCtx.Value(orcaBindingKey{}).(*domain.OrcaDispatch)
 		if err := service.callback(checkCtx, job, event); err != nil {
 			job.cancel()
 			return fmt.Errorf("control-plane lease is unavailable before %s: %w", checkpoint, err)
@@ -711,7 +756,7 @@ func (service *Service) run(ctx context.Context, job *serviceJob) {
 			AttemptID: parseAdapterUUID(job.submission.AttemptID), AdapterJobID: job.id,
 			DeliveryID: "adapter:" + job.id + ":publication-checkpoint", Kind: "publication_checkpoint",
 			BranchName: job.submission.Task.BranchName, HeadSHA: checkpoint.HeadSHA,
-			PatchSHA256: checkpoint.PatchSHA256, ChangedFileCount: checkpoint.ChangedFileCount, DiffBytes: checkpoint.DiffBytes,
+			PatchSHA256: checkpoint.PatchSHA256, ChangedFileCount: checkpoint.ChangedFileCount, DiffBytes: checkpoint.DiffBytes, AggregateProof: checkpoint.AggregateProof,
 			VerificationProfileSHA256: checkpoint.VerificationProfileSHA256, VerificationOutputSHA256: checkpoint.VerificationOutputSHA256, VerificationOutputBytes: checkpoint.VerificationOutputBytes, VerificationCriteria: checkpoint.VerificationCriteria,
 		}
 		if err := service.callback(checkCtx, job, event); err != nil {
@@ -783,6 +828,14 @@ func matchesPublicationCheckpoint(result ExecutionResult, checkpoint *Publicatio
 }
 
 func executionFailureStage(err error) string {
+	var workspace *workspacePreparationFailure
+	if errors.As(err, &workspace) {
+		return "workspace_dependency"
+	}
+	var handoff *orcaHandoffFailure
+	if errors.As(err, &handoff) {
+		return "orca_handoff"
+	}
 	var scope *campaignDeploymentScopeFailure
 	if errors.As(err, &scope) {
 		return "campaign_deployment_scope"
@@ -839,6 +892,9 @@ func completedAdapterEvent(job *serviceJob, result ExecutionResult, suffix strin
 }
 
 func validPublicationCheckpoint(checkpoint PublicationCheckpoint) bool {
+	if checkpoint.AggregateProof != nil && !checkpoint.AggregateProof.Valid() {
+		return false
+	}
 	if !domain.ValidCriterionResults(checkpoint.VerificationCriteria) || (len(checkpoint.VerificationCriteria) > 0 && checkpoint.VerificationProfileSHA256 == "") {
 		return false
 	}
@@ -935,6 +991,10 @@ func (service *Service) heartbeats(ctx context.Context, job *serviceJob, done <-
 }
 
 func (service *Service) callback(parent context.Context, job *serviceJob, event domain.AgentTaskAdapterEvent) error {
+	return service.callbackWithAnswer(parent, job, event, nil)
+}
+
+func (service *Service) callbackWithAnswer(parent context.Context, job *serviceJob, event domain.AgentTaskAdapterEvent, answer **domain.OrcaAnswer) error {
 	if event.AttemptID == uuid.Nil || !event.Valid() {
 		return fmt.Errorf("adapter callback event is invalid")
 	}
@@ -960,6 +1020,15 @@ func (service *Service) callback(parent context.Context, job *serviceJob, event 
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return callbackStatusError{StatusCode: response.StatusCode, Status: response.Status}
 	}
+	if answer != nil {
+		var ack struct {
+			Attempt domain.AgentTaskAttempt `json:"attempt"`
+		}
+		if json.NewDecoder(io.LimitReader(response.Body, 65536)).Decode(&ack) != nil || ack.Attempt.ID != event.AttemptID || ack.Attempt.AdapterJobID != job.id || ack.Attempt.State != "running" {
+			return errors.New("question lease not confirmed")
+		}
+		*answer = ack.Attempt.Answer
+	}
 	return nil
 }
 
@@ -973,6 +1042,12 @@ func (err callbackStatusError) Error() string {
 }
 
 func (service *Service) validSubmission(submission Submission) bool {
+	if !submission.Skills.Valid() {
+		return false
+	}
+	if !validOrcaSubmission(submission) || !domain.ValidWorkPlanPrerequisites(submission.Task.WorkPlanPrerequisites) {
+		return false
+	}
 	if !submission.Limits.Workflow.Valid() || (submission.Task.Campaign != nil && (!submission.Limits.Workflow.Enabled || !submission.Limits.Workflow.RequireCriterionEvidence)) {
 		return false
 	}
@@ -999,7 +1074,7 @@ func validExecutionResult(submission Submission, result ExecutionResult, policy 
 			return false
 		}
 	}
-	return domain.ValidCriterionResults(result.VerificationCriteria) && (!submission.Limits.Workflow.RequireCriterionEvidence || domain.CriteriaVerified(submission.Plan.AcceptanceCriteria, result.VerificationCriteria)) && strings.TrimSpace(result.Summary) != "" && len(result.Summary) <= 4000 && result.BranchName == submission.Task.BranchName && validSourcePair("base", result.HeadSHA) && validAdapterResultURL(submission, result.PullRequestURL, result.PullRequestNumber, policy)
+	return domain.ValidCriterionResults(result.VerificationCriteria) && domain.DeliveryVerified(submission.Skills.Refs(), submission.Limits.Workflow.RequireCriterionEvidence, submission.Plan.AcceptanceCriteria, result.VerificationCriteria) && strings.TrimSpace(result.Summary) != "" && len(result.Summary) <= 4000 && result.BranchName == submission.Task.BranchName && validSourcePair("base", result.HeadSHA) && validAdapterResultURL(submission, result.PullRequestURL, result.PullRequestNumber, policy)
 }
 
 func validAdapterVerificationEvidence(profileSHA, outputSHA string, outputBytes int64) bool {

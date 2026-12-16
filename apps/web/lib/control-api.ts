@@ -568,7 +568,7 @@ export type NotificationDestination = {
   id: string;
   tenant_id: string;
   name: string;
-  provider: "dingtalk" | "feishu" | "slack" | "webhook";
+  provider: "dingtalk" | "feishu" | "slack" | "webhook" | "feishu_dm" | "dingtalk_dm" | "slack_dm";
   enabled: boolean;
   revision: number;
   created_at: string;
@@ -656,6 +656,8 @@ export type AuditDetailData = {
 };
 
 export type WorkspaceMember = {
+  github_id?: string;
+  gitlab_id?: string;
   tenant_id: string;
   subject: string;
   role:
@@ -1446,6 +1448,7 @@ export type ProviderIssueAnalysisData = {
 };
 
 export type AgentWorkflowPolicy = {
+  auto_merge_low_risk?: boolean;
  require_criterion_evidence?: boolean;
   enabled: boolean;
   max_repair_cycles: number;
@@ -1458,6 +1461,7 @@ export type AgentTaskAcceptance = {
  decision_reason?: string;
  recovery_reason?: string;
  verification_criteria?: {criterion:string;status:"passed"|"failed";evidence:string}[];
+  criterion_review?: { criterion: string; status: "passed" | "failed" | "missing_evidence"; evidence?: string }[];
   remediation_task_id?: string;
   can_decide: boolean;
   evidence?: string[];
@@ -1492,7 +1496,27 @@ export type AgentTaskPolicy = {
   updated_at: string;
 };
 
+export type TaskQueue = "" | "human" | "mine" | "unassigned" | "escalated" | "delivery";
 export type AgentTask = {
+  flow?: {
+    title?: string;
+    assignee?: string;
+    assignment_reason?: string;
+    handler?: string;
+    handler_reason?: string;
+    viewer_role?: "assignee" | "handler" | "supervisor";
+    escalate_at?: string;
+    reminded_at?: string;
+    escalated_at?: string;
+    escalated_to?: string;
+    action?: "plan" | "approve" | "clarify" | "answer" | "expired" | "investigate" |
+      "handoff" | "reconcile" | "accept" | "review" | "merge" | "merge_check";
+    due?: string;
+    node?: string;
+    waiting?: string;
+    delivery?: string;
+    handoff?: string;
+  };
   workflow?: AgentWorkflowPolicy;
   id: string;
   installation_id: string;
@@ -1586,6 +1610,8 @@ export type AgentTaskPlanSections = {
 };
 
 export type AgentTaskAttempt = {
+  orca_question?: { id: string; question: string; expires_at: string; state: string };
+  orca?: { node?: string; run_id: string; task_id: string; dispatch_id: string };
   id: string;
   task_id: string;
   plan_id: string;
@@ -1637,10 +1663,87 @@ export type AgentTaskPublicationCheckpoint = {
   recorded_at: string;
 };
 
+export type AgentSession = {
+  parent_session_id?: string;
+  question?: { id: string; question: string; expires_at: string };
+  id: string;
+  node: string;
+  controller: "codex" | "orca";
+  plan_id?: string;
+  observation?: string;
+  online?: boolean;
+  observed_at?: string;
+  detached: boolean;
+  turns?: {
+    id: string;
+    purpose: "analysis" | "verification" | "answer" | "followup";
+    instruction?: string;
+    retry_of?: string;
+    created_at: string;
+    state: string;
+    result?: string;
+  }[];
+};
+
+export type AutomationGate = {
+  id: string;
+  outcome: string;
+  digest: string;
+  base_sha?: string;
+  result_sha?: string;
+  approved_by?: string;
+  expires_at?: string;
+  observed_at?: string;
+};
+
+export type AssignmentPage = {
+  before?: string;
+  events: {
+    seq: string;
+    notes?: { actor: string; at: string; body: string }[];
+    kind: "assigned" | "reassigned" | "reminder" | "escalated" | "closed";
+    assignment: NonNullable<AgentTask["flow"]>;
+    supervisor?: string;
+    due_at: string;
+    at: string;
+    deliveries: {
+      provider: string;
+      subject?: string;
+      replies?: {
+        command: "ack" | "note" | "answer" | "request_takeover" | "approve_plan" | "approve_takeover" | "decline_takeover" | "unknown";
+        result: "applied" | "stale" | "forbidden" | "invalid" | "blocked";
+        at: string;
+        note?: string;
+        feedback: "pending" | "sending" | "delivered" | "failed" | "cancelled";
+      }[];
+      state: "pending" | "sending" | "delivered" | "failed" | "cancelled" | "unmapped";
+      attempt: number;
+      code?: number;
+      updated_at: string;
+    }[];
+  }[];
+};
+
 export type AgentTaskDetail = {
+  assignments?: AssignmentPage;
+  receipts?: { kind: string; id: string; at: string; actor?: string }[];
+  automation?: { analysis?: AutomationGate; merge?: AutomationGate };
+  can_request_handoff?: boolean;
+  handoff_request?: { id: string; requester: string; state: string; decided_by?: string; confirmed_by?: string; reconciliation?: string };
+  handoff?: { actor: string; previous_state: string; created_at: string };
+  sessions?: AgentSession[];
+  analysis_available?: boolean;
+  manage_sessions?: boolean;
 	execution_block?: { code: string; message: string; recorded_at: string };
 	execution_budget?: { used: number; limit: number; successful_deliveries: number; attention_attempts: number };
   acceptance?: AgentTaskAcceptance;
+  merge?: {
+    head_sha: string;
+    review_run_id: string;
+    state: "ready" | "retry" | "needs_attention" | "merged";
+    provider_sha?: string;
+    updated_at: string;
+  };
   task: AgentTask;
   target_branch?: string;
   plans: AgentTaskPlan[];
@@ -6168,6 +6271,7 @@ export async function getAgentTaskData(
   org: string,
   selectedTaskID?: string,
   taskCursor?: string,
+  waiting: TaskQueue = "",
 ): Promise<AgentTaskData> {
   if (process.env.OPEN_REVIEW_CONSOLE_DEMO === "true") {
     return {
@@ -6210,7 +6314,7 @@ export async function getAgentTaskData(
       ),
       request<{ agent_tasks: AgentTask[]; next_cursor?: string }>(
         configuration,
-        `/v1/tenants/${encodeURIComponent(org)}/agent-tasks?limit=100${taskCursor ? `&cursor=${encodeURIComponent(taskCursor)}` : ""}`,
+        `/v1/tenants/${encodeURIComponent(org)}/agent-tasks?limit=100${waiting ? `&waiting=${waiting}` : ""}${taskCursor ? `&cursor=${encodeURIComponent(taskCursor)}` : ""}`,
       ),
       request<{ installations: ProviderInstallation[] }>(
         configuration,
@@ -6363,4 +6467,41 @@ export async function getModelProbeData(
 
 export function getDemoRunEvents(runID: string) {
   return demoEvents[runID] ?? [];
+}
+
+export type PoolNode = {
+  policy: string; installation: string; repository: string;
+  node: string; run: string; state: string; active: number; capacity: number;
+  effective_capacity?: number; pressure?: number; threads?: number; processes?: number;
+  waiting?: number; tests?: number; rpm?: number;
+  cpu?: number; heartbeat?: string; pending?: "pause" | "drain";
+};
+
+export async function getConsoleNodes(org: string) {
+  if (process.env.OPEN_REVIEW_CONSOLE_DEMO === "true") return;
+  const config = await getControlPlaneRequestConfiguration();
+  if (!config) return;
+  try {
+    const body = await request<{nodes: PoolNode[]}>(config, `/v1/tenants/${encodeURIComponent(org)}/orca-nodes`);
+    if (Array.isArray(body.nodes)) return body.nodes;
+  } catch { return; }
+}
+
+export async function getConsoleTask(org: string, id: string) {
+  if (process.env.OPEN_REVIEW_CONSOLE_DEMO === "true") return;
+  const config = await getControlPlaneRequestConfiguration();
+  if (!config) return;
+  try {
+    const detail = await request<AgentTaskDetail>(config, `/v1/tenants/${encodeURIComponent(org)}/agent-tasks/${encodeURIComponent(id)}`);
+    if (detail.task?.id === id && Array.isArray(detail.attempts) && Array.isArray(detail.plans) && Array.isArray(detail.classifications)) return detail;
+  } catch { return; }
+}
+
+export async function getSkillConsole(org:string) {
+  if (process.env.OPEN_REVIEW_CONSOLE_DEMO === "true") return;
+  const config=await getControlPlaneRequestConfiguration()
+  if(!config)return
+  try{
+    return await request<import("@/components/console/orca/policy-types").ConsoleData>(config,`/v1/tenants/${encodeURIComponent(org)}/skill-console`)
+  }catch{return}
 }

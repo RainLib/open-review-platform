@@ -1,0 +1,9 @@
+services:
+  runtime:
+    environment:
+      ORCA_REQUIRE_CODEX_SANDBOX: "true"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges=true
+      - seccomp=${ORCA_CODEX_SECCOMP_PROFILE:?Set the absolute path to the generated Codex sandbox seccomp profile}

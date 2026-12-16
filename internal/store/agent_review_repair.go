@@ -143,7 +143,7 @@ func prepareAgentCIRepairTx(ctx context.Context, tx pgx.Tx, task domain.AgentTas
 	}
 	failed := []domain.ProviderCheck{}
 	for _, check := range observation.Checks {
-		if check.Origin != "independent" || check.State == "success" || check.State == "passed" {
+		if !check.IndependentForReview(attempt.PullRequestNumber) || check.State == "success" || check.State == "passed" {
 			continue
 		}
 		if check.State != "failure" && check.State != "failed" {

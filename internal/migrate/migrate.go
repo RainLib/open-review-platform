@@ -34,10 +34,17 @@ func Apply(ctx context.Context, databaseURL, directory string) error {
 			names = append(names, entry.Name())
 		}
 	}
+	// The standalone session deployment and the Planner pilot both used
+	// numbers 119–121. Keep the original full filenames as valid receipts.
+	legacy := map[string]string{
+		"000126_agent_sessions.sql":     "000119_agent_sessions.sql",
+		"000127_agent_coordination.sql": "000120_agent_coordination.sql",
+		"000128_orca_dispatches.sql":    "000121_orca_dispatches.sql",
+	}
 	sort.Strings(names)
 	for _, name := range names {
 		var present bool
-		if err := conn.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = $1)`, name).Scan(&present); err != nil {
+		if err := conn.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = $1 OR version = NULLIF($2,''))`, name, legacy[name]).Scan(&present); err != nil {
 			return fmt.Errorf("check migration %s: %w", name, err)
 		}
 		if present {

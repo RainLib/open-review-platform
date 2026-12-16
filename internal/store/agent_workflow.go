@@ -108,6 +108,86 @@ func scanAgentAcceptance(row rowScanner) (domain.AgentTaskAcceptance, error) {
 	return a, err
 }
 
+// A checkpoint is verifier evidence only for the successful delivery it
+// actually accompanied. A same-SHA checkpoint from another attempt or with
+// different receipt hashes is not evidence for this acceptance.
+func loadAgentCriterionEvidence(ctx context.Context, db interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, taskID, attemptID uuid.UUID, headSHA string) ([]string, []domain.AgentCriterionResult, error) {
+	var original []string
+	var proof []domain.AgentCriterionResult
+	err := db.QueryRow(ctx, `
+		SELECT requirements.criteria,COALESCE(checkpoint.verification_criteria,'[]'::jsonb)
+		FROM agent_task_attempts attempt
+		JOIN agent_tasks task ON task.id=attempt.task_id
+		JOIN agent_task_plans plan ON plan.id=attempt.plan_id AND plan.task_id=task.id AND plan.approved_at IS NOT NULL
+		JOIN agent_task_requirements requirements ON requirements.task_id=task.id AND requirements.source_sha=task.source_base_sha
+		LEFT JOIN agent_task_publication_checkpoints checkpoint ON checkpoint.attempt_id=attempt.id
+		  AND checkpoint.attempt_number=attempt.attempt AND checkpoint.adapter_job_id=attempt.adapter_job_id
+		  AND checkpoint.branch_name=attempt.branch_name AND checkpoint.head_sha=attempt.head_sha
+		  AND checkpoint.patch_sha256=attempt.patch_sha256 AND checkpoint.changed_file_count=attempt.changed_file_count
+		  AND checkpoint.diff_bytes=attempt.diff_bytes
+		  AND checkpoint.verification_profile_sha256=attempt.verification_profile_sha256 AND attempt.verification_profile_sha256<>''
+		  AND checkpoint.verification_output_sha256=attempt.verification_output_sha256 AND attempt.verification_output_sha256<>''
+		  AND checkpoint.verification_output_bytes=attempt.verification_output_bytes
+		WHERE task.id=$1 AND attempt.id=$2 AND attempt.head_sha=$3 AND attempt.state='succeeded'`, taskID, attemptID, headSHA).Scan(&original, &proof)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil, nil
+	}
+	return original, proof, err
+}
+
+// Ordinary review runs are reusable only when both stored identities agree on
+// the immutable provider change, not just on the commit shared by two drafts.
+const agentReviewJoins = `FROM review_requests request JOIN review_runs r ON r.request_id=request.id
+	JOIN review_jobs j ON j.id=r.legacy_job_id AND j.head_sha=r.head_sha
+	  AND j.tenant_id=request.tenant_id AND j.installation_id=request.installation_id
+	  AND j.provider=request.provider AND j.api_base_url=request.api_base_url
+	  AND j.repository=request.repository AND j.review_number=request.review_number`
+
+const agentReviewBinding = `WHERE request.tenant_id=$1 AND request.installation_id=$2 AND request.provider=$3
+	AND request.api_base_url=$4 AND request.repository=$5 AND request.review_number=$6
+	AND r.head_sha=$7 AND j.head_ref=$8 AND j.base_ref=$9`
+
+func agentReviewArgs(task domain.AgentTask, number int, headSHA, baseRef string) []any {
+	return []any{task.TenantID, task.InstallationID, task.Provider, task.APIBaseURL, task.Repository, number, headSHA, task.ExecutionBranch, baseRef}
+}
+
+// AgentCriterionReviewForJob supplies the existing PR/MR report with bounded
+// statuses only. Original criterion text and verifier output stay behind the
+// tenant-authorized Agent task detail route.
+func (s *PostgresStore) AgentCriterionReviewForJob(ctx context.Context, job domain.ReviewJob) (*domain.AgentCriterionReviewSummary, error) {
+	if job.ID == uuid.Nil || !strings.HasPrefix(job.HeadRef, "agent/") {
+		return nil, nil
+	}
+	var taskID, attemptID uuid.UUID
+	err := s.pool.QueryRow(ctx, `SELECT task.id,attempt.id `+agentReviewJoins+`
+		JOIN agent_tasks task ON task.tenant_id=request.tenant_id AND task.installation_id=request.installation_id
+		  AND task.provider=request.provider AND task.api_base_url=request.api_base_url AND task.repository=request.repository
+		  AND task.execution_branch=j.head_ref
+		JOIN agent_task_acceptances a ON a.task_id=task.id AND a.head_sha=r.head_sha AND a.state<>'superseded'
+		JOIN agent_task_attempts attempt ON attempt.id=a.attempt_id AND attempt.task_id=task.id
+		  AND attempt.state='succeeded' AND attempt.head_sha=a.head_sha
+		  AND attempt.branch_name=j.head_ref AND attempt.pull_request_number=request.review_number
+		`+agentReviewBinding+` AND j.id=$10 AND j.base_sha=$11 AND r.state NOT IN ('cancelled','superseded')
+		ORDER BY task.created_at DESC,task.id DESC LIMIT 1`, job.TenantID, job.InstallationID, job.Provider, job.APIBaseURL, job.Repository, job.ReviewNumber, job.HeadSHA, job.HeadRef, job.BaseRef, job.ID, job.BaseSHA).Scan(&taskID, &attemptID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	original, proof, err := loadAgentCriterionEvidence(ctx, s.pool, taskID, attemptID, job.HeadSHA)
+	if err != nil || len(original) == 0 {
+		return nil, err
+	}
+	summary := &domain.AgentCriterionReviewSummary{TaskID: taskID}
+	for _, row := range domain.ReviewAgentCriteria(original, proof) {
+		summary.Results = append(summary.Results, row.Status)
+	}
+	return summary, nil
+}
+
 func recordAgentDeliveryTx(ctx context.Context, tx pgx.Tx, task domain.AgentTask, attempt domain.AgentTaskAttempt) error {
 	if !task.Workflow.Enabled {
 		return nil
@@ -162,6 +242,9 @@ func requireAgentWorkflowCriteriaTx(ctx context.Context, tx pgx.Tx, task domain.
 // The read-only provider worker leases delivery observation separately from
 // coding. It cannot re-run a CLI or grant write capability.
 type AgentWorkflowTarget struct {
+	PreviewID             uuid.UUID
+	RepositoryID          string
+	MergeAction           string
 	RequireDraftOwnership bool
 	Task                  domain.AgentTask
 	Attempt               domain.AgentTaskAttempt
@@ -238,6 +321,9 @@ func (s *PostgresStore) FinishAgentWorkflowObservation(ctx context.Context, work
 	if err != nil {
 		return err
 	}
+	if a.AttemptID != target.Attempt.ID || a.HeadSHA != target.Acceptance.HeadSHA || a.State == "superseded" {
+		return ErrAgentTaskClaimLost
+	}
 	state, reason := a.State, a.Reason
 	recoveryReason := ""
 	runID := a.ReviewRunID
@@ -253,7 +339,10 @@ func (s *PostgresStore) FinishAgentWorkflowObservation(ctx context.Context, work
 	default:
 		var runState, conclusion string
 		var enabled bool
-		err = tx.QueryRow(ctx, `SELECT r.id,r.state,COALESCE(g.conclusion,''),COALESCE(g.enabled,false) FROM review_runs r JOIN review_jobs j ON j.id=r.legacy_job_id LEFT JOIN review_merge_gate_decisions g ON g.run_id=r.id WHERE j.installation_id=$1 AND j.repository=$2 AND j.review_number=$3 AND j.head_sha=$4 AND r.head_sha=$4 ORDER BY r.created_at DESC LIMIT 1`, target.Task.InstallationID, target.Task.Repository, target.Attempt.PullRequestNumber, a.HeadSHA).Scan(&runID, &runState, &conclusion, &enabled)
+		runID = nil
+		err = tx.QueryRow(ctx, `SELECT r.id,r.state,COALESCE(g.conclusion,''),COALESCE(g.enabled,false) `+agentReviewJoins+`
+			LEFT JOIN review_merge_gate_decisions g ON g.run_id=r.id `+agentReviewBinding+`
+			ORDER BY r.created_at DESC,r.id DESC LIMIT 1`, agentReviewArgs(target.Task, target.Attempt.PullRequestNumber, a.HeadSHA, target.Job.BaseRef)...).Scan(&runID, &runState, &conclusion, &enabled)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
@@ -266,7 +355,7 @@ func (s *PostgresStore) FinishAgentWorkflowObservation(ctx context.Context, work
 			if probeErr != nil && !errors.Is(probeErr, pgx.ErrNoRows) {
 				return probeErr
 			}
-			ready, checkReason := domain.AgentChecksReady(observation, target.Task.Workflow, a.HeadSHA)
+			ready, checkReason := domain.AgentChecksReady(observation, target.Task.Workflow, a.HeadSHA, target.Attempt.PullRequestNumber)
 			if ready {
 				state, reason = "awaiting_acceptance", "Exact-commit review and independent CI passed; verify each acceptance criterion"
 			} else {
@@ -310,6 +399,9 @@ func (s *PostgresStore) FinishAgentWorkflowObservation(ctx context.Context, work
 		return err
 	}
 	if state != a.State {
+		if err = queueAggregateStatusForTask(ctx, tx, target.Task, fmt.Sprintf("observed:%s:%d", a.TaskID, a.Revision+1)); err != nil {
+			return err
+		}
 		if _, err = tx.Exec(ctx, `INSERT INTO audit_events(tenant_id,actor_subject,action,target,metadata) VALUES($1,'agent:delivery-monitor','agent_task.delivery_state_changed',$2,jsonb_build_object('head_sha',$3::text,'state',$4::text))`, target.Task.TenantID, a.TaskID.String(), a.HeadSHA, state); err != nil {
 			return err
 		}
@@ -352,16 +444,38 @@ func (s *PostgresStore) DecideAgentTaskAcceptance(ctx context.Context, actor, sl
 	}
 	if input.Decision == "accepted" {
 		if task.Workflow.RequireCriterionEvidence {
-			var results []domain.AgentCriterionResult
-			if err = tx.QueryRow(ctx, `SELECT verification_criteria FROM agent_task_publication_checkpoints WHERE attempt_id=$1 AND head_sha=$2 ORDER BY attempt_number DESC LIMIT 1`, a.AttemptID, a.HeadSHA).Scan(&results); err != nil || !domain.CriteriaVerified(a.Criteria, results) {
+			_, proof, proofErr := loadAgentCriterionEvidence(ctx, tx, taskID, a.AttemptID, a.HeadSHA)
+			if proofErr != nil {
+				return a, proofErr
+			}
+			if !domain.CriteriaVerified(a.Criteria, proof) {
 				return a, ErrConflict
 			}
 		}
 		if a.State != "awaiting_acceptance" || len(input.Evidence) != len(a.Criteria) || len(a.Criteria) == 0 {
 			return a, ErrConflict
 		}
+		attempt, loadErr := scanAgentTaskAttempt(tx.QueryRow(ctx, `SELECT `+agentTaskAttemptColumns+` FROM agent_task_attempts WHERE id=$1 AND task_id=$2`, a.AttemptID, taskID))
+		if loadErr != nil {
+			return a, loadErr
+		}
+		baseRef := task.SourceBaseRef
+		if task.OriginKind == "pull_request" {
+			if err = tx.QueryRow(ctx, agentFeedbackTargetBranchSQL, taskID).Scan(&baseRef); err != nil {
+				return a, err
+			}
+		}
 		var eligible bool
-		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM agent_task_acceptances a JOIN agent_task_attempts attempt ON attempt.id=a.attempt_id JOIN provider_installations p ON p.id=$2 JOIN review_runs r ON r.id=a.review_run_id JOIN review_merge_gate_decisions g ON g.run_id=r.id WHERE a.task_id=$1 AND p.active AND p.verification_state='verified' AND a.provider_head_sha=a.head_sha AND a.provider_observed_at>now()-interval '2 minutes' AND attempt.verification_profile_sha256<>'' AND attempt.verification_output_sha256<>'' AND r.head_sha=a.head_sha AND r.state='completed' AND g.enabled AND g.conclusion='success')`, taskID, task.InstallationID).Scan(&eligible); err != nil {
+		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 `+agentReviewJoins+`
+			JOIN agent_task_acceptances a ON a.review_run_id=r.id AND a.head_sha=r.head_sha
+			JOIN agent_task_attempts attempt ON attempt.id=a.attempt_id AND attempt.task_id=a.task_id
+			  AND attempt.head_sha=a.head_sha AND attempt.pull_request_number=request.review_number
+			  AND attempt.branch_name=j.head_ref AND attempt.state='succeeded'
+			JOIN provider_installations p ON p.id=request.installation_id JOIN review_merge_gate_decisions g ON g.run_id=r.id
+			`+agentReviewBinding+` AND a.task_id=$10 AND p.active AND p.verification_state='verified'
+			AND a.provider_head_sha=a.head_sha AND a.provider_observed_at>now()-interval '2 minutes'
+			AND attempt.verification_profile_sha256<>'' AND attempt.verification_output_sha256<>''
+			AND r.state='completed' AND g.enabled AND g.conclusion='success')`, append(agentReviewArgs(task, attempt.PullRequestNumber, a.HeadSHA, baseRef), taskID)...).Scan(&eligible); err != nil {
 			return a, err
 		}
 		if !eligible {
@@ -371,7 +485,7 @@ func (s *PostgresStore) DecideAgentTaskAcceptance(ctx context.Context, actor, sl
 		if err = tx.QueryRow(ctx, `SELECT head_sha,state,checks,truncated,observed_at FROM review_provider_check_observations WHERE run_id=$1`, a.ReviewRunID).Scan(&observation.HeadSHA, &observation.State, &observation.Checks, &observation.Truncated, &observation.ObservedAt); err != nil {
 			return a, ErrConflict
 		}
-		if ready, _ := domain.AgentChecksReady(observation, task.Workflow, a.HeadSHA); !ready {
+		if ready, _ := domain.AgentChecksReady(observation, task.Workflow, a.HeadSHA, attempt.PullRequestNumber); !ready {
 			return a, ErrConflict
 		}
 	}
@@ -413,8 +527,11 @@ func (s *PostgresStore) DecideAgentTaskAcceptance(ctx context.Context, actor, sl
 	}
 	// Immutable historical receipt: unique marker per decision revision, so a
 	// delayed publication cannot replace the current delivery status.
-	body := "### Agent requirement acceptance recorded\n\nDecision: **" + input.Decision + "** for commit `" + a.HeadSHA + "`.\n\n" + safeAgentTaskCommentText(input.Reason) + "\n\nThis receipt records an owner/admin decision at " + a.DecidedAt.UTC().Format(time.RFC3339) + ". Later commits require their own review and acceptance. No merge or deployment was performed."
+	body := "### Agent requirement acceptance recorded\n\nDecision: **" + input.Decision + "** for commit `" + a.HeadSHA + "`.\n\n" + safeAgentTaskCommentText(input.Reason) + "\n\nThis receipt records a workspace owner/admin decision at " + a.DecidedAt.UTC().Format(time.RFC3339) + ". It is not a GitHub/GitLab approval. Later commits require their own review and acceptance. No merge or deployment was performed."
 	if err = queueAgentTaskAttemptProviderComment(ctx, tx, task.ID, a.AttemptID, fmt.Sprintf("acceptance-%d", a.Revision), body); err != nil {
+		return a, err
+	}
+	if err = queueAggregateStatusForTask(ctx, tx, task, fmt.Sprintf("decision:%s:%d", a.TaskID, a.Revision)); err != nil {
 		return a, err
 	}
 	return a, tx.Commit(ctx)
@@ -429,7 +546,8 @@ func (s *PostgresStore) EnsureAgentRereview(ctx context.Context, target AgentWor
 	}
 	// Reuse webhook admission even when its delivery raced the adapter callback.
 	var exists bool
-	if err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM review_runs r JOIN review_jobs j ON j.id=r.legacy_job_id WHERE j.installation_id=$1 AND j.repository=$2 AND j.review_number=$3 AND r.head_sha=$4 AND j.head_sha=$4 AND r.state NOT IN ('cancelled','superseded'))`, target.Task.InstallationID, event.Repository, event.ReviewNumber, event.HeadSHA).Scan(&exists); err != nil {
+	if err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 `+agentReviewJoins+` `+agentReviewBinding+`
+		AND r.state NOT IN ('cancelled','superseded'))`, agentReviewArgs(target.Task, event.ReviewNumber, event.HeadSHA, event.BaseRef)...).Scan(&exists); err != nil {
 		return err
 	}
 	if exists {

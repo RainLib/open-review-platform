@@ -18,7 +18,8 @@ import (
 )
 
 type PostgresStore struct {
-	pool *pgxpool.Pool
+	parentReader func(context.Context, domain.ReviewJob, string, string) error
+	pool         *pgxpool.Pool
 	// Deployment-owned web origins. Adapter callbacks still have to match the
 	// admitted provider, repository and exact PR/MR number.
 	agentDraftURLPolicy domain.AgentDraftURLPolicy
@@ -162,6 +163,18 @@ func (s *PostgresStore) CreateInstallation(ctx context.Context, actor, tenantSlu
 	// project ID. Repository scope is therefore the durable route. The webhook
 	// secret is deployment-wide, so overlapping active scopes must be rejected
 	// across every tenant on the same configured GitLab host.
+	if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1,156))", input.APIBaseURL); err != nil {
+		return domain.Installation{}, err
+	}
+	if input.Provider == domain.ProviderGitHub {
+		var overlap bool
+		if err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM provider_installations WHERE active AND provider='github' AND api_base_url=$1 AND external_id=$2 AND credential_ref LIKE 'bot:%')", input.APIBaseURL, input.ExternalID).Scan(&overlap); err != nil {
+			return domain.Installation{}, err
+		}
+		if overlap {
+			return domain.Installation{}, ErrConflict
+		}
+	}
 	if input.Provider == domain.ProviderGitLab {
 		rows, err := tx.Query(ctx, `
 			SELECT repository_scope
@@ -206,7 +219,7 @@ func (s *PostgresStore) CreateInstallation(ctx context.Context, actor, tenantSlu
 		  AND provider = $2
 		  AND api_base_url = $3
 		  AND external_id = $4
-		  AND active = FALSE
+		  AND active = FALSE AND credential_ref NOT LIKE 'bot:%'
 		RETURNING id, active, verification_state`, tenantID, input.Provider, input.APIBaseURL, input.ExternalID, input.RepositoryScope, *input.AutomaticReviews, input.AuthorScope, input.AuthorExternalID, input.MinimumSeverity, input.CredentialRef).
 		Scan(&installation.ID, &installation.Active, &installation.VerificationState)
 	if err == nil {
@@ -223,7 +236,7 @@ func (s *PostgresStore) CreateInstallation(ctx context.Context, actor, tenantSlu
 		err = tx.QueryRow(ctx, `
 			INSERT INTO provider_installations (tenant_id, provider, external_id, repository_scope, automatic_reviews, author_scope, author_external_id, minimum_severity, api_base_url, credential_ref, verification_state)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending')
-			ON CONFLICT (provider, api_base_url, external_id) WHERE active = TRUE DO NOTHING
+			ON CONFLICT DO NOTHING
 			RETURNING id, active, verification_state`, tenantID, input.Provider, input.ExternalID, input.RepositoryScope, *input.AutomaticReviews, input.AuthorScope, input.AuthorExternalID, input.MinimumSeverity, input.APIBaseURL, input.CredentialRef).
 			Scan(&installation.ID, &installation.Active, &installation.VerificationState)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -247,6 +260,9 @@ func (s *PostgresStore) CreateInstallation(ctx context.Context, actor, tenantSlu
 			return domain.Installation{}, ErrConflict
 		}
 		if err != nil {
+			if isUniqueViolation(err) {
+				return domain.Installation{}, ErrConflict
+			}
 			return domain.Installation{}, fmt.Errorf("create provider installation: %w", err)
 		}
 	}
@@ -625,7 +641,7 @@ func (s *PostgresStore) UpdateInstallationRepositoryScope(ctx context.Context, a
 	err = tx.QueryRow(ctx, `
 		UPDATE provider_installations
 		SET repository_scope=$3,verification_state='pending',verification_updated_at=now(),updated_at=now()
-		WHERE id=$1 AND tenant_id=$2
+		WHERE id=$1 AND tenant_id=$2 AND credential_ref NOT LIKE 'bot:%'
 		RETURNING id,provider,external_id,repository_scope,automatic_reviews,author_scope,minimum_severity,api_base_url,active,verification_state`,
 		installationID, tenantID, input.RepositoryScope).Scan(
 		&installation.ID, &installation.Provider, &installation.ExternalID,
@@ -814,10 +830,13 @@ func (s *PostgresStore) ListMemberships(ctx context.Context, actor, tenantSlug s
 		return nil, ErrForbidden
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT tenant_id, subject, role, active, deactivated_at, deactivated_by
-		FROM memberships
-		WHERE tenant_id = $1
-		ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 WHEN 'rule_admin' THEN 2 WHEN 'reviewer' THEN 3 WHEN 'viewer' THEN 4 ELSE 5 END, subject
+		SELECT m.tenant_id, m.subject, m.role, m.active, m.deactivated_at, m.deactivated_by,
+			coalesce(gh.external_id,''),coalesce(gl.external_id,'')
+		FROM memberships m
+		LEFT JOIN provider_actor_mappings gh ON gh.tenant_id=m.tenant_id AND gh.subject=m.subject AND gh.provider='github'
+		LEFT JOIN provider_actor_mappings gl ON gl.tenant_id=m.tenant_id AND gl.subject=m.subject AND gl.provider='gitlab'
+		WHERE m.tenant_id = $1
+		ORDER BY CASE m.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 WHEN 'rule_admin' THEN 2 WHEN 'reviewer' THEN 3 WHEN 'viewer' THEN 4 ELSE 5 END, m.subject
 		LIMIT $2`, tenantID, limit)
 	if err != nil {
 		return nil, fmt.Errorf("list memberships: %w", err)
@@ -826,7 +845,7 @@ func (s *PostgresStore) ListMemberships(ctx context.Context, actor, tenantSlug s
 	items := make([]domain.Membership, 0)
 	for rows.Next() {
 		var item domain.Membership
-		if err := rows.Scan(&item.TenantID, &item.Subject, &item.Role, &item.Active, &item.DeactivatedAt, &item.DeactivatedBy); err != nil {
+		if err := rows.Scan(&item.TenantID, &item.Subject, &item.Role, &item.Active, &item.DeactivatedAt, &item.DeactivatedBy, &item.GitHubID, &item.GitLabID); err != nil {
 			return nil, fmt.Errorf("scan membership: %w", err)
 		}
 		items = append(items, item)
@@ -909,8 +928,8 @@ func resolveInboundInstallation(ctx context.Context, tx pgx.Tx, provider domain.
 		FROM provider_installations
 		WHERE provider = $1 AND api_base_url = $2 AND active = TRUE
 		  AND verification_state IN ('legacy','verified')
-		ORDER BY created_at ASC
-		LIMIT 101`, provider, apiBaseURL)
+		  AND (provider <> 'github' OR external_id=$3)
+		ORDER BY created_at ASC`, provider, apiBaseURL, externalID)
 	if err != nil {
 		return domain.Installation{}, fmt.Errorf("list active provider installations: %w", err)
 	}
@@ -952,7 +971,7 @@ func resolveInboundInstallation(ctx context.Context, tx pgx.Tx, provider domain.
 	if len(matches) > 1 {
 		return domain.Installation{}, ErrAmbiguousInstallation
 	}
-	return matches[0], nil
+	return matches[0], checkWebhookScope(ctx, tx, matches[0])
 }
 
 func repositoryScopeAllows(scope, repository string) bool {
@@ -1265,7 +1284,10 @@ func (s *PostgresStore) Claim(ctx context.Context, workerID string) (*domain.Rev
 			) tenant_model ON TRUE
 			WHERE (r.state IN ('admitted', 'preparing', 'analyzing', 'normalizing', 'publishing')
 			       OR (r.state = 'acknowledged' AND r.trigger_kind IN ('pull_request', 'cli')))
-			  AND i.active = TRUE
+			  AND NOT EXISTS(SELECT FROM orca_tenant_limits l WHERE l.tenant_id=j.tenant_id AND (l.suspended OR (l.max_attempts>0 AND
+                  (SELECT count(*) FROM agent_task_attempts a JOIN agent_tasks t ON t.id=a.task_id WHERE t.tenant_id=j.tenant_id AND a.state='running')
+                  +(SELECT count(*) FROM review_jobs z WHERE z.tenant_id=j.tenant_id AND z.state='running' AND z.locked_until>now())>=l.max_attempts)))
+              AND i.active = TRUE
 			  AND i.verification_state IN ('legacy', 'verified')
 			  AND ((j.state = 'queued' AND j.available_at <= now()) OR (j.state = 'running' AND (j.locked_until IS NULL OR j.locked_until < now())))
 			  AND (
@@ -1316,6 +1338,13 @@ func (s *PostgresStore) Claim(ctx context.Context, workerID string) (*domain.Rev
 	// The eligibility CTE is evaluated before this transaction acquires the
 	// tenant lock. Recheck under that lock so two recovery workers cannot both
 	// carry a previously-observed spare slot across the lock boundary.
+	reason, err := tenantCapacity(ctx, tx, tenantID, false)
+	if err != nil {
+		return nil, err
+	}
+	if reason == "workspace_paused" || reason == "workspace_attempt_limit" {
+		return nil, ErrNoQueuedJob
+	}
 	maxConcurrentRuns, err := tenantReviewConcurrencyLimit(ctx, tx, tenantID)
 	if err != nil {
 		return nil, err
@@ -1390,6 +1419,13 @@ func (s *PostgresStore) ClaimForRun(ctx context.Context, workerID string, runID 
 	}
 	if err != nil {
 		return nil, fmt.Errorf("lock tenant queue claim: %w", err)
+	}
+	reason, err := tenantCapacity(ctx, tx, tenantID, false)
+	if err != nil {
+		return nil, err
+	}
+	if reason == "workspace_paused" || reason == "workspace_attempt_limit" {
+		return nil, ErrNoQueuedJob
 	}
 	maxConcurrentRuns, err := tenantReviewConcurrencyLimit(ctx, tx, tenantID)
 	if err != nil {

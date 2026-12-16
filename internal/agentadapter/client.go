@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/RainLib/open-review-platform/internal/skillset"
 	"io"
 	"net/http"
 	"net/url"
@@ -20,22 +21,30 @@ import (
 // responsible for provisioning its own sandbox and scoped provider access; it
 // is never handed Open Review's provider credential reference or local path.
 type Submission struct {
-	AttemptID   string `json:"attempt_id"`
-	CallbackURL string `json:"callback_url"`
-	Task        struct {
-		InstallationID  string                           `json:"installation_id"`
-		Provider        domain.Provider                  `json:"provider"`
-		APIBaseURL      string                           `json:"api_base_url"`
-		Repository      string                           `json:"repository"`
-		OriginKind      string                           `json:"origin_kind"`
-		OriginNumber    int                              `json:"origin_number"`
-		OriginRevision  string                           `json:"origin_revision"`
-		ExecutorProfile string                           `json:"executor_profile"`
-		SourceBaseRef   string                           `json:"source_base_ref"`
-		SourceBaseSHA   string                           `json:"source_base_sha"`
-		BranchName      string                           `json:"branch_name"`
-		Campaign        *domain.AgentCampaignBinding     `json:"campaign,omitempty"`
-		Feedback        *domain.AgentTaskFeedbackBinding `json:"feedback,omitempty"`
+	PreferredNode string          `json:"preferred_node,omitempty"`
+	RequiredNode  string          `json:"required_node,omitempty"`
+	RequiredRun   string          `json:"required_run,omitempty"`
+	Skills        skillset.Bundle `json:"skills,omitempty"`
+	AttemptID     string          `json:"attempt_id"`
+	CallbackURL   string          `json:"callback_url"`
+	Task          struct {
+		InstallationID        string                           `json:"installation_id"`
+		Provider              domain.Provider                  `json:"provider"`
+		APIBaseURL            string                           `json:"api_base_url"`
+		Repository            string                           `json:"repository"`
+		OriginKind            string                           `json:"origin_kind"`
+		OriginNumber          int                              `json:"origin_number"`
+		OriginRevision        string                           `json:"origin_revision"`
+		ExecutorProfile       string                           `json:"executor_profile"`
+		SourceBaseRef         string                           `json:"source_base_ref"`
+		SourceBaseSHA         string                           `json:"source_base_sha"`
+		BranchName            string                           `json:"branch_name"`
+		LegacyAggregate       json.RawMessage                  `json:"aggregate,omitempty"`
+		WorkPlanParent        *domain.WorkPlanAggregateSource  `json:"work_plan_parent,omitempty"`
+		WorkPlanOrca          *domain.WorkPlanOrcaBinding      `json:"work_plan_orca,omitempty"`
+		WorkPlanPrerequisites []domain.WorkPlanPrerequisite    `json:"work_plan_prerequisites,omitempty"`
+		Campaign              *domain.AgentCampaignBinding     `json:"campaign,omitempty"`
+		Feedback              *domain.AgentTaskFeedbackBinding `json:"feedback,omitempty"`
 	} `json:"task"`
 	Plan struct {
 		AcceptanceCriteria []string `json:"acceptance_criteria,omitempty"`
@@ -89,11 +98,24 @@ func (client *Client) CheckExecutionReady(ctx context.Context) error {
 	return client.probePath(ctx, "/v1/open-review/readiness")
 }
 
+func (client *Client) CheckOrcaExecutionReady(ctx context.Context) error {
+	return client.probePath(ctx, "/v1/open-review/readiness/orca")
+}
+
 func (client *Client) probePath(ctx context.Context, path string) error {
+	return client.probeBody(ctx, path, []byte("{}"))
+}
+func (client *Client) CheckOrcaRoute(ctx context.Context, r domain.OrcaRouteScope) error {
+	data, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	return client.probeBody(ctx, "/v1/open-review/readiness/orca-route", data)
+}
+func (client *Client) probeBody(ctx context.Context, path string, body []byte) error {
 	if client == nil {
 		return fmt.Errorf("agent adapter client is not configured")
 	}
-	body := []byte("{}")
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, client.endpoint+path, bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("create agent adapter probe: %w", err)
@@ -117,7 +139,7 @@ func (client *Client) Submit(ctx context.Context, target domain.AgentTaskAttempt
 	if client == nil || target.Attempt.ID.String() == "" || target.Task.ID.String() == "" || target.Plan.ID.String() == "" || target.Task.SourceState != "ready" || !(domain.AgentTaskSourceSnapshot{BaseRef: target.Task.SourceBaseRef, BaseSHA: target.Task.SourceBaseSHA}).Valid() {
 		return "", fmt.Errorf("agent adapter client submission is invalid")
 	}
-	requestBody := Submission{AttemptID: target.Attempt.ID.String(), CallbackURL: client.callback}
+	requestBody := Submission{PreferredNode: target.PreferredNode, RequiredNode: target.RequiredNode, RequiredRun: target.RequiredRun, Skills: target.Skills, AttemptID: target.Attempt.ID.String(), CallbackURL: client.callback}
 	requestBody.Task.InstallationID = target.Task.InstallationID.String()
 	requestBody.Task.Provider = target.Task.Provider
 	requestBody.Task.APIBaseURL = target.Task.APIBaseURL
@@ -131,6 +153,9 @@ func (client *Client) Submit(ctx context.Context, target domain.AgentTaskAttempt
 	requestBody.Task.BranchName = target.Task.ExecutionBranch
 	requestBody.Task.Feedback = target.Feedback
 	requestBody.Task.Campaign = target.Campaign
+	requestBody.Task.WorkPlanPrerequisites = target.WorkPlanPrerequisites
+	requestBody.Task.WorkPlanParent = target.WorkPlanParent
+	requestBody.Task.WorkPlanOrca = target.WorkPlanOrca
 	requestBody.Plan.AcceptanceCriteria = target.Plan.Sections.AcceptanceCriteria
 	requestBody.Plan.Revision = target.Plan.Revision
 	requestBody.Plan.SHA256 = target.Plan.PlanSHA256
@@ -141,7 +166,7 @@ func (client *Client) Submit(ctx context.Context, target domain.AgentTaskAttempt
 	if target.Attempt.DeadlineAt != nil {
 		requestBody.Limits.DeadlineAt = target.Attempt.DeadlineAt.UTC().Format(time.RFC3339Nano)
 	}
-	if target.Task.InstallationID == uuid.Nil || (requestBody.Task.ExecutorProfile != "codex" && requestBody.Task.ExecutorProfile != "claude") || requestBody.Limits.MaxAttempts < 1 || requestBody.Limits.MaxExecutionSeconds < 60 || requestBody.Limits.DeadlineAt == "" || (target.Task.OriginKind == "pull_request" && (target.Feedback == nil || !target.Feedback.ExecutionValid())) || (target.Task.OriginKind == "issue" && target.Feedback != nil) || (target.Task.OriginKind != "issue" && target.Task.OriginKind != "pull_request" && target.Task.OriginKind != "campaign") || (target.Task.OriginKind == "campaign" && (target.Campaign == nil || !target.Campaign.Valid() || target.Task.OriginRevision != target.Campaign.OriginRevision())) {
+	if !validOrcaSubmission(requestBody) || !domain.ValidWorkPlanPrerequisites(target.WorkPlanPrerequisites) || target.Task.InstallationID == uuid.Nil || (requestBody.Task.ExecutorProfile != "codex" && requestBody.Task.ExecutorProfile != "claude") || requestBody.Limits.MaxAttempts < 1 || requestBody.Limits.MaxExecutionSeconds < 60 || requestBody.Limits.DeadlineAt == "" || (target.Task.OriginKind == "pull_request" && (target.Feedback == nil || !target.Feedback.ExecutionValid())) || (target.Task.OriginKind == "issue" && target.Feedback != nil) || (target.Task.OriginKind != "issue" && target.Task.OriginKind != "pull_request" && target.Task.OriginKind != "campaign") || (target.Task.OriginKind == "campaign" && (target.Campaign == nil || !target.Campaign.Valid() || target.Task.OriginRevision != target.Campaign.OriginRevision())) {
 		return "", fmt.Errorf("agent task execution envelope is invalid")
 	}
 	body, err := json.Marshal(requestBody)

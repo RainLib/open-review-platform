@@ -395,7 +395,7 @@ func resolveRuleSnapshotWithCanary(ctx context.Context, tx pgx.Tx, tenantID uuid
 			     OR (b.scope_provider = '' AND b.scope_api_base_url = ''))
 		  ))
 		  AND ($5::uuid IS NULL OR rs.id = $5)
-		ORDER BY b.precedence ASC, v.id ASC`, tenantID, scope.Ref, scope.Provider, scope.APIBaseURL, selectedRuleSetID)
+		ORDER BY b.precedence ASC, v.id ASC,b.id ASC`, tenantID, scope.Ref, scope.Provider, scope.APIBaseURL, selectedRuleSetID)
 	if err != nil {
 		return uuid.Nil, fmt.Errorf("select active rule bindings: %w", err)
 	}
@@ -435,6 +435,7 @@ func resolveRuleSnapshotWithCanary(ctx context.Context, tx pgx.Tx, tenantID uuid
 				})
 			}
 		}
+		filter := rules.Filter{Include: includeGlob, Exclude: excludeGlob}
 		versionKey := versionID.String()
 		if previous, exists := seenVersion[versionKey]; exists {
 			if previous != precedence {
@@ -447,6 +448,7 @@ func resolveRuleSnapshotWithCanary(ctx context.Context, tx pgx.Tx, tenantID uuid
 				if sources[index].VersionID != versionKey {
 					continue
 				}
+				sources[index].Filters = append(sources[index].Filters, filter)
 				if includeGlob != "" {
 					sources[index].Include = append(sources[index].Include, includeGlob)
 				}
@@ -462,7 +464,7 @@ func resolveRuleSnapshotWithCanary(ctx context.Context, tx pgx.Tx, tenantID uuid
 			return uuid.Nil, fmt.Errorf("decode published rule version %s: %w", versionKey, err)
 		}
 		seenVersion[versionKey] = precedence
-		source := rules.Source{VersionID: versionKey, Precedence: precedence, Rules: versionRules}
+		source := rules.Source{Filters: []rules.Filter{filter}, VersionID: versionKey, Precedence: precedence, Rules: versionRules}
 		if includeGlob != "" {
 			source.Include = []string{includeGlob}
 		}
@@ -478,7 +480,7 @@ func resolveRuleSnapshotWithCanary(ctx context.Context, tx pgx.Tx, tenantID uuid
 	if selectedRuleSetID != nil && len(sources) == 0 {
 		return uuid.Nil, ErrSelectedRuleSetUnavailable
 	}
-	compiled, err := rules.Compile(sources)
+	compiled, err := rules.CompileForPaths(sources)
 	if err != nil {
 		return uuid.Nil, err
 	}
@@ -491,6 +493,14 @@ func resolveRuleSnapshotWithCanary(ctx context.Context, tx pgx.Tx, tenantID uuid
 		return uuid.Nil, fmt.Errorf("apply approved rule exceptions: %w", err)
 	}
 	exceptionRecords = appliedExceptionRecords(compiled, exceptionRecords)
+	refs, err := resolveSkillRefs(ctx, tx, tenantID, scope, targetBranch, "review", reviewNumber)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	compiled, err = rules.Freeze(compiled, sources, refs)
+	if err != nil {
+		return uuid.Nil, err
+	}
 	var snapshotID uuid.UUID
 	err = tx.QueryRow(ctx, `
 		INSERT INTO rule_snapshots (tenant_id, sha256, compiler_version, engine, canonical_payload)
@@ -725,9 +735,9 @@ func (s *PostgresStore) ProcessInteraction(ctx context.Context, input domain.Int
 	var role, actorSubject string
 	err = tx.QueryRow(ctx, `
 		SELECT m.role, m.subject
-		FROM provider_actor_mappings p
+		FROM installation_actors p
 		JOIN memberships m ON m.tenant_id = p.tenant_id AND m.subject = p.subject AND m.active = TRUE
-		WHERE p.tenant_id = $1 AND p.provider = $2 AND p.external_id = $3`, installation.TenantID, input.Event.Provider, input.Event.ActorExternalID).Scan(&role, &actorSubject)
+		WHERE p.tenant_id = $1 AND p.provider = $2 AND p.external_id = $3 AND p.installation_id=$4`, installation.TenantID, input.Event.Provider, input.Event.ActorExternalID, installation.ID).Scan(&role, &actorSubject)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.InteractionOutcome{}, ErrUnknownInstallation
 	}
@@ -2870,7 +2880,7 @@ func (s *PostgresStore) ClaimOutbox(ctx context.Context, relayID string, limit i
 				WHEN topic = 'review.interaction.admission' THEN 24
 				WHEN topic IN ('review.run.cancelled', 'review.run.superseded', 'review.run.failed', 'review.run.needs_attention') THEN 16
 				WHEN topic = 'review.run.admitted' AND payload ->> 'review_mode' = 'security' THEN 8
-				WHEN topic = 'external.issue.create' THEN 8
+				WHEN topic IN ('external.issue.create','work.plan.issue.create') THEN 8
 				WHEN topic = 'notification.destination.test' THEN 6
 				ELSE 4
 			END DESC, created_at, id

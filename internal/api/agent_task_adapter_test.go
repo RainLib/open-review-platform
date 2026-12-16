@@ -151,3 +151,26 @@ func TestAgentTaskAdapterEventRequiresValidHMACAndForwardsEvent(t *testing.T) {
 		t.Fatalf("invalid signature status = %d", response.Code)
 	}
 }
+
+func (backend *adapterStartStore) OrcaAttemptBinding(context.Context, uuid.UUID) (string, error) {
+	return "east", nil
+}
+
+func TestOrcaCallbackRequiresPinnedRoute(t *testing.T) {
+	backend := &adapterStartStore{recordingStore: &recordingStore{}}
+	server := New(backend, fixedAuthenticator{}, "", "")
+	keys := map[string]string{"east": "east-adapter-test-only-0123456789abcdef", "west": "west-adapter-test-only-0123456789abcdef"}
+	server.SetOrcaCallbacks(keys, time.Minute)
+	server.now = func() time.Time { return time.Unix(1800000000, 0) }
+	body, _ := json.Marshal(map[string]string{"attempt_id": uuid.NewString(), "adapter_job_id": "job"})
+	for _, side := range []string{"west", "east"} {
+		request := httptest.NewRequest(http.MethodPost, "/v1/agent-adapter/starts", bytes.NewReader(body))
+		request.Header.Set(agentadapter.HeaderTimestamp, "1800000000")
+		request.Header.Set(agentadapter.HeaderSignature, agentadapter.Sign(keys[side], "1800000000", body))
+		w := httptest.NewRecorder()
+		server.agentTaskAdapterStart(w, request)
+		if side == "east" && w.Code != 204 || side == "west" && w.Code != 401 {
+			t.Fatal(side, w.Code)
+		}
+	}
+}

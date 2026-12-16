@@ -258,11 +258,13 @@ func (p *HTTPPublisher) verifyCurrentHead(ctx context.Context, job domain.Review
 		return fmt.Errorf("review job head sha is required before publication")
 	}
 	var observed, state string
+	var observedNumber int
 	switch job.Provider {
 	case domain.ProviderGitHub:
 		var pullRequest struct {
-			State string `json:"state"`
-			Head  struct {
+			Number int    `json:"number"`
+			State  string `json:"state"`
+			Head   struct {
 				SHA string `json:"sha"`
 			} `json:"head"`
 		}
@@ -271,6 +273,7 @@ func (p *HTTPPublisher) verifyCurrentHead(ctx context.Context, job domain.Review
 			return fmt.Errorf("load GitHub pull request head before publication: %w", err)
 		}
 		observed = pullRequest.Head.SHA
+		observedNumber = pullRequest.Number
 		state = pullRequest.State
 	case domain.ProviderGitLab:
 		base := strings.TrimSuffix(job.APIBaseURL, "/")
@@ -278,6 +281,7 @@ func (p *HTTPPublisher) verifyCurrentHead(ctx context.Context, job domain.Review
 			base = "https://gitlab.com/api/v4"
 		}
 		var mergeRequest struct {
+			IID   int    `json:"iid"`
 			SHA   string `json:"sha"`
 			State string `json:"state"`
 		}
@@ -286,9 +290,13 @@ func (p *HTTPPublisher) verifyCurrentHead(ctx context.Context, job domain.Review
 			return fmt.Errorf("load GitLab merge request head before publication: %w", err)
 		}
 		observed = mergeRequest.SHA
+		observedNumber = mergeRequest.IID
 		state = mergeRequest.State
 	default:
 		return fmt.Errorf("unsupported provider %q", job.Provider)
+	}
+	if observedNumber != job.ReviewNumber && (observedNumber != 0 || strings.HasPrefix(job.HeadRef, "agent/")) {
+		return fmt.Errorf("provider returned a different review before publication")
 	}
 	observed = strings.TrimSpace(observed)
 	if strings.TrimSpace(state) == "" {
@@ -479,6 +487,7 @@ func (p *HTTPPublisher) PrepareInteractionResponse(ctx context.Context, response
 		APIBaseURL:             response.APIBaseURL,
 		InstallationExternalID: response.InstallationExternalID,
 		CredentialRef:          response.CredentialRef,
+		Repository:             response.Repository,
 	}
 	token, err := p.resolve(ctx, job)
 	if err != nil {
@@ -810,7 +819,7 @@ func (p *HTTPPublisher) publishGitHubWithReceipts(ctx context.Context, job domai
 	// Inline annotations are easy to miss in GitHub's Files view. Always leave
 	// one concise, updatable PR-level result so authors know whether the bot
 	// recommends changes or found no actionable risk.
-	body := CompletedReportWithSummary(job, p.loadReviewContext(ctx, job, token), result, p.summaryConfig(ctx, job), p.lifecycleMessage(ctx, job, completionMessageKey(result)), "open-review-platform:summary:"+job.ID.String())
+	body := CompletedReportWithSummary(job, p.completedReviewContext(ctx, job, token), result, p.summaryConfig(ctx, job), p.lifecycleMessage(ctx, job, completionMessageKey(result)), "open-review-platform:summary:"+job.ID.String())
 	if err := p.githubUpsertSummary(ctx, base, job, token, body); err != nil {
 		return receipts, err
 	}
@@ -895,7 +904,7 @@ func (p *HTTPPublisher) publishGitLabWithReceipts(ctx context.Context, job domai
 		}
 		receipts = append(receipts, receipt)
 	}
-	body := CompletedReportWithSummary(job, p.loadReviewContext(ctx, job, token), result, p.summaryConfig(ctx, job), p.lifecycleMessage(ctx, job, completionMessageKey(result)), "open-review-platform:summary:"+job.ID.String())
+	body := CompletedReportWithSummary(job, p.completedReviewContext(ctx, job, token), result, p.summaryConfig(ctx, job), p.lifecycleMessage(ctx, job, completionMessageKey(result)), "open-review-platform:summary:"+job.ID.String())
 	if err := p.gitLabUpsertSummary(ctx, base, project, job, token, body); err != nil {
 		return receipts, err
 	}

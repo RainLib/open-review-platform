@@ -81,14 +81,27 @@ flowchart LR
 
 ### Agent 流程
 
+云端编码使用 [Orca 单仓交付模式](docs/runbooks/orca-delivery.md)。Orca 创建任务、派发 Worker 并管理独立工作树。Open Review 收取候选、验证并发布 Draft。
+
+[Orca 多节点运维手册](docs/runbooks/orca-fleet.md) 说明 Issue 影子准入、漏投补偿、节点选机、并发和预算管理、排空及故障恢复。
+
+[Orca 跨仓协作手册](docs/runbooks/orca-collaboration.md) 说明父单规划、子单分流、业务问答、Draft 返工、跨仓验收和员工接管。
+
+[Orca 预授权与合并手册](docs/runbooks/orca-automation.md) 说明一次性只读分析、合并资格预检、逐次审批、平台开关和异常回读。
+
+通过 [Agent 会话与节点运维手册](docs/runbooks/agent-sessions.md) 配置 Orca 会话跟踪、Codex 多 Thread 分析与跨节点恢复。管理员可在 GitHub、GitLab Issue 或控制台追问、答复与接管。按仓库启用共享补丁生成后，每项任务仍使用独立工作区和验证容器。
+
 ```mermaid
 flowchart TD
   SOURCE[可信来源快照与仓库策略] --> PLAN[自动结构化计划与验收条件]
   PLAN --> APPROVE[人工批准准确计划版本与哈希]
-  APPROVE --> READY[沙箱与模型就绪检查]
-  READY --> CODE[受限编码执行]
+  APPROVE --> READY[路由与验证环境就绪检查]
+  READY -->|Orca 模式| ORCA[Orca Run 与 Task]
+  ORCA --> WORKER[Dispatch · 独立工作树 · 指定编码 Agent]
+  WORKER -->|确认完成后收取补丁| VERIFY
+  READY -->|独立适配器模式| CODE[受限编码执行]
   CODE --> VERIFY[独立固定验证器]
-  VERIFY -->|失败且有修复额度| REPAIR[有界修复]
+  VERIFY -->|独立适配器有修复额度| REPAIR[有界修复]
   REPAIR --> VERIFY
   VERIFY -->|证据通过| DRAFT[创建或更新自有 Draft PR/MR]
   DRAFT --> REVIEW[准确 head 的再审与已配置 CI]

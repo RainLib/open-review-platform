@@ -175,6 +175,8 @@ type TenantSummary struct {
 }
 
 type Membership struct {
+	GitHubID      string     `json:"github_id,omitempty"`
+	GitLabID      string     `json:"gitlab_id,omitempty"`
 	TenantID      uuid.UUID  `json:"tenant_id"`
 	Subject       string     `json:"subject"`
 	Role          string     `json:"role"`

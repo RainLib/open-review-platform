@@ -62,6 +62,11 @@
 | [31-agent-feedback-revalidation-request.md](31-agent-feedback-revalidation-request.md) | 新正式任务、真实反馈、准确 head 再审与只读发布确认恢复 | 后端、平台、验收负责人 |
 | [32-console-workflow-i18n-validation.md](32-console-workflow-i18n-validation.md) | 核心界面中英文、源码检查、部署与待登录复验 | 前端、验收负责人 |
 | [34-agent-campaigns.md](34-agent-campaigns.md) | 管理员多仓库检查、替换与文档任务，准确审批、验证修复再审验收、报表及证据边界 | 平台、前后端、验收负责人 |
+| [35-orca-execution-and-context.md](35-orca-execution-and-context.md) | 可选 Orca 执行试点、候选补丁回收及仓库上下文 / 接手方案 | 平台、运维、验收负责人 |
+| [38-orca-linux-pilot.md](38-orca-linux-pilot.md) | Docker 上的官方 Orca、项目配置、个人任务插件与原生 Review 验证 | 平台、开发、验收负责人 |
+| [41-employee-orca-workflow.md](41-employee-orca-workflow.md) | 从员工接单到 Orca 桌面接手、AI 交付和企业试用的开发及验收顺序 | 研发负责人、开发、运维 |
+| [43-orca-saas-management.md](43-orca-saas-management.md) | Orca 工作区管理的 Layerquill 源稿、任务与人工处理流程、移动端和离线原型 | 产品、设计、研发、运维 |
+| [44-review-rules-and-skills.md](44-review-rules-and-skills.md) | 按仓库配置 Review 规则、Skill 版本与执行阶段关联方案 | 管理员、研发、运维 |
 
 ## 4. 视觉设计稿
 
@@ -114,6 +119,10 @@ SSO、数据治理、平台健康、CLI Reviews 与 API Keys 的所有二级 Tab
 Review Configuration、Policy、PR/Review、Connections/Notifications 和企业控制面的 Luminous Apple 全量 Tab 重绘与 1:1 实现验收清单见 [22-console-v2-luminous-apple-tab-mockups.md](22-console-v2-luminous-apple-tab-mockups.md)。
 
 核心布局的 1440/1024/390 适配、扩展 Dark 页面和语义色对比度审计见 [17-responsive-dark-validation.md](17-responsive-dark-validation.md)。
+
+前置拆单 Bot 与跨仓编排见 [36-work-plans.md](36-work-plans.md)。总 Issue 与逐仓 Draft 的关联见 [37-aggregate-work-plans.md](37-aggregate-work-plans.md)。`../proto` 等只读工作区输入见 [40-sibling-workspace-dependencies.md](40-sibling-workspace-dependencies.md)。
+
+任务分析、员工或机器人分流、云端人工接入及 GitHub 风险合并见[从需求拆解到按风险合并](42-risk-routed-delivery.md)。
 
 ## 5. 设计评审门禁
 

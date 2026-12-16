@@ -157,17 +157,18 @@ func testAgentInternalRepair(t *testing.T, kind, origin string) {
 	exec(`INSERT INTO review_findings(job_id,path,start_line,end_line,severity,category,body,suggestion,fingerprint,provider_marker) VALUES($1,'internal/worker.go',10,10,'high','correctness','Retry loop still retries three times','Bound the loop to two retries',$2,$3)`, jobID, "fixture-"+runID.String(), "fixture-marker-"+runID.String())
 	if kind != "review" {
 		exec(`UPDATE review_merge_gate_decisions SET conclusion='success',blocking_findings=0 WHERE run_id=$1`, runID)
-		checks := `[{"name":"go tests","state":"success","origin":"independent"}]`
+		checks := `[{"kind":"check_run","name":"go tests","state":"success","origin":"independent","review_number":22}]`
 		if kind == "ci" {
-			checks = `[{"name":"go tests","state":"failure","origin":"independent","diagnostics":"--- FAIL: TestRetry: expected two retries, got three","failure_class":"code"}]`
+			checks = `[{"kind":"check_run","name":"go tests","state":"failure","origin":"independent","review_number":22,"diagnostics":"--- FAIL: TestRetry: expected two retries, got three","failure_class":"code"}]`
 		}
 		exec(`INSERT INTO review_provider_check_observations(run_id,head_sha,state,checks,observed_at) VALUES($1,$2,'observed',$3,now())`, runID, head, checks)
 	}
 	if kind == "ci" {
 		for _, checks := range []string{
-			`[{"name":"go tests","state":"failure","origin":"independent","diagnostics":"connection refused","failure_class":"infrastructure"}]`,
-			`[{"name":"go tests","state":"pending","origin":"independent","diagnostics":"test failed","failure_class":"code"}]`,
-			`[{"name":"go tests","state":"failure","origin":"independent"}]`,
+			`[{"kind":"check_run","name":"go tests","state":"failure","origin":"independent","review_number":22,"diagnostics":"connection refused","failure_class":"infrastructure"}]`,
+			`[{"kind":"check_run","name":"go tests","state":"pending","origin":"independent","review_number":22,"diagnostics":"test failed","failure_class":"code"}]`,
+			`[{"kind":"check_run","name":"go tests","state":"failure","origin":"independent","review_number":22}]`,
+			`[{"kind":"check_run","name":"go tests","state":"failure","origin":"independent","review_number":23,"diagnostics":"test failed","failure_class":"code"}]`,
 		} {
 			exec(`UPDATE review_provider_check_observations SET checks=$2 WHERE run_id=$1`, runID, checks)
 			if err = s.FinishAgentWorkflowObservation(ctx, "repair-monitor", *target, head, "open"); err != nil {
@@ -183,7 +184,7 @@ func testAgentInternalRepair(t *testing.T, kind, origin string) {
 				t.Fatal(err)
 			}
 		}
-		exec(`UPDATE review_provider_check_observations SET checks='[{"name":"go tests","state":"failure","origin":"independent","diagnostics":"--- FAIL: TestRetry: expected two retries, got three","failure_class":"code"}]' WHERE run_id=$1`, runID)
+		exec(`UPDATE review_provider_check_observations SET checks='[{"kind":"check_run","name":"go tests","state":"failure","origin":"independent","review_number":22,"diagnostics":"--- FAIL: TestRetry: expected two retries, got three","failure_class":"code"}]' WHERE run_id=$1`, runID)
 	}
 
 	if err = s.FinishAgentWorkflowObservation(ctx, "repair-monitor", *target, head, "open"); err != nil {

@@ -340,3 +340,55 @@ test("all failed reads cannot be presented as a healthy empty Agent workspace", 
   assert.equal(data.availability.tasks, false);
   assert.equal(data.availability.policies, false);
 });
+
+import { assignmentLabel, nextStep, taskLane, taskTrace, taskURL } from "./agent-flow.ts";
+
+test("Human intervention takes precedence over lifecycle and preserves the queue cursor", () => {
+  const revoked = { state: "cancelled", flow: { action: "reconcile" } };
+  assert.equal(taskLane(revoked), "human");
+  assert.equal(nextStep(revoked, true).panel, "execution");
+  assert.equal(taskLane({ ...revoked, flow: { handoff: "ready" } }), "closed");
+  assert.equal(taskLane({ state: "completed", flow: { delivery:"reviewing" } }), "delivery");
+  assert.equal(taskLane({ state: "completed", flow: { delivery:"merged" } }), "closed");
+  assert.equal(nextStep({ flow:{ action:"accept" } }, false).panel, "overview");
+  assert.equal(nextStep({ flow:{ action:"investigate" }, source_state:"failed" }, false).panel, "source");
+  assert.equal(taskURL("team A","human","older","job"),"/team%20A/agent-work?waiting=human&cursor=older&task=job");
+});
+
+test("Task trace keeps failed attempts in time order and never infers a merge from a Draft", () => {
+  const trace = taskTrace({
+    task: { id:"task", created_at:"2026-12-01T10:00Z" },
+    attempts: [
+      { attempt:2, id:"retry", created_at:"2026-12-01T11:00Z" },
+      { attempt:1, state:"failed", finished_at:"2026-12-01T10:40Z", error_code:"hold" },
+    ],
+    publication_checkpoints:[{attempt_number:2,head_sha:"abc", recorded_at:"2026-12-01T11:20Z"}],
+  }, false);
+  assert.deepEqual(trace.map(e=>e.title), ["Received","Finished","Enqueued","Publication checkpoint"]);
+  assert.match(trace[1].ref,/failed.*hold/);
+  assert.equal(trace.at(-1).step,3);
+});
+
+test("Delivery and resumption are separate Orca receipts", () => {
+  const receipts = ["question","answer","sent","resumed"].map((kind,i)=>({
+    kind, id:"q1", at: "2026-12-01T10:0"+i+"Z",
+  }));
+  const trace = taskTrace({task:{}, receipts:receipts.reverse()}, false);
+  assert.deepEqual(trace.map(e=>e.title), ["Orca question received","Answer recorded","Answer delivered","Execution resumed"]);
+});
+
+test("Personal and unassigned queues keep task links and explain assignment sources", () => {
+  assert.equal(taskURL("lab","mine","older","sample"),"/lab/agent-work?waiting=mine&cursor=older&task=sample");
+  assert.equal(taskURL("lab","unassigned"),"/lab/agent-work?waiting=unassigned");
+  assert.equal(taskURL("lab",""),"/lab/agent-work");
+  assert.equal(assignmentLabel("issue",true),"Issue 指派人");
+  assert.equal(assignmentLabel("handoff",false),"Takeover requester");
+  assert.equal(assignmentLabel(undefined,true),undefined);
+});
+
+test("Escalated tasks keep their original action and navigation", () => {
+  const t = {state:"executing", flow:{action:"answer", escalated_to:"admin", viewer_role:"supervisor"}};
+  assert.equal(taskLane(t),"human");
+  assert.equal(nextStep(t,true).panel,"execution");
+  assert.equal(taskURL("lab","escalated","cursor","id"),"/lab/agent-work?waiting=escalated&cursor=cursor&task=id");
+});

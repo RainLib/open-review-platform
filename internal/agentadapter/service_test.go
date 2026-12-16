@@ -505,3 +505,29 @@ func TestServiceRejectsSubmissionWithoutInstallationIdentity(t *testing.T) {
 		t.Fatal("unbound installation was accepted")
 	}
 }
+
+func TestOrcaBusinessReplyRequiresLiveSignedAttempt(t *testing.T) {
+	secret := strings.Repeat("fixture-agent-adapter", 2)
+	q := domain.OrcaQuestion{ID: uuid.New(), Text: "Which export?", State: "open", Expires: time.Now().Add(time.Minute)}
+	event := domain.AgentTaskAdapterEvent{AttemptID: uuid.New(), AdapterJobID: "job", DeliveryID: "poll", Kind: "heartbeat", Question: &q, Orca: &domain.OrcaDispatch{Run: "run_a", Task: "task_a", Dispatch: "ctx_a"}}
+	for _, state := range []string{"running", "cancelled"} {
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, err := io.ReadAll(r.Body)
+			if err != nil || !Verify(secret, r.Header.Get(HeaderTimestamp), r.Header.Get(HeaderSignature), body, time.Now(), time.Minute) {
+				t.Error("missing signature")
+			}
+			a := domain.AgentTaskAttempt{ID: event.AttemptID, AdapterJobID: event.AdapterJobID, State: state, Answer: &domain.OrcaAnswer{ID: q.ID, Text: "CSV"}}
+			json.NewEncoder(w).Encode(map[string]any{"attempt": a})
+		}))
+		service := Service{callbackClient: server.Client(), callbackURL: server.URL, secret: secret, callbackTimeout: 3 * time.Second}
+		var a *domain.OrcaAnswer
+		err := service.callbackWithAnswer(t.Context(), &serviceJob{id: event.AdapterJobID}, event, &a)
+		server.Close()
+		if state == "running" && (err != nil || a == nil || a.Text != "CSV" || a.ID != q.ID) {
+			t.Fatal(a, err)
+		}
+		if state != "running" && (err == nil || a != nil) {
+			t.Fatal("answer escaped cancellation")
+		}
+	}
+}

@@ -1,0 +1,139 @@
+.oq-gov .oq-tabs {
+  margin: 0 0 24px;
+}
+.oq-gov fieldset {
+  margin: 0;
+  padding: 0;
+  border: none;
+  min-inline-size: 0;
+}
+.oq-gov :is(.gp-result, .gp-target) {
+  margin-bottom: 20px;
+}
+.oq-gov .gp-repos {
+  grid-template-columns: minmax(265px, 0.8fr) minmax(0, 2.15fr);
+}
+.oq-gov .gp-list {
+  max-height: 60vh;
+  overflow: auto;
+  padding: 3px;
+}
+.oq-gov .gp-list .oq-tile {
+  min-height: 74px;
+}
+.oq-gov .oq-panel:last-child {
+  box-shadow: var(--float);
+  background: var(--raised);
+}
+.oq-gov label:not(.gp-check, .oq-actions) {
+  display: grid;
+  gap: 8px;
+  color: var(--sub);
+  font-size: 13px;
+}
+.oq-gov input:not([type="checkbox"]),
+.oq-gov textarea,
+.oq-gov pre,
+.oq-gov .gp-group {
+  background: var(--paper);
+  color: var(--ink);
+  border: 1px solid var(--ls-line-strong);
+  border-radius: 10px;
+  padding: 10px 12px;
+  min-width: 0;
+  max-width: 100%;
+  font-size: 14px;
+}
+.oq-gov .gp-target select {
+  max-width: min(450px, 95%);
+}
+.oq-gov .gp-target input {
+  width: 145px;
+}
+.oq-gov textarea {
+  resize: vertical;
+  line-height: 1.8;
+}
+.oq-gov pre {
+  background: var(--wash);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  line-height: 1.85;
+  margin: 5px 0;
+  border-color: var(--line);
+}
+.oq-gov .gp-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.oq-gov .gp-check input {
+  accent-color: var(--ls-accent);
+  width: 16px;
+  height: 16px;
+}
+.oq-gov .gp-table {
+  overflow-x: auto;
+}
+.oq-gov table {
+  width: 100%;
+  border-collapse: collapse;
+}
+.oq-gov th {
+  background: var(--wash);
+  color: var(--sub);
+  font-size: 13px;
+}
+.oq-gov :is(th, td) {
+  padding: 15px 12px;
+  text-align: left;
+  border-bottom: 1px solid var(--line);
+}
+.oq-gov small {
+  display: block;
+  color: var(--sub);
+  font-size: 13px;
+}
+.oq-gov .gp-group {
+  padding: 18px;
+}
+.oq-gov .gp-result,
+.oq-gov .gp-callout,
+.oq-gov .oq-tile[aria-current] {
+  background: var(--sel);
+  color: var(--link);
+  border: 1px solid var(--ls-accent);
+  border-radius: 11px;
+  padding: 14px;
+}
+.oq-gov .oq-tile span:first-of-type {
+  flex: 1;
+}
+.oq-gov .gp-before {
+  color: var(--ls-critical-text);
+}
+.oq-gov .oq-between button:not(.oq-btn) {
+  color: var(--link);
+}
+@media (max-width: 990px) {
+  .oq-gov :is(.gp-repos, .oq-detail) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .oq-gov .gp-list {
+    max-height: 255px;
+  }
+  .oq-gov .oq-head > .oq-actions {
+    display: flex;
+    flex-wrap: wrap;
+  }
+  .oq-gov .oq-head {
+    flex-wrap: wrap;
+  }
+  .oq-gov .oq-tile {
+    flex-wrap: wrap;
+  }
+  .oq-gov .oq-tiles {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"regexp"
 	"time"
 
 	"github.com/google/uuid"
@@ -9,14 +10,46 @@ import (
 type NotificationProvider string
 
 const (
-	NotificationDingTalk NotificationProvider = "dingtalk"
-	NotificationFeishu   NotificationProvider = "feishu"
-	NotificationSlack    NotificationProvider = "slack"
-	NotificationWebhook  NotificationProvider = "webhook"
+	NotificationSlackDM    NotificationProvider = "slack_dm"
+	NotificationFeishuDM   NotificationProvider = "feishu_dm"
+	NotificationDingTalkDM NotificationProvider = "dingtalk_dm"
+	NotificationDingTalk   NotificationProvider = "dingtalk"
+	NotificationFeishu     NotificationProvider = "feishu"
+	NotificationSlack      NotificationProvider = "slack"
+	NotificationWebhook    NotificationProvider = "webhook"
 )
 
 func (p NotificationProvider) Valid() bool {
-	return p == NotificationDingTalk || p == NotificationFeishu || p == NotificationSlack || p == NotificationWebhook
+	return p.Direct() || p == NotificationDingTalk || p == NotificationFeishu || p == NotificationSlack || p == NotificationWebhook
+}
+
+func (p NotificationProvider) Direct() bool {
+	return p == NotificationSlackDM || p == NotificationFeishuDM || p == NotificationDingTalkDM
+}
+
+var dmRecipient = map[NotificationProvider]*regexp.Regexp{
+	NotificationSlackDM:    regexp.MustCompile(`^[UW][A-Z0-9]{7,31}$`),
+	NotificationFeishuDM:   regexp.MustCompile(`^ou_[a-zA-Z0-9_-]{8,125}$`),
+	NotificationDingTalkDM: regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,128}$`),
+}
+
+func (p NotificationProvider) ValidRecipient(id string) bool {
+	pattern := dmRecipient[p]
+	return pattern != nil && pattern.MatchString(id)
+}
+
+type NotificationIdentity struct {
+	Subject   string `json:"subject"`
+	Recipient string `json:"recipient,omitempty"`
+	Version   string `json:"version,omitempty"`
+}
+
+type IdentityChange struct {
+	Subject             string `json:"subject"`
+	Recipient           string `json:"recipient"`
+	ExpectedVersion     string `json:"expected_version"`
+	DestinationRevision int    `json:"destination_revision"`
+	Revoke              bool   `json:"revoke"`
 }
 
 type NotificationDestination struct {
@@ -144,26 +177,32 @@ type NotificationDeliverySummary struct {
 }
 
 type NotificationEvent struct {
-	ID              string    `json:"id"`
-	Type            string    `json:"type"`
-	RunID           uuid.UUID `json:"run_id"`
-	Revision        int       `json:"revision"`
-	Repository      string    `json:"repository"`
-	ReviewNumber    int       `json:"review_number"`
-	ReviewURL       string    `json:"review_url"`
-	Provider        Provider  `json:"source_provider"`
-	APIBaseURL      string    `json:"api_base_url"`
-	State           RunState  `json:"state"`
-	HeadSHA         string    `json:"head_sha"`
-	TargetBranch    string    `json:"target_branch"`
-	HighestSeverity string    `json:"highest_severity"`
-	FindingCount    int       `json:"finding_count"`
-	Test            bool      `json:"test,omitempty"`
+	Duty            *DutyNotice `json:"-"`
+	ID              string      `json:"id"`
+	Type            string      `json:"type"`
+	RunID           uuid.UUID   `json:"run_id"`
+	Revision        int         `json:"revision"`
+	Repository      string      `json:"repository"`
+	ReviewNumber    int         `json:"review_number"`
+	ReviewURL       string      `json:"review_url"`
+	Provider        Provider    `json:"source_provider"`
+	APIBaseURL      string      `json:"api_base_url"`
+	State           RunState    `json:"state"`
+	HeadSHA         string      `json:"head_sha"`
+	TargetBranch    string      `json:"target_branch"`
+	HighestSeverity string      `json:"highest_severity"`
+	FindingCount    int         `json:"finding_count"`
+	Test            bool        `json:"test,omitempty"`
 }
 
 type NotificationDelivery struct {
-	ID          uuid.UUID
-	Event       NotificationEvent
-	Destination NotificationDestination
-	Attempt     int
+	ReplyCode     string        `json:"-"`
+	IsHandler     bool          `json:"-"`
+	ReplyFeedback *ReplyReceipt `json:"-"`
+	Recipient     string        `json:"-"`
+	TenantSlug    string        `json:"-"`
+	ID            uuid.UUID
+	Event         NotificationEvent
+	Destination   NotificationDestination
+	Attempt       int
 }
