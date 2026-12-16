@@ -16,7 +16,7 @@ import (
 )
 
 func TestGitLabMergeContract(t *testing.T) {
-	for _, scenario := range []string{"version drift", "fast forward", "squash", "draft ready", "reconcile squash", "ambiguous reconcile", "different project", "wrong pinned project", "foreign source", "changed head", "changed base", "missing marker", "stale diff", "unprotected", "wildcard", "direct push allowed", "admin", "unknown admin", "group admin", "custom role", "unknown custom role", "untrusted origin", "disabled provider", "global token", "bad job head", "bad job ref", "required approval", "approval satisfied", "unapproved rule", "missing approvals", "missing codeowner rule", "unknown rule", "requested changes", "missing reviewer state", "ci pending", "ci failure", "stale pipeline", "not mergeable", "missing extension", "revoked", "redirect"} {
+	for _, scenario := range []string{"managed release", "missing release", "version drift", "fast forward", "squash", "draft ready", "reconcile squash", "ambiguous reconcile", "different project", "wrong pinned project", "foreign source", "changed head", "changed base", "missing marker", "stale diff", "unprotected", "wildcard", "direct push allowed", "admin", "unknown admin", "group admin", "custom role", "unknown custom role", "untrusted origin", "disabled provider", "global token", "bad job head", "bad job ref", "required approval", "approval satisfied", "unapproved rule", "missing approvals", "missing codeowner rule", "unknown rule", "requested changes", "missing reviewer state", "ci pending", "ci failure", "stale pipeline", "not mergeable", "missing extension", "revoked", "redirect"} {
 		t.Run(scenario, func(t *testing.T) {
 			head, base, squash := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40)
 			branch := "agent/work"
@@ -223,12 +223,18 @@ func TestGitLabMergeContract(t *testing.T) {
 			if scenario == "version drift" {
 				p.TrustedGitLabVersion = "different"
 			}
+			if scenario == "managed release" || scenario == "missing release" {
+				backend.target.Job.CredentialRef = "bot:" + backend.target.Job.InstallationID.String()
+				if scenario == "managed release" {
+					p.Resolver = releaseResolver{}
+				}
+			}
 			if worked, err := p.RunOnce(context.Background()); !worked || err != nil {
 				t.Fatalf("run: %v %v", worked, err)
 			}
 			want, receipt, n, g := "needs_attention", "", 0, 0
 			switch scenario {
-			case "fast forward", "approval satisfied":
+			case "managed release", "fast forward", "approval satisfied":
 				want, receipt, n = "merged", head, 1
 			case "squash":
 				want, receipt, n = "merged", squash, 1

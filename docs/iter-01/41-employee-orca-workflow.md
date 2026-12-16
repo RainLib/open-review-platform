@@ -2,6 +2,10 @@
 
 本页面向要落地首批试用的研发、平台和运维团队。第一站是 GitHub 私有仓。GitLab 使用同一 Work Plan 和本实例的原生用户 ID，保留独立的实网验收。下文保留首轮桌面试点的现场记录。发单后分流、候选自动交回和按风险合并的现行操作见[从需求拆解到按风险合并](42-risk-routed-delivery.md)。
 
+## 个人终端与桌面入口
+
+[个人终端接管手册](../runbooks/orca-personal.md)列出配置、接管时序、分支绑定、回执及异常处理。个人终端可独立执行 `openreview-orca personal list`。仓库中「我的任务」0.3.0 新增「同步平台待办」，与下文早期试点安装记录分开。实际启用版本由个人 Orca 环境决定。
+
 ## 去哪里看和操作
 
 | 入口 | 现在能做什么 |
@@ -91,5 +95,5 @@ Orca 使用官方发行版、CLI 和桌面插件。企业目录、策略授权�
 - 11 月 29 日的双仓实验使用真实 GitHub 子 Issue、独立 Orca 编码与复审、两张 Draft 和对应 SHA 的 GitHub Actions。新实验前复查两张 PR 仍开放且为 Draft，两次 CI 成功。该轮由操作者发单与协调。[Contracts Draft](https://github.com/RainLib/openreview-orca-pilot-20261128-202836-contracts/pull/3) · [API Draft](https://github.com/RainLib/openreview-orca-pilot-20261128-202836-api/pull/2)
 - 12 月 1 日的员工发单实验在隔离 PostgreSQL 内用真实 Work Plan 和 Issue Publisher，通过本机已登录的 GitHub CLI 将请求只发到私有 API 试验仓。草稿和批准使用试验成员，安装记录为本地夹具。连续处理两次只发送一次创建请求。GitHub 回读显示开放 Issue 指派给 `RainLib`，ID 为 `18674348`；原生个人列表查到它，平台候选处于 `received`。这个实验覆盖员工发单，真实 App 签名投递、云端模型执行和 GitLab 实网是后续验收项。[员工接手试验 Issue](https://github.com/RainLib/openreview-orca-pilot-20261128-202836-api/issues/3)
 - 同一张 #3 通过 Orca 个人面板的正式读取与选择逻辑，分别定位到 macOS 的 `employee-pickup-dec01` 与配对 Docker Linux 中的 `employee-cloud-pickup`。在 Linux 环境显式选择后，原生工作区激活返回 `accepted`。macOS 客户端版本 1.4.284，Linux Server 版本 1.4.278。Linux 重启后仍能查到该关联；Codex 沙箱可用，模型账号预检为 `needs-sign-in`，派发仍在等待。该回执证明运行时接到了激活请求；桌面前台切换和真实模型编码须分别验证。
-- 首次试点安装 `local.openreview-task-inbox` 0.1.0，本次升级到 0.2.0，可以在所选工作树查看需要员工输入的 Agent。桌面打开 `Open Review · 我的任务` 成功，插件状态为 `running`，安装类型为固定版本。Pen MCP 已在 Codex 启用，四个管理画面经 MCP 保存和导出。
+- 首次试点安装 `local.openreview-task-inbox` 0.1.0，当时升级到 0.2.0，可以在所选工作树查看需要员工输入的 Agent。桌面打开 `Open Review · 我的任务` 成功，插件状态为 `running`，安装类型为固定版本。Pen MCP 已在 Codex 启用，四个管理画面经 MCP 保存和导出。
 - GitHub 事后打标以签名请求经过实际 HTTP 入口，在独立 PostgreSQL 中验证了去重、一次候选回复与零编码尝试。试点看板在桌面和手机浏览器均从控制 API 显示 #3，并可从卡片进入同一候选。[GitHub 入口回归测试](../../internal/api/github_issue_label_integration_test.go) · [试点 Agent 任务](http://127.0.0.1:64742/dec01-employee-github/agent-work?task=07715d12-edcc-4bae-ac54-997eec648809)

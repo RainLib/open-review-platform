@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RainLib/open-review-platform/internal/domain"
 	"github.com/google/uuid"
 )
 
@@ -64,6 +65,12 @@ type readinessExecutor struct {
 func (e *readinessExecutor) CheckExecutionReady(context.Context) error {
 	e.calls.Add(1)
 	return e.readyErr
+}
+func (e *readinessExecutor) CheckOrcaRoute(ctx context.Context, r domain.OrcaRouteScope) error {
+	if r.Run != "run_ok" || r.Repository != "team/project" {
+		return errors.New("wrong route")
+	}
+	return nil
 }
 func (e *readinessExecutor) CheckOrcaExecutionReady(context.Context) error {
 	e.orcaCalls.Add(1)
@@ -124,6 +131,14 @@ func TestOrcaReadinessDoesNotConsultLatchedAdapterModel(t *testing.T) {
 	}
 	if err := client.CheckExecutionReady(t.Context()); err == nil {
 		t.Fatal("fixture did not latch the legacy model denial")
+	}
+	scope := domain.OrcaRouteScope{Repository: "team/project", Run: "run_draining"}
+	if client.CheckOrcaRoute(t.Context(), scope) == nil {
+		t.Fatal("draining Run accepted")
+	}
+	scope.Run = "run_ok"
+	if e := client.CheckOrcaRoute(t.Context(), scope); e != nil {
+		t.Fatal(e)
 	}
 	if err := client.CheckOrcaExecutionReady(t.Context()); err != nil || executor.calls.Load() != 1 || executor.orcaCalls.Load() != 1 {
 		t.Fatalf("Orca readiness touched the unrelated coding model: %v, legacy probes %d, Orca probes %d", err, executor.calls.Load(), executor.orcaCalls.Load())

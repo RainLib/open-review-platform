@@ -1,5 +1,8 @@
 # Open Review recovery runbooks
 
+[Bot 连接、私有 GitLab 和个人 Orca 接入](bot-connections.md)
+
+
 These documents are versioned operator guidance for the alerts in
 `deploy/observability/open-review-alerts.yml`. They do not authorize the tenant
 Console to execute shell commands, purge queues, rotate credentials, or mutate

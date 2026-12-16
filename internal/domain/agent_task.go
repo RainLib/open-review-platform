@@ -3,6 +3,7 @@ package domain
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"github.com/RainLib/open-review-platform/internal/skillset"
 	"regexp"
 	"sort"
 	"strconv"
@@ -46,10 +47,32 @@ type AgentTaskCommandOutcome struct {
 	TaskID    *uuid.UUID `json:"task_id,omitempty"`
 }
 
+// TaskFlow contains only routing hints. Mutations recheck the underlying
+// question, approval, handoff or acceptance and the actor's current rights.
+type TaskFlow struct {
+	Title            string     `json:"title,omitempty"`
+	EscalateAt       *time.Time `json:"escalate_at,omitempty"`
+	RemindedAt       *time.Time `json:"reminded_at,omitempty"`
+	EscalatedAt      *time.Time `json:"escalated_at,omitempty"`
+	EscalatedTo      string     `json:"escalated_to,omitempty"`
+	ViewerRole       string     `json:"viewer_role,omitempty"`
+	Assignee         string     `json:"assignee,omitempty"`
+	AssignmentReason string     `json:"assignment_reason,omitempty"`
+	Handler          string     `json:"handler,omitempty"`
+	HandlerReason    string     `json:"handler_reason,omitempty"`
+	Action           string     `json:"action,omitempty"`
+	Due              *time.Time `json:"due,omitempty"`
+	Node             string     `json:"node,omitempty"`
+	Waiting          string     `json:"waiting,omitempty"`
+	Delivery         string     `json:"delivery,omitempty"`
+	Handoff          string     `json:"handoff,omitempty"`
+}
+
 // AgentTask is the durable, approval-gated handoff between an Issue/PR and a
 // coding agent. It intentionally has no command, credential, or patch field:
 // creating a task must never cause an external agent to execute.
 type AgentTask struct {
+	Flow           *TaskFlow           `json:"flow,omitempty"`
 	Workflow       AgentWorkflowPolicy `json:"workflow"`
 	ID             uuid.UUID           `json:"id"`
 	TenantID       uuid.UUID           `json:"tenant_id,omitempty"`
@@ -132,7 +155,17 @@ type AgentTaskPlan struct {
 	CreatedAt  time.Time             `json:"created_at"`
 }
 
+// TaskReceipt is a timestamped correlation only, with no message bodies.
+type TaskReceipt struct {
+	Kind  string    `json:"kind"`
+	ID    string    `json:"id"`
+	At    time.Time `json:"at"`
+	Actor string    `json:"actor,omitempty"`
+}
+
 type AgentTaskDetail struct {
+	Assignments       AssignmentPage            `json:"assignments"`
+	Receipts          []TaskReceipt             `json:"receipts,omitempty"`
 	Automation        *AutomationStatus         `json:"automation,omitempty"`
 	HandoffRequest    *HandoffRequest           `json:"handoff_request,omitempty"`
 	CanRequestHandoff bool                      `json:"can_request_handoff,omitempty"`
@@ -306,14 +339,16 @@ type AgentTaskAttempt struct {
 // isolated adapter. It deliberately omits any provider credential, clone URL,
 // host workspace path, shell argument or unrestricted user prompt.
 type AgentTaskAttemptTarget struct {
-	WorkPlanParent        *WorkPlanAggregateSource  `json:"-"`
-	WorkPlanOrca          *WorkPlanOrcaBinding      `json:"-"`
-	WorkPlanPrerequisites []WorkPlanPrerequisite    `json:"-"`
-	Campaign              *AgentCampaignBinding     `json:"-"`
-	Attempt               AgentTaskAttempt          `json:"attempt"`
-	Task                  AgentTask                 `json:"task"`
-	Plan                  AgentTaskPlan             `json:"plan"`
-	Feedback              *AgentTaskFeedbackBinding `json:"-"`
+	RequiredNode, RequiredRun, PreferredNode string                    `json:"-"`
+	Skills                                   skillset.Bundle           `json:"-"`
+	WorkPlanParent                           *WorkPlanAggregateSource  `json:"-"`
+	WorkPlanOrca                             *WorkPlanOrcaBinding      `json:"-"`
+	WorkPlanPrerequisites                    []WorkPlanPrerequisite    `json:"-"`
+	Campaign                                 *AgentCampaignBinding     `json:"-"`
+	Attempt                                  AgentTaskAttempt          `json:"attempt"`
+	Task                                     AgentTask                 `json:"task"`
+	Plan                                     AgentTaskPlan             `json:"plan"`
+	Feedback                                 *AgentTaskFeedbackBinding `json:"-"`
 }
 
 // AgentTaskSourceTarget is an internal worker-only provider read request. Its
@@ -421,10 +456,12 @@ type AgentTaskDecisionSignal struct {
 // AgentTaskIssueSnapshot is read directly from the provider before source
 // admission. It never enters an adapter request or a public task response.
 type AgentTaskIssueSnapshot struct {
-	Title    string
-	Body     string
-	Labels   []string
-	Revision string
+	AssigneeIDs []string  `json:"-"`
+	UpdatedAt   time.Time `json:"-"`
+	Title       string
+	Body        string
+	Labels      []string
+	Revision    string
 }
 
 // AgentIssueRevision ignores comment activity: provider updated_at commonly

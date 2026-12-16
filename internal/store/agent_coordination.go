@@ -35,6 +35,15 @@ func coordinateTx(ctx context.Context, tx pgx.Tx, actor string, task uuid.UUID, 
 			return out, err
 		}
 		_, err = tx.Exec(ctx, `INSERT INTO agent_task_handoffs(task_id,task_revision,actor,previous_state) VALUES($1,$2,$3,$4)`, task, t.Revision, actor, t.State)
+		if err != nil {
+			return out, err
+		}
+		// Bot takeover revokes immediately. Preserve an existing employee request,
+		// otherwise start a reconciliation for the acting administrator.
+		err = tx.QueryRow(ctx, `INSERT INTO agent_handoff_requests(id,task_id,revision,requester,state,decided_by,decision_id,decided_at)
+ VALUES($1,$2,$3,$4,'reconciling',$4,$1,now())
+ ON CONFLICT(task_id,revision) WHERE state IN ('requested','reconciling','ready') DO UPDATE SET state='reconciling',decided_by=excluded.decided_by,
+ decision_id=excluded.decision_id,decided_at=now() WHERE agent_handoff_requests.state='requested' RETURNING id`, in.RequestID, task, t.Revision, actor).Scan(&out.TurnID)
 		return out, err
 	}
 	text := strings.TrimSpace(in.Text)

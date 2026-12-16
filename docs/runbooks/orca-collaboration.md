@@ -1,6 +1,6 @@
 # Orca 跨仓协作与人工交接
 
-从 [Orca 节点池](orca-fleet.md) 升级时，先排空执行与发布，备份控制库，运行 `go run ./cmd/migrate` 到 `000135_aggregate_planner_label.sql`。一起升级控制 API、Runner、Publisher、Web、Adapter 和 `openreview-orca`。先在测试租户核对登记和路由，最后再启用业务问答。升级不会自动启动 Planner、Worker 或打开问答。
+从 [Orca 节点池](orca-fleet.md) 升级时，先排空执行与发布，备份控制库，运行 `go run ./cmd/migrate` 至最新迁移，包含 `000138_orca_reports.sql`。一起升级控制 API、Runner、Publisher、Web、Adapter 和 `openreview-orca`。先在测试租户核对登记和路由，最后再启用业务问答。升级不会自动启动 Planner、Worker 或打开问答。
 
 如需评估受管变更的合并资格，继续阅读 [Orca 只读预授权与低风险合并](orca-automation.md)。默认保留人工合并。
 
@@ -60,7 +60,7 @@ openreview-orca intake --source /private/aggregate.json --route /private/route.j
   --state-dir /private/planner-state --orca /absolute/path/to/orca --once
 ```
 
-消费器复核当前标签、开放状态、内容和成员仓，按来源版本恢复原 Dispatch 或草稿。重复投递不重复发单。审批前核对父单仍有效、依赖无环、每项都有验收标准、工作树和验证资源可用。批准后由 Publisher 发子单。创建响应不确定时先核对标记和真实单号，避免直接重发。
+消费器复核当前标签、开放状态、内容和成员仓，按来源版本恢复原 Dispatch 或草稿。重复投递不重复发单。控制 API 在审批前、Publisher 在每个子单发布前分别回读父单。开放状态、正文版本或规划标签不符，或只读身份不可用时，阻止继续。负责人还应核对依赖无环、每项都有验收标准、工作树和验证资源可用。批准后由 Publisher 发子单。创建响应不确定时先核对标记和真实单号，避免直接重发。
 
 ## 2. 派发子单并验证上游
 

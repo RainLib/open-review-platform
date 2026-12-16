@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/RainLib/open-review-platform/internal/skillset"
 	"io"
 	"net/http"
 	"net/url"
@@ -20,9 +21,13 @@ import (
 // responsible for provisioning its own sandbox and scoped provider access; it
 // is never handed Open Review's provider credential reference or local path.
 type Submission struct {
-	AttemptID   string `json:"attempt_id"`
-	CallbackURL string `json:"callback_url"`
-	Task        struct {
+	PreferredNode string          `json:"preferred_node,omitempty"`
+	RequiredNode  string          `json:"required_node,omitempty"`
+	RequiredRun   string          `json:"required_run,omitempty"`
+	Skills        skillset.Bundle `json:"skills,omitempty"`
+	AttemptID     string          `json:"attempt_id"`
+	CallbackURL   string          `json:"callback_url"`
+	Task          struct {
 		InstallationID        string                           `json:"installation_id"`
 		Provider              domain.Provider                  `json:"provider"`
 		APIBaseURL            string                           `json:"api_base_url"`
@@ -98,10 +103,19 @@ func (client *Client) CheckOrcaExecutionReady(ctx context.Context) error {
 }
 
 func (client *Client) probePath(ctx context.Context, path string) error {
+	return client.probeBody(ctx, path, []byte("{}"))
+}
+func (client *Client) CheckOrcaRoute(ctx context.Context, r domain.OrcaRouteScope) error {
+	data, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	return client.probeBody(ctx, "/v1/open-review/readiness/orca-route", data)
+}
+func (client *Client) probeBody(ctx context.Context, path string, body []byte) error {
 	if client == nil {
 		return fmt.Errorf("agent adapter client is not configured")
 	}
-	body := []byte("{}")
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, client.endpoint+path, bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("create agent adapter probe: %w", err)
@@ -125,7 +139,7 @@ func (client *Client) Submit(ctx context.Context, target domain.AgentTaskAttempt
 	if client == nil || target.Attempt.ID.String() == "" || target.Task.ID.String() == "" || target.Plan.ID.String() == "" || target.Task.SourceState != "ready" || !(domain.AgentTaskSourceSnapshot{BaseRef: target.Task.SourceBaseRef, BaseSHA: target.Task.SourceBaseSHA}).Valid() {
 		return "", fmt.Errorf("agent adapter client submission is invalid")
 	}
-	requestBody := Submission{AttemptID: target.Attempt.ID.String(), CallbackURL: client.callback}
+	requestBody := Submission{PreferredNode: target.PreferredNode, RequiredNode: target.RequiredNode, RequiredRun: target.RequiredRun, Skills: target.Skills, AttemptID: target.Attempt.ID.String(), CallbackURL: client.callback}
 	requestBody.Task.InstallationID = target.Task.InstallationID.String()
 	requestBody.Task.Provider = target.Task.Provider
 	requestBody.Task.APIBaseURL = target.Task.APIBaseURL

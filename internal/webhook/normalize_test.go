@@ -119,12 +119,12 @@ func TestProviderActorIDRejectsUnstableOrInvalidValues(t *testing.T) {
 
 func TestNormalizeGitHubIssueAcceptsUsersAndRejectsBots(t *testing.T) {
 	now := time.Date(2026, 9, 21, 12, 0, 0, 0, time.UTC)
-	body := []byte(`{"action":"opened","installation":{"id":123},"repository":{"full_name":"RainLib/open-review-platform","clone_url":"https://github.com/RainLib/open-review-platform.git"},"issue":{"number":9,"title":"Webhook retries lose state","body":"Reproduction steps","user":{"login":"contributor","type":"User"},"labels":[{"name":"bug"}]}}`)
+	body := []byte(`{"action":"opened","installation":{"id":123},"repository":{"full_name":"RainLib/open-review-platform","clone_url":"https://github.com/RainLib/open-review-platform.git"},"issue":{"number":9,"assignees":[{"id":56,"type":"User"},{"id":77,"type":"Bot"}],"title":"Webhook retries lose state","body":"Reproduction steps","user":{"login":"contributor","type":"User"},"labels":[{"name":"bug"}]}}`)
 	event, accepted, err := NormalizeGitHubIssue("issue-delivery", body, now)
 	if err != nil || !accepted {
 		t.Fatalf("accepted=%t error=%v", accepted, err)
 	}
-	if event.Provider != domain.ProviderGitHub || event.IssueNumber != 9 || event.Author != "contributor" || len(event.Labels) != 1 || event.Labels[0] != "bug" {
+	if event.Provider != domain.ProviderGitHub || event.IssueNumber != 9 || !event.Assigned || len(event.AssigneeIDs) != 1 || event.AssigneeIDs[0] != "56" || event.Author != "contributor" || len(event.Labels) != 1 || event.Labels[0] != "bug" {
 		t.Fatalf("event=%#v", event)
 	}
 	body = []byte(`{"action":"opened","installation":{"id":123},"repository":{"full_name":"RainLib/open-review-platform","clone_url":"https://github.com/RainLib/open-review-platform.git"},"issue":{"number":9,"title":"Generated","body":"<!-- open-review-platform:external-issue:id -->","user":{"login":"open-review[bot]","type":"Bot"}}}`)
@@ -164,12 +164,12 @@ func TestNormalizeGitHubLabelAdditionRequiresOpenHumanIssue(t *testing.T) {
 
 func TestNormalizeGitLabIssueUsesDeterministicDeliveryFallback(t *testing.T) {
 	now := time.Date(2026, 9, 21, 12, 0, 0, 0, time.UTC)
-	body := []byte(`{"object_kind":"issue","project":{"id":77,"path_with_namespace":"rainlib/platform","web_url":"https://gitlab.example/rainlib/platform"},"object_attributes":{"action":"open","iid":12,"title":"Queue is stuck","description":"The worker stopped."},"user":{"username":"alice","bot":false},"labels":[{"title":"incident"}]}`)
+	body := []byte(`{"object_kind":"issue","project":{"id":77,"path_with_namespace":"rainlib/platform","web_url":"https://gitlab.example/rainlib/platform"},"object_attributes":{"action":"open","iid":12,"assignee_ids":[314],"title":"Queue is stuck","description":"The worker stopped."},"user":{"username":"alice","bot":false},"labels":[{"title":"incident"}]}`)
 	event, accepted, err := NormalizeGitLabIssue("", body, now)
 	if err != nil || !accepted {
 		t.Fatalf("accepted=%t error=%v", accepted, err)
 	}
-	if event.Provider != domain.ProviderGitLab || event.IssueNumber != 12 || !strings.HasPrefix(event.DeliveryID, "body-sha256:") || event.APIBaseURL != "https://gitlab.example/api/v4" {
+	if event.Provider != domain.ProviderGitLab || event.IssueNumber != 12 || !event.Assigned || len(event.AssigneeIDs) != 1 || event.AssigneeIDs[0] != "314" || !strings.HasPrefix(event.DeliveryID, "body-sha256:") || event.APIBaseURL != "https://gitlab.example/api/v4" {
 		t.Fatalf("event=%#v", event)
 	}
 }

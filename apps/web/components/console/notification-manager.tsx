@@ -1,8 +1,9 @@
 "use client";
 
+import { NotificationIdentities } from "./notification-identities";
 import { SectionDisclosure } from "./section-disclosure";
 
-import { useWorkflowText } from "./ui-language-context";
+import { useUiLanguage, useWorkflowText } from "./ui-language-context";
 
 import { FormEvent, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
@@ -34,18 +35,24 @@ import { cn } from "@/lib/utils";
 import { HelpHint } from "@/components/console/help-hint";
 
 const providerPresentation = {
+  feishu_dm: { label: "飞书私信 · Feishu DM", icon: Send, tone: "text-blue-500" },
+  dingtalk_dm: { label: "钉钉私信 · DingTalk DM", icon: MessageCircleMore, tone: "text-sky-500" },
+  slack_dm: { label: "Slack 私信 · DM", icon: MessageCircleMore, tone: "text-fuchsia-500" },
   dingtalk: { label: "DingTalk", icon: MessageCircleMore, tone: "text-sky-500" },
   feishu: { label: "Feishu", icon: Send, tone: "text-blue-500" },
   slack: { label: "Slack", icon: MessageCircleMore, tone: "text-fuchsia-500" },
   webhook: { label: "Webhook", icon: Webhook, tone: "text-violet-500" },
 } as const;
 
-const terminalEvents = [
+const notificationEvents = [
   { value: "review.run.completed", label: "Completed", defaultChecked: true },
   { value: "review.run.needs_attention", label: "Needs attention", defaultChecked: true },
   { value: "review.run.failed", label: "Failed", defaultChecked: true },
   { value: "review.run.cancelled", label: "Cancelled", defaultChecked: false },
   { value: "review.run.superseded", label: "Superseded", defaultChecked: false },
+  { value: "agent.task.assigned", label: "Orca · 派单与改派 / Assignment", defaultChecked: false },
+  { value: "agent.task.reminder", label: "Orca · 催办 / Reminder", defaultChecked: false },
+  { value: "agent.task.escalated", label: "Orca · 升级 / Escalation", defaultChecked: false },
 ] as const;
 
 const credentialSlots = [
@@ -85,11 +92,14 @@ export function NotificationManager({
   view,
 }: Props) {
   const t = useWorkflowText();
+  const zh = useUiLanguage() === "zh-CN";
   const router = useRouter();
   const [busy, setBusy] = useState<string>();
   const [message, setMessage] = useState<string>();
   const [provider, setProvider] = useState<keyof typeof providerPresentation>("feishu");
   const [destinationID, setDestinationID] = useState(destinations[0]?.id ?? "");
+  const apps = destinations.filter(d => d.provider.endsWith("_dm"));
+  const direct = apps.some(d => d.id === destinationID);
   const [routePreview, setRoutePreview] = useState<NotificationRoutePreview>();
   const destinationNames = useMemo(
     () => new Map(destinations.map((destination) => [destination.id, destination.name])),
@@ -146,7 +156,7 @@ export function NotificationManager({
     setMessage(undefined);
     setRoutePreview(undefined);
     const form = new FormData(formElement);
-    const eventTypes = terminalEvents
+    const eventTypes = notificationEvents
       .filter(({ value }) => form.get(value) === "on")
       .map(({ value }) => value);
     const response = await fetch(
@@ -168,7 +178,7 @@ export function NotificationManager({
       const body = (await response.json().catch(() => ({}))) as { error?: string };
       setMessage(body.error ?? "The route could not be created.");
     } else {
-      setMessage("Route enabled. Matching terminal review events will be delivered asynchronously.");
+      setMessage("Route enabled. Matching events will be delivered asynchronously.");
       formElement.reset();
       router.refresh();
     }
@@ -377,13 +387,16 @@ export function NotificationManager({
               );
             })}
           </div>
+          {provider.endsWith("_dm") && <p className="mt-3 text-xs text-[var(--ls-text-secondary)]">
+            {zh ? "创建私信应用后，在下方绑定开发人员账号，再到通知路由启用 Orca 待办事件。" : "After creating the app, bind member IDs below and enable Orca events in routing."}
+          </p>}
           <label className="mt-5 block text-xs font-medium text-[var(--ls-text-secondary)]">
             Display name
             <input className="luminous-focus mt-2 h-10 w-full rounded-[10px] border border-[var(--ls-line-strong)] bg-[var(--ls-surface)] px-3.5 text-sm text-[var(--ls-text)] outline-none transition placeholder:text-[var(--ls-text-tertiary)]" name="name" placeholder="Platform alerts" required />
           </label>
           <label className="mt-4 block text-xs font-medium text-[var(--ls-text-secondary)]">
             Credential reference
-            <input aria-describedby="notification-credential-help" className="luminous-focus mt-2 h-10 w-full rounded-[10px] border border-[var(--ls-line-strong)] bg-[var(--ls-surface)] px-3.5 font-mono text-sm text-[var(--ls-text)] outline-none transition placeholder:text-[var(--ls-text-tertiary)]" defaultValue="env:OPENREVIEW_NOTIFY_PLATFORM" list="notification-credential-slots" name="secret_ref" pattern="env:[A-Z0-9_]+" placeholder="env:OPENREVIEW_NOTIFY_PLATFORM" required />
+            <input aria-describedby="notification-credential-help" className="luminous-focus mt-2 h-10 w-full rounded-[10px] border border-[var(--ls-line-strong)] bg-[var(--ls-surface)] px-3.5 font-mono text-sm text-[var(--ls-text)] outline-none transition placeholder:text-[var(--ls-text-tertiary)]" key={provider} defaultValue={provider.endsWith("_dm") ? "env:OPENREVIEW_NOTIFY_" + provider.toUpperCase() : "env:OPENREVIEW_NOTIFY_PLATFORM"} list="notification-credential-slots" name="secret_ref" pattern="env:[A-Z0-9_]+" placeholder="env:OPENREVIEW_NOTIFY_PLATFORM" required />
             <datalist id="notification-credential-slots">
               {credentialSlots.map((slot) => <option key={slot.value} value={slot.value}>{slot.label}</option>)}
             </datalist>
@@ -429,15 +442,21 @@ export function NotificationManager({
               </select>
             </label>
           </div>
-          <fieldset className="mt-4">
+          <fieldset key={destinationID} className="mt-4">
             <legend className="text-xs font-medium text-[var(--ls-text-secondary)]">Notify when</legend>
             <div className="mt-2 grid gap-2 sm:grid-cols-3">
-              {terminalEvents.map(({ value, label, defaultChecked }) => (
+              {notificationEvents.filter(event => !direct || event.value.startsWith("agent.task.")).map(({ value, label, defaultChecked }) => (
                 <label className="flex items-center gap-2 rounded-[10px] border border-[var(--ls-line)] bg-[var(--ls-surface-muted)] px-3 py-2.5 text-xs text-[var(--ls-text-secondary)]" key={value}>
-                  <input className="size-4 accent-[var(--ls-accent)]" defaultChecked={defaultChecked} name={value} type="checkbox" /> {label}
+                  <input className="size-4 accent-[var(--ls-accent)]" defaultChecked={direct || defaultChecked} name={value} type="checkbox" /> {label}
                 </label>
               ))}
             </div>
+            <p className="mt-2 text-xs leading-5 text-[var(--ls-text-secondary)]">
+              {direct ? (zh ? "私信分别发送给已绑定的跟进人和处理人，升级时也通知协调人。未绑定时不会转发到群。"
+                : "DMs go to mapped assignees and handlers, plus the coordinator on escalation. No channel fallback.") :
+                zh ? "Orca 待办按仓库和目标分支发送到所选渠道，消息包含人员标识。最低严重程度只适用于评审事件。"
+                : "Orca tasks go to the selected channel by repository and target branch and include member IDs. Minimum severity applies only to review events."}
+            </p>
           </fieldset>
           <button className="luminous-focus mt-5 flex w-full items-center justify-center gap-2 rounded-[10px] bg-[var(--ls-accent)] px-4 py-2.5 text-sm font-semibold text-white shadow-[var(--ls-shadow-control)] transition hover:bg-[var(--ls-accent-hover)] disabled:cursor-not-allowed disabled:opacity-35" disabled={!enabled || !destinationID || busy !== undefined} type="submit">
             {busy === "route" ? <LoaderCircle className="size-4 animate-spin" /> : null}
@@ -466,9 +485,9 @@ export function NotificationManager({
               <input className="luminous-focus mt-2 h-10 w-full rounded-[10px] border border-[var(--ls-line-strong)] bg-[var(--ls-surface)] px-3.5 font-mono text-sm text-[var(--ls-text)] outline-none placeholder:text-[var(--ls-text-tertiary)]" defaultValue="main" name="target_branch" required />
             </label>
             <label className="text-xs font-medium text-[var(--ls-text-secondary)]">
-              Terminal event
+              Event type
               <select className="luminous-focus mt-2 h-10 w-full rounded-[10px] border border-[var(--ls-line-strong)] bg-[var(--ls-surface)] px-3.5 text-sm text-[var(--ls-text)] outline-none" defaultValue="review.run.completed" name="event_type">
-                {terminalEvents.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
+                {notificationEvents.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
               </select>
             </label>
             <label className="text-xs font-medium text-[var(--ls-text-secondary)]">
@@ -489,6 +508,7 @@ export function NotificationManager({
         ) : null}
       </div>
 
+      {view === "destinations" && enabled && <NotificationIdentities org={org} apps={apps} />}
       {view === "destinations" ? (
       <div className="rounded-[20px] border border-[var(--ls-line)] bg-[var(--ls-surface)] p-5 shadow-[var(--ls-shadow-control)] sm:p-6">
         <div className="flex items-center justify-between gap-4">
@@ -504,9 +524,9 @@ export function NotificationManager({
                 <span className="grid size-9 place-items-center rounded-[9px] bg-[var(--ls-surface)]"><Icon className={cn("size-4", presentation.tone)} /></span>
                 <div className="min-w-0 flex-1"><p className="truncate text-sm font-medium text-[var(--ls-text)]">{destination.name}</p><p className="mt-0.5 text-xs text-[var(--ls-text-tertiary)]">{presentation.label} · revision {destination.revision}</p></div>
                 <div className="flex items-center gap-1">
-                  <button aria-label={`Send test to ${destination.name}`} className="luminous-focus grid size-8 place-items-center rounded-[8px] text-[var(--ls-accent)] transition hover:bg-[var(--ls-accent-soft)] disabled:cursor-not-allowed disabled:opacity-40" disabled={!enabled || !destination.enabled || Boolean(busy)} onClick={() => sendDestinationTest(destination)} title="Send test" type="button">
+                  {!destination.provider.endsWith("_dm") && <button aria-label={`Send test to ${destination.name}`} className="luminous-focus grid size-8 place-items-center rounded-[8px] text-[var(--ls-accent)] transition hover:bg-[var(--ls-accent-soft)] disabled:cursor-not-allowed disabled:opacity-40" disabled={!enabled || !destination.enabled || Boolean(busy)} onClick={() => sendDestinationTest(destination)} title="Send test" type="button">
                     {busy === `test:${destination.id}` ? <LoaderCircle className="size-3.5 animate-spin" /> : <Send className="size-3.5" />}
-                  </button>
+                  </button>}
                   <button aria-label={destination.enabled ? "Pause destination" : "Enable destination"} className={cn("luminous-focus grid size-8 place-items-center rounded-[8px] transition", destination.enabled ? "bg-[color:color-mix(in_srgb,var(--ls-success)_12%,transparent)] text-[var(--ls-success)] hover:bg-[color:color-mix(in_srgb,var(--ls-success)_20%,transparent)]" : "bg-[var(--ls-surface)] text-[var(--ls-text-tertiary)] hover:text-[var(--ls-text-secondary)]")} disabled={!enabled || Boolean(busy)} onClick={() => toggleDestination(destination)} type="button">
                     {busy === `destination:${destination.id}` ? <LoaderCircle className="size-3.5 animate-spin" /> : <Power className="size-3.5" />}
                   </button>
@@ -521,7 +541,7 @@ export function NotificationManager({
       {view === "routing" ? (
       <div className="rounded-[20px] border border-[var(--ls-line)] bg-[var(--ls-surface)] p-5 shadow-[var(--ls-shadow-control)] sm:p-6">
         <div className="flex items-center justify-between gap-4">
-          <div><div className="flex min-w-0 items-center gap-2"><h2 className="text-sm font-semibold text-[var(--ls-text)]">Active routing</h2><HelpHint label="Active routing">Lower priority runs first. Terminal events are queued and delivered independently from the review gate.</HelpHint></div></div>
+          <div><div className="flex min-w-0 items-center gap-2"><h2 className="text-sm font-semibold text-[var(--ls-text)]">Active routing</h2><HelpHint label="Active routing">Lower priority runs first. Matching events are queued and delivered independently from the review gate.</HelpHint></div></div>
           <span className="rounded-full bg-[var(--ls-surface-muted)] px-2.5 py-1 text-xs text-[var(--ls-text-secondary)]">{routes.length} routes</span>
         </div>
         {routePreview ? (

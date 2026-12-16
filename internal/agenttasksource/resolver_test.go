@@ -161,7 +161,7 @@ func TestResolverFreezesGitHubDefaultBranchCommit(t *testing.T) {
 		}
 		switch r.URL.Path {
 		case "/repos/acme/widgets/issues/7":
-			_, _ = w.Write([]byte(`{"state":"open","title":"` + title + `","body":"` + body + `","labels":[{"name":"bug"}]}`))
+			_, _ = w.Write([]byte(`{"state":"open","assignees":[{"id":65}],"updated_at":"2026-12-01T12:00:00Z","title":"` + title + `","body":"` + body + `","labels":[{"name":"bug"}]}`))
 		case "/repos/acme/widgets":
 			_, _ = w.Write([]byte(`{"default_branch":"main"}`))
 		case "/repos/acme/widgets/commits/main":
@@ -177,7 +177,7 @@ func TestResolverFreezesGitHubDefaultBranchCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.BaseRef != "main" || result.BaseSHA != "0123456789abcdef0123456789abcdef01234567" || result.Issue == nil || result.Issue.Revision != task.OriginRevision {
+	if result.BaseRef != "main" || result.BaseSHA != "0123456789abcdef0123456789abcdef01234567" || result.Issue == nil || result.Issue.Revision != task.OriginRevision || result.Issue.UpdatedAt.IsZero() || len(result.Issue.AssigneeIDs) != 1 || result.Issue.AssigneeIDs[0] != "65" {
 		t.Fatalf("snapshot = %#v", result)
 	}
 }
@@ -188,7 +188,7 @@ func TestResolverFreezesGitLabDefaultBranchCommit(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/projects/acme%2Fwidgets/issues/8", "/projects/acme/widgets/issues/8":
-			_, _ = w.Write([]byte(`{"state":"opened","title":"` + title + `","description":"` + body + `","labels":["bug"]}`))
+			_, _ = w.Write([]byte(`{"state":"opened","assignees":[{"id":65}],"updated_at":"2026-12-01T12:00:00Z","title":"` + title + `","description":"` + body + `","labels":["bug"]}`))
 		case "/projects/acme%2Fwidgets", "/projects/acme/widgets":
 			_, _ = w.Write([]byte(`{"default_branch":"trunk"}`))
 		case "/projects/acme%2Fwidgets/repository/branches/trunk", "/projects/acme/widgets/repository/branches/trunk":
@@ -204,7 +204,7 @@ func TestResolverFreezesGitLabDefaultBranchCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.BaseRef != "trunk" || result.BaseSHA != "abcdef0123456789abcdef0123456789abcdef01" || result.Issue == nil || result.Issue.Revision != task.OriginRevision {
+	if result.BaseRef != "trunk" || result.BaseSHA != "abcdef0123456789abcdef0123456789abcdef01" || result.Issue == nil || result.Issue.Revision != task.OriginRevision || result.Issue.UpdatedAt.IsZero() || len(result.Issue.AssigneeIDs) != 1 || result.Issue.AssigneeIDs[0] != "65" {
 		t.Fatalf("snapshot = %#v", result)
 	}
 }

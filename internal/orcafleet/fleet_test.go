@@ -273,3 +273,60 @@ func TestFleetConcurrentCandidatesStayOnAssignedNodes(t *testing.T) {
 		}
 	}
 }
+func TestFleetReadinessChecksBoundRun(t *testing.T) {
+	q, _, a, b := fleetFixture(t, "active")
+	if e := a.Drain(); e != nil {
+		t.Fatal(e)
+	}
+	if q.ReadyForRun(a.route.Run) == nil || q.ReadyForRun(b.route.Run) != nil {
+		t.Fatal("preflight ignored required run")
+	}
+}
+
+func TestFleetPressureAndSoftAffinity(t *testing.T) {
+	q, tk, a, b := fleetFixture(t, "active")
+	tk.PreferredNode = "beta"
+	choose := func(want string) {
+		t.Helper()
+		p, err := q.choose(tk, nil)
+		if err != nil || p.Node != want {
+			t.Fatalf("want %s got %s: %v", want, p.Node, err)
+		}
+	}
+	choose("beta")
+	tk.RequiredNode = "alpha"
+	choose("alpha")
+	tk.RequiredNode = ""
+	tk.Run = a.route.Run
+	choose("alpha")
+	tk.Run = ""
+	b.node.MaxThreads = 10
+	b.node.MaxWaiting = 5
+	b.node.MaxTests = 2
+	b.node.Adaptive = true
+	choose("alpha")
+	for state, m := range map[string]Metrics{
+		"test_limit": {Tests: 2}, "thread_limit": {Threads: 10}, "waiting_limit": {Waiting: 5},
+		"full": {CPU: 90, Active: 1}, "ready": {CPU: 60}, "metrics_missing": {At: time.Now().Add(-time.Minute)},
+	} {
+		if m.At.IsZero() {
+			m.At = time.Now()
+		}
+		if err := replaceJSON(b.root, "metrics.json", m); err != nil {
+			t.Fatal(err)
+		}
+		snap, err := q.Snapshot()
+		if err != nil || snap.Nodes[1].State != state || state == "full" && snap.Nodes[1].EffectiveCapacity != 1 {
+			t.Fatal(state, snap, err)
+		}
+		choose("alpha")
+	}
+	if err := replaceJSON(b.root, "metrics.json", Metrics{At: time.Now(), CPU: 5}); err != nil {
+		t.Fatal(err)
+	}
+	choose("beta")
+	if err := b.Drain(); err != nil {
+		t.Fatal(err)
+	}
+	choose("alpha")
+}

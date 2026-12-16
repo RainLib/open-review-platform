@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/RainLib/open-review-platform/internal/domain"
 	"github.com/google/uuid"
@@ -22,10 +23,10 @@ func observeIssueTx(ctx context.Context, tx pgx.Tx, inst domain.Installation, e 
 	if e.ScanClaimID != uuid.Nil && !claimLive {
 		return false, ErrConflict
 	}
-	if !parent && e.Action == "unlabeled" && !strings.EqualFold(e.RemovedLabel, label) {
+	if !parent && !e.Assigned && e.Action == "unlabeled" && !strings.EqualFold(e.RemovedLabel, label) {
 		return false, nil
 	}
-	if !parent && e.IsGitHubLabelAddition() && !strings.EqualFold(e.AddedLabel, label) {
+	if !parent && !e.Assigned && e.IsGitHubLabelAddition() && !strings.EqualFold(e.AddedLabel, label) {
 		return false, nil
 	}
 	stamp := e.SourceTime
@@ -33,13 +34,14 @@ func observeIssueTx(ctx context.Context, tx pgx.Tx, inst domain.Installation, e 
 		stamp = e.ReceivedAt
 	}
 	revision := automaticAgentTaskIssueRevision(e)
-	tag, err := tx.Exec(ctx, `INSERT INTO agent_issue_observations(installation_id,repository,issue_number,source_time,revision,selected,shadow,action)
- VALUES($1,$2,$3,$4,$5,$6,$7,$8)
+	tag, err := tx.Exec(ctx, `INSERT INTO agent_issue_observations(installation_id,repository,issue_number,source_time,revision,selected,shadow,action,assigned,sender_id,sender_verified)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$10,$11,EXISTS(SELECT 1 FROM installation_actors a JOIN memberships m ON m.tenant_id=a.tenant_id AND m.subject=a.subject WHERE a.tenant_id=$12 AND a.provider=$13 AND a.external_id=$11 AND a.installation_id=$1 AND m.active AND m.role IN ('owner','admin','reviewer')))
  ON CONFLICT(installation_id,repository,issue_number) DO UPDATE SET source_time=excluded.source_time,revision=excluded.revision,
- selected=excluded.selected,shadow=excluded.shadow,action=excluded.action,observed_at=now()
+ selected=excluded.selected,shadow=excluded.shadow,action=excluded.action,observed_at=now(),
+ assigned=excluded.assigned,sender_id=excluded.sender_id,sender_verified=excluded.sender_verified
  WHERE agent_issue_observations.source_time<excluded.source_time OR
  (agent_issue_observations.source_time=excluded.source_time AND ($9 OR NOT excluded.selected OR agent_issue_observations.selected))`,
-		inst.ID, e.Repository, e.IssueNumber, stamp, revision, admit, shadow, e.Action, e.ScanClaimID != uuid.Nil)
+		inst.ID, e.Repository, e.IssueNumber, stamp, revision, admit, shadow, e.Action, e.ScanClaimID != uuid.Nil, e.Assigned, e.SenderID, inst.TenantID, inst.Provider)
 	if err != nil || tag.RowsAffected() == 0 || shadow {
 		return false, err
 	}
@@ -77,7 +79,7 @@ func (s *PostgresStore) ClaimIssueScan(ctx context.Context) (domain.IssueScan, e
 	err := s.pool.QueryRow(ctx, `WITH ready AS (
  SELECT i.policy_id FROM agent_issue_intake i JOIN agent_task_policies p ON p.id=i.policy_id
  JOIN provider_installations x ON x.id=i.installation_id AND x.tenant_id=p.tenant_id AND x.provider=p.provider AND x.api_base_url=p.api_base_url
- WHERE i.reconcile AND p.mode='manual' AND p.auto_admission_enabled AND x.active AND x.verification_state='verified' AND i.next_poll<=now()
+ WHERE (x.credential_ref NOT LIKE 'bot:%' OR EXISTS(SELECT FROM bot_connections b WHERE b.id=x.id AND b.enabled AND (b.policy->>'issues')::boolean)) AND i.reconcile AND p.mode='manual' AND p.auto_admission_enabled AND x.active AND x.verification_state='verified' AND i.next_poll<=now()
  ORDER BY next_poll,i.policy_id LIMIT 1 FOR UPDATE OF i SKIP LOCKED)
  UPDATE agent_issue_intake i SET claim_id=gen_random_uuid(),next_poll=now()+interval '2 minutes',scan_started_at=coalesce(i.scan_started_at,now())
  FROM ready,agent_task_policies p,provider_installations x
@@ -104,5 +106,22 @@ func (s *PostgresStore) FinishIssueScan(ctx context.Context, id uuid.UUID, more,
 	if err == nil && tag.RowsAffected() != 1 {
 		return ErrConflict
 	}
+	return err
+}
+
+func saveIssueAssignment(ctx context.Context, tx pgx.Tx, installation uuid.UUID, repo string, issue int, stamp time.Time, ids []string, readBack bool) error {
+	if ids == nil {
+		return nil
+	}
+	// An undated snapshot can seed a missing assignment but cannot replace a
+	// newer observation. Prefer a provider read over a hook at the same time.
+	_, err := tx.Exec(ctx, `INSERT INTO agent_issue_assignments(installation_id,repository,issue_number,source_time,assignee_ids)
+ VALUES($1,$2,$3,$4,$5)
+ ON CONFLICT(installation_id,repository,issue_number) DO UPDATE
+ SET source_time=excluded.source_time,assignee_ids=excluded.assignee_ids
+ WHERE agent_issue_assignments.source_time<excluded.source_time
+ OR (agent_issue_assignments.source_time=excluded.source_time AND $6
+     AND agent_issue_assignments.assignee_ids IS DISTINCT FROM excluded.assignee_ids)`,
+		installation, repo, issue, stamp, ids, readBack)
 	return err
 }

@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process'
 import { homedir } from 'node:os'
 import { delimiter, join } from 'node:path'
 
-export type RunCLI = (tool: 'gh' | 'glab' | 'orca', argv: string[]) => Promise<unknown>
+export type RunCLI = (tool: 'gh' | 'glab' | 'orca' | 'openreview-orca', argv: string[]) => Promise<unknown>
 
 export const object = (value: unknown): Record<string, unknown> =>
   value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
@@ -20,6 +20,7 @@ export const runCLI: RunCLI = (tool, argv) => new Promise((resolve, reject) => {
   ]
   const path = [process.env.PATH, ...fallback].filter(Boolean).join(delimiter)
   const env: NodeJS.ProcessEnv = { ...process.env, PATH: path, GH_PROMPT_DISABLED: '1', GIT_TERMINAL_PROMPT: '0', NO_PROMPT: '1' }
+  if (tool !== 'openreview-orca') delete env.OPENREVIEW_USER_TOKEN
   if (tool === 'orca') {
     delete env.ORCA_PAIRING_CODE
     delete env.ORCA_ENVIRONMENT

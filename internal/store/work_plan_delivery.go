@@ -70,6 +70,12 @@ func (s *PostgresStore) DeliverWorkPlanItem(ctx context.Context, id uuid.UUID, g
 	if id == uuid.Nil || generation < 1 || write == nil {
 		return ErrInvalidWorkPlan
 	}
+	// Persist consumer arrival separately from publication. A crash after
+	// receipt leaves a visible stage until the item actually advances.
+	if _, err := s.pool.Exec(ctx, `UPDATE work_plan_items SET consumer_seen_at=now()
+ WHERE id=$1 AND generation=$2 AND admitted_at IS NULL AND consumer_seen_at IS NULL`, id, generation); err != nil {
+		return err
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -97,6 +103,9 @@ func (s *PostgresStore) DeliverWorkPlanItem(ctx context.Context, id uuid.UUID, g
 			return err
 		}
 		return tx.Commit(ctx)
+	}
+	if err = s.verifyParent(ctx, tx, d.PlanID); err != nil {
+		return mark("parent_source_unavailable")
 	}
 	var role string
 	err = tx.QueryRow(ctx, `SELECT role FROM memberships WHERE tenant_id=$1 AND subject=$2 AND active FOR SHARE`, d.TenantID, d.Actor).Scan(&role)
@@ -261,7 +270,8 @@ func (s *PostgresStore) RequiresOrcaAgentExecution(ctx context.Context, taskID u
 	err := s.pool.QueryRow(ctx, `SELECT EXISTS(
 		SELECT 1 FROM agent_tasks task JOIN agent_tasks root ON root.tenant_id=task.tenant_id AND root.execution_branch=task.execution_branch
 		JOIN work_plan_items i ON i.agent_task_id=root.id JOIN work_plans p ON p.id=i.plan_id AND p.tenant_id=task.tenant_id
-		WHERE task.id=$1 AND COALESCE(p.draft->>'orca_run_id','')<>'')`, taskID).Scan(&useOrca)
+		WHERE task.id=$1 AND COALESCE(p.draft->>'orca_run_id','')<>'')
+ OR EXISTS(SELECT FROM policy_skill_retries x JOIN agent_tasks t ON t.id=x.task_id AND t.revision=x.task_revision WHERE t.id=$1)`, taskID).Scan(&useOrca)
 	return useOrca, err
 }
 
@@ -290,19 +300,24 @@ func (s *PostgresStore) loadWorkPlanOrcaBinding(ctx context.Context, task domain
 }
 
 func workPlanExecutionAllowedTx(ctx context.Context, tx pgx.Tx, task domain.AgentTask) (bool, error) {
+	reason, err := workPlanWaitTx(ctx, tx, task)
+	return reason == "" && err == nil, err
+}
+
+func workPlanWaitTx(ctx context.Context, tx pgx.Tx, task domain.AgentTask) (string, error) {
 	var planID, itemID uuid.UUID
 	var limit int
 	var approved bool
-	err := tx.QueryRow(ctx, `SELECT p.id,i.id,(p.draft->>'concurrency')::int,p.state='approved' AND NOT (p.draft ? 'aggregate') `+workPlanExecutionJoin+` FOR UPDATE OF p`,
+	err := tx.QueryRow(ctx, `SELECT p.id,i.id,least((p.draft->>'concurrency')::int,nullif(p.execution_limit,0)),NOT p.execution_paused AND p.state='approved' AND NOT (p.draft ? 'aggregate') `+workPlanExecutionJoin+` FOR UPDATE OF p`,
 		task.TenantID, task.ExecutionBranch).Scan(&planID, &itemID, &limit, &approved)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return true, nil
+		return "", nil
 	}
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	if !approved {
-		return false, nil
+		return "plan_paused", nil
 	}
 	var ready bool
 	var running int
@@ -311,7 +326,16 @@ func workPlanExecutionAllowedTx(ctx context.Context, tx pgx.Tx, task domain.Agen
 		JOIN agent_tasks t ON t.tenant_id=root.tenant_id AND t.execution_branch=root.execution_branch
 		JOIN agent_task_attempts a ON a.task_id=t.id AND a.state='running'
 		WHERE i.plan_id=$2 AND t.id<>$3)`, itemID, planID, task.ID).Scan(&ready, &running)
-	return ready && running < limit, err
+	if err != nil {
+		return "", err
+	}
+	if !ready {
+		return "dependencies_pending", nil
+	}
+	if running >= limit {
+		return "plan_capacity", nil
+	}
+	return "", nil
 }
 
 var errWorkPlanDependenciesPending = errors.New("work plan prerequisites have not been accepted")
@@ -383,9 +407,13 @@ func (s *PostgresStore) loadWorkPlanAttemptDependencies(ctx context.Context, att
 	return evidence, rows.Err()
 }
 
+const executionDisabledSQL = `EXISTS(SELECT 1 FROM agent_tasks task JOIN agent_task_policies policy
+ ON policy.tenant_id=task.tenant_id AND policy.provider=task.provider AND policy.api_base_url=task.api_base_url AND policy.repository=task.repository
+ WHERE task.id=$1 AND policy.mode='disabled')`
+
 func workPlanStartAllowedTx(ctx context.Context, tx pgx.Tx, taskID, attemptID uuid.UUID) (bool, error) {
 	var ready bool
-	err := tx.QueryRow(ctx, `SELECT NOT EXISTS (
+	err := tx.QueryRow(ctx, `SELECT NOT `+executionDisabledSQL+` AND NOT EXISTS (
 		SELECT 1 FROM agent_tasks t JOIN agent_tasks root ON root.tenant_id=t.tenant_id AND root.execution_branch=t.execution_branch
 		JOIN work_plan_items i ON i.agent_task_id=root.id JOIN work_plans p ON p.id=i.plan_id
 		WHERE t.id=$1 AND (p.state<>'approved' OR p.draft ? 'aggregate'

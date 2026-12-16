@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/RainLib/open-review-platform/internal/domain"
 	"github.com/google/uuid"
@@ -257,4 +258,34 @@ func plannerOwnsIssueTx(ctx context.Context, tx pgx.Tx, inst domain.Installation
  WHERE tenant_id=$1 AND parent_installation_id=$2 AND parent_repository=$3 AND planner_label=ANY($4::text[]))`,
 		inst.TenantID, inst.ID, repository, labels).Scan(&parent)
 	return parent, err
+}
+
+func (s *PostgresStore) ConfigureParentReader(read func(context.Context, domain.ReviewJob, string, string) error) {
+	s.parentReader = read
+}
+
+func (s *PostgresStore) verifyParent(ctx context.Context, tx pgx.Tx, id uuid.UUID) error {
+	if s.parentReader == nil {
+		return nil
+	} // embedded/offline stores do not have a provider
+	var j domain.ReviewJob
+	var revision, label, scope string
+	err := tx.QueryRow(ctx, `SELECT x.tenant_id,x.id,x.external_id,x.credential_ref,x.provider,x.api_base_url,x.repository_scope,b.repository,b.issue_number,a.source_revision,g.planner_label
+ FROM work_plan_aggregates a JOIN work_plans p ON p.id=a.plan_id
+ LEFT JOIN provider_issue_analysis_jobs b ON b.id=a.analysis_id AND b.revision=a.analysis_revision AND b.tenant_id=p.tenant_id AND b.installation_id=a.installation_id
+ LEFT JOIN provider_installations x ON x.id=b.installation_id AND x.tenant_id=p.tenant_id AND x.active AND x.verification_state='verified'
+ LEFT JOIN work_plan_repository_groups g ON g.tenant_id=p.tenant_id AND g.parent_installation_id=x.id AND g.parent_repository=b.repository AND g.parent_provider_repository_id=a.provider_repository_id
+ WHERE a.plan_id=$1`, id).Scan(&j.TenantID, &j.InstallationID, &j.InstallationExternalID, &j.CredentialRef, &j.Provider, &j.APIBaseURL, &scope, &j.Repository, &j.ReviewNumber, &revision, &label)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil || !repositoryScopeAllows(scope, j.Repository) {
+		return ErrConflict
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if s.parentReader(ctx, j, revision, label) != nil {
+		return ErrConflict
+	}
+	return nil
 }

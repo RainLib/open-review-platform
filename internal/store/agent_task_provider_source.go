@@ -48,14 +48,14 @@ func recordIssueAgentTaskInteractionTx(ctx context.Context, tx pgx.Tx, tenantID 
 	// change is a replay only when its Issue digest binds the same instance
 	// and source. Raw IDs alone can collide across installations.
 	err := tx.QueryRow(ctx, `
-		INSERT INTO agent_task_interactions(tenant_id,provider,provider_delivery_id,actor_external_id,repository,issue_number,issue_revision,comment_external_id,command,normalized_input,result)
-		SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'ignored'
+		INSERT INTO agent_task_interactions(tenant_id,provider,provider_delivery_id,actor_external_id,repository,issue_number,issue_revision,comment_external_id,command,normalized_input,result,instance_api)
+		SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'ignored',$12
 		WHERE NOT EXISTS (
 			SELECT 1 FROM agent_task_interactions WHERE provider=$2 AND provider_delivery_id=$11
 			  AND tenant_id=$1 AND repository=$5 AND issue_number=$6 AND issue_revision=$7
 		)
 		ON CONFLICT(provider,provider_delivery_id) DO NOTHING RETURNING id`,
 		tenantID, source.Provider, providerIssueDeliveryKey(source.APIBaseURL, deliveryID), actorID, source.Repository,
-		source.Number, source.Revision, commentID, command, normalized, deliveryID).Scan(&id)
+		source.Number, source.Revision, commentID, command, normalized, deliveryID, source.APIBaseURL).Scan(&id)
 	return id, err
 }

@@ -367,6 +367,7 @@ func (service *Service) RetryPending(ctx context.Context) {
 
 func (service *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/open-review/readiness/orca-route", service.probe)
 	mux.HandleFunc("POST /v1/open-review/health", service.probe)
 	mux.HandleFunc("POST /v1/open-review/readiness", service.probe)
 	mux.HandleFunc("POST /v1/open-review/readiness/orca", service.probe)
@@ -377,12 +378,17 @@ func (service *Service) Handler() http.Handler {
 }
 
 func (service *Service) probe(writer http.ResponseWriter, request *http.Request) {
-	body, err := io.ReadAll(io.LimitReader(request.Body, 3))
+	routeProbe := request.URL.Path == "/v1/open-review/readiness/orca-route"
+	limit := int64(2)
+	if routeProbe {
+		limit = 4096
+	}
+	body, err := io.ReadAll(io.LimitReader(request.Body, limit+1))
 	if err != nil || !Verify(service.secret, request.Header.Get(HeaderTimestamp), request.Header.Get(HeaderSignature), body, time.Now(), service.maxSkew) {
 		writeServiceError(writer, http.StatusUnauthorized, "invalid adapter signature")
 		return
 	}
-	if !bytes.Equal(body, []byte("{}")) {
+	if int64(len(body)) > limit || !routeProbe && !bytes.Equal(body, []byte("{}")) {
 		writeServiceError(writer, http.StatusBadRequest, "invalid adapter probe")
 		return
 	}
@@ -391,6 +397,18 @@ func (service *Service) probe(writer http.ResponseWriter, request *http.Request)
 	service.mu.Unlock()
 	if closed {
 		writeServiceError(writer, http.StatusServiceUnavailable, "adapter is shutting down")
+		return
+	}
+	if routeProbe {
+		var r domain.OrcaRouteScope
+		ready, ok := service.executor.(interface {
+			CheckOrcaRoute(context.Context, domain.OrcaRouteScope) error
+		})
+		if json.Unmarshal(body, &r) != nil || !ok || ready.CheckOrcaRoute(request.Context(), r) != nil {
+			writeServiceError(writer, http.StatusServiceUnavailable, "Orca route, Run or model unavailable")
+			return
+		}
+		writer.WriteHeader(http.StatusNoContent)
 		return
 	}
 	if request.URL.Path == "/v1/open-review/readiness/orca" {
@@ -1024,6 +1042,9 @@ func (err callbackStatusError) Error() string {
 }
 
 func (service *Service) validSubmission(submission Submission) bool {
+	if !submission.Skills.Valid() {
+		return false
+	}
 	if !validOrcaSubmission(submission) || !domain.ValidWorkPlanPrerequisites(submission.Task.WorkPlanPrerequisites) {
 		return false
 	}
@@ -1053,7 +1074,7 @@ func validExecutionResult(submission Submission, result ExecutionResult, policy 
 			return false
 		}
 	}
-	return domain.ValidCriterionResults(result.VerificationCriteria) && (!submission.Limits.Workflow.RequireCriterionEvidence || domain.CriteriaVerified(submission.Plan.AcceptanceCriteria, result.VerificationCriteria)) && strings.TrimSpace(result.Summary) != "" && len(result.Summary) <= 4000 && result.BranchName == submission.Task.BranchName && validSourcePair("base", result.HeadSHA) && validAdapterResultURL(submission, result.PullRequestURL, result.PullRequestNumber, policy)
+	return domain.ValidCriterionResults(result.VerificationCriteria) && domain.DeliveryVerified(submission.Skills.Refs(), submission.Limits.Workflow.RequireCriterionEvidence, submission.Plan.AcceptanceCriteria, result.VerificationCriteria) && strings.TrimSpace(result.Summary) != "" && len(result.Summary) <= 4000 && result.BranchName == submission.Task.BranchName && validSourcePair("base", result.HeadSHA) && validAdapterResultURL(submission, result.PullRequestURL, result.PullRequestNumber, policy)
 }
 
 func validAdapterVerificationEvidence(profileSHA, outputSHA string, outputBytes int64) bool {

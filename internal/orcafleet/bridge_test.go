@@ -169,3 +169,33 @@ func TestOrcaRefusesStaleOrUntrustedCandidate(t *testing.T) {
 		})
 	}
 }
+
+func TestNativeProposalLease(t *testing.T) {
+	q, ticket, _, _, _ := fixture(t)
+	q.route.Agent = "codex"
+	ticket.Agent = "codex"
+	ticket.RouteSHA = q.route.hash()
+	ticket.AttemptID = uuid.NewString()
+	dir := filepath.Join(q.root, ticket.AttemptID)
+	if os.Mkdir(dir, 0700) != nil || publish(dir, TicketFile, ticket) != nil || renewActiveTicket(dir, ticket, time.Now()) != nil {
+		t.Fatal("setup")
+	}
+	if _, e := q.Proposal(ticket.AttemptID); e == nil {
+		t.Fatal("unclaimed")
+	}
+	c := claim{TicketSHA: ticket.hash(), Route: q.route}
+	r := Receipt{TicketSHA: c.TicketSHA, Dispatch: "ctx_A", Task: "task_example", Run: q.route.Run, Workspace: q.route.workspace(ticket), State: "ready"}
+	if publish(dir, claimFile, c) != nil || publish(dir, receiptFile, r) != nil {
+		t.Fatal("dispatch")
+	}
+	p, e := q.Proposal(ticket.AttemptID)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if p.Bind("thread1", "") != nil || p.Bind("thread1", "turn1") != nil || p.Bind("thread2", "") == nil {
+		t.Fatal("thread binding")
+	}
+	if q.Pause() != nil || p.Live() == nil {
+		t.Fatal("pause ignored")
+	}
+}

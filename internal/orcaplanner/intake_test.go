@@ -50,6 +50,9 @@ func TestRetainedIssueIntakeHTTP(t *testing.T) {
 			var expected domain.WorkPlanDraft
 			id := uuid.New()
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if serveSkillFixture(w, r) {
+					return
+				}
 				if strings.HasPrefix(r.URL.Path, "/v1/") {
 					if r.Header.Get("Authorization") != "Bearer user-token" {
 						t.Error("wrong control plane auth")

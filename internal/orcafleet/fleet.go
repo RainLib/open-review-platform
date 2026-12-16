@@ -34,19 +34,26 @@ type Node struct {
 	MinDiskMB     int64  `json:"min_disk_mb"`
 	MaxCPU        int    `json:"max_cpu_percent"`
 	MaxRPM        int    `json:"max_rpm"`
+	MaxThreads    int    `json:"max_threads,omitempty"`
+	MaxTests      int    `json:"max_tests,omitempty"`
+	MaxWaiting    int    `json:"max_waiting,omitempty"`
+	Adaptive      bool   `json:"adaptive,omitempty"`
+	RequireModel  bool   `json:"require_model_health,omitempty"`
 	Route         Route  `json:"route"`
 }
 type Metrics struct {
-	Waiting   int       `json:"waiting"`
-	Tests     int       `json:"tests"`
-	RPM       int       `json:"rpm"`
-	At        time.Time `json:"at"`
-	CPU       int       `json:"cpu_percent"`
-	FreeMB    int64     `json:"free_mb"`
-	DiskMB    int64     `json:"disk_mb"`
-	Processes int       `json:"processes"`
-	Threads   int       `json:"threads"`
-	Active    int       `json:"active"`
+	Model      string    `json:"model,omitempty"`
+	ModelReady *bool     `json:"model_ready,omitempty"`
+	Waiting    int       `json:"waiting"`
+	Tests      int       `json:"tests"`
+	RPM        int       `json:"rpm"`
+	At         time.Time `json:"at"`
+	CPU        int       `json:"cpu_percent"`
+	FreeMB     int64     `json:"free_mb"`
+	DiskMB     int64     `json:"disk_mb"`
+	Processes  int       `json:"processes"`
+	Threads    int       `json:"threads"`
+	Active     int       `json:"active"`
 }
 
 func (m Metrics) valid() bool {
@@ -64,7 +71,7 @@ func newFleet(root string, f Fleet) (*Queue, error) {
 	for _, n := range f.Nodes {
 		r := n.Route
 		if !r.valid() || r.Environment == "local" || len(r.Environment) >= 128 || r.Repository != first.Repository || r.Installation != first.Installation || r.Agent != first.Agent || r.Model != first.Model || r.Verifier != first.Verifier ||
-			!nodeID.MatchString(n.Name) || !nodeID.MatchString(n.Account) || names[strings.ToLower(n.Name)] || runs[r.Run] || envs[r.Environment] || n.Capacity < 1 || n.Capacity > 1024 || n.AccountLimit < 1 || n.AccountLimit > 32768 || n.ReserveTokens <= 0 || n.ReserveTokens > n.DailyTokens || n.ReserveMicros <= 0 || n.ReserveMicros > n.DailyMicros || n.MaxRPM < 0 || n.MaxCPU < 0 || n.MaxCPU > 100 || n.MinDiskMB < 0 || n.MinFreeMB < 0 {
+			!nodeID.MatchString(n.Name) || !nodeID.MatchString(n.Account) || names[strings.ToLower(n.Name)] || runs[r.Run] || envs[r.Environment] || n.Capacity < 1 || n.Capacity > 1024 || n.AccountLimit < 1 || n.AccountLimit > 32768 || n.ReserveTokens <= 0 || n.ReserveTokens > n.DailyTokens || n.ReserveMicros <= 0 || n.ReserveMicros > n.DailyMicros || n.MaxThreads < 0 || n.MaxTests < 0 || n.MaxWaiting < 0 || n.MaxRPM < 0 || n.MaxCPU < 0 || n.MaxCPU > 100 || n.MinDiskMB < 0 || n.MinFreeMB < 0 {
 			return nil, errors.New("invalid or inconsistent Orca node binding")
 		}
 		if other, ok := accounts[n.Account]; ok && (n.AccountLimit != other.AccountLimit || n.DailyTokens != other.DailyTokens || n.DailyMicros != other.DailyMicros) {
@@ -136,6 +143,8 @@ type Placement struct {
 	Tokens, Micros                                                 int64
 }
 type NodeStatus struct {
+	EffectiveCapacity                                        int
+	Pressure                                                 int
 	Run, Agent, Model                                        string
 	RegisteredAt, HeartbeatAt                                *time.Time `json:",omitempty"`
 	Name, Account, State                                     string
@@ -217,6 +226,7 @@ func (q *Queue) Snapshot() (Report, error) {
 		}
 		m := readMetrics(filepath.Join(c.root, "metrics.json"))
 		s.Metrics = m
+		s.measure(n)
 		switch {
 		case !c.enabled():
 			s.State = "paused"
@@ -224,13 +234,21 @@ func (q *Queue) Snapshot() (Report, error) {
 			s.State = "draining"
 		case c.Ready() != nil:
 			s.State = "offline"
-		case (n.MinFreeMB > 0 || n.MinDiskMB > 0 || n.MaxRPM > 0 || n.MaxCPU > 0) && s.Metrics == nil:
+		case n.RequireModel && (m == nil || m.ModelReady == nil || m.Model != n.Route.Model) || m != nil && m.ModelReady != nil && (!*m.ModelReady || m.Model != n.Route.Model):
+			s.State = "model_unavailable"
+		case (n.Adaptive || n.MaxThreads > 0 || n.MaxWaiting > 0 || n.MaxTests > 0 || n.MinFreeMB > 0 || n.MinDiskMB > 0 || n.MaxRPM > 0 || n.MaxCPU > 0) && s.Metrics == nil:
 			s.State = "metrics_missing"
 		case s.Metrics != nil && (m.FreeMB < n.MinFreeMB || m.DiskMB < n.MinDiskMB || n.MaxCPU > 0 && m.CPU >= n.MaxCPU):
 			s.State = "resource_limit"
 		case m != nil && n.MaxRPM > 0 && m.RPM >= n.MaxRPM:
 			s.State = "rate_limit"
-		case s.Active >= n.Capacity || s.Metrics != nil && m.Active >= n.Capacity:
+		case m != nil && n.MaxThreads > 0 && m.Threads >= n.MaxThreads:
+			s.State = "thread_limit"
+		case m != nil && n.MaxWaiting > 0 && m.Waiting >= n.MaxWaiting:
+			s.State = "waiting_limit"
+		case m != nil && n.MaxTests > 0 && m.Tests >= n.MaxTests:
+			s.State = "test_limit"
+		case s.Active >= s.EffectiveCapacity || m != nil && m.Active >= s.EffectiveCapacity:
 			s.State = "full"
 		case u.active >= n.AccountLimit:
 			s.State = "account_full"
@@ -254,10 +272,10 @@ func (q *Queue) choose(t Ticket, exclude *Queue) (Placement, error) {
 	}
 	best := -1
 	for i, s := range snap.Nodes {
-		if s.State != "ready" || exclude != nil && s.Name == exclude.node.Name || t.Run != "" && t.Run != q.fleet.Nodes[i].Route.Run {
+		if t.RequiredNode != "" && s.Name != t.RequiredNode || s.State != "ready" || exclude != nil && s.Name == exclude.node.Name || t.Run != "" && t.Run != q.fleet.Nodes[i].Route.Run {
 			continue
 		}
-		if best < 0 || s.Active*snap.Nodes[best].Capacity < snap.Nodes[best].Active*s.Capacity {
+		if best < 0 || s.score(t.PreferredNode) < snap.Nodes[best].score(t.PreferredNode) {
 			best = i
 		}
 	}
@@ -266,7 +284,7 @@ func (q *Queue) choose(t Ticket, exclude *Queue) (Placement, error) {
 	}
 	recommended := snap.Nodes[best].Name
 	if q.fleet.Mode != "active" {
-		if snap.Nodes[0].State != "ready" || exclude != nil || t.Run != "" && t.Run != q.route.Run {
+		if t.RequiredNode != "" && snap.Nodes[0].Name != t.RequiredNode || snap.Nodes[0].State != "ready" || exclude != nil || t.Run != "" && t.Run != q.route.Run {
 			return Placement{}, errors.New("fixed Orca node unavailable")
 		}
 		best = 0

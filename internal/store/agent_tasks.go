@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/RainLib/open-review-platform/internal/skillset"
 	"net/url"
 	"reflect"
 	"strconv"
@@ -201,6 +202,13 @@ func (s *PostgresStore) createAgentTask(ctx context.Context, actor, tenantSlug s
 		if revision != selection.expectedRevision {
 			return domain.AgentTask{}, ErrRevisionConflict
 		}
+		parent, e := plannerOwnsIssueTx(ctx, tx, domain.Installation{TenantID: tenantID, ID: expectedInstallationID}, input.Repository, labels)
+		if e != nil {
+			return domain.AgentTask{}, e
+		}
+		if parent {
+			return domain.AgentTask{}, ErrConflict
+		}
 		input.OriginKind, input.Intent = "issue", "implement"
 		input.OriginRevision = domain.AgentIssueRevision(input.Provider, input.APIBaseURL, input.Repository, input.OriginNumber, title, body)
 		automaticRevision = domain.AgentAutomaticIssueRevision(input.Provider, input.APIBaseURL, input.Repository, input.OriginNumber, title, body, labels)
@@ -361,16 +369,43 @@ func (s *PostgresStore) ProcessAutomaticAgentTask(ctx context.Context, event dom
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return domain.AgentTaskCommandOutcome{}, fmt.Errorf("load automatic agent task policy: %w", err)
 	}
-	if mode != "manual" || !enabled {
+	if mode == "" {
 		return domain.AgentTaskCommandOutcome{Reason: "automatic Agent admission is disabled"}, nil
 	}
 	parent, err := plannerOwnsIssueTx(ctx, tx, installation, event.Repository, event.Labels)
 	if err != nil {
 		return domain.AgentTaskCommandOutcome{}, err
 	}
-	admit := !parent && agentTaskLabelMatches(event, label) && event.Action != "close" && event.Action != "closed"
+	admit := !event.Assigned && !parent && agentTaskLabelMatches(event, label) && event.Action != "close" && event.Action != "closed"
+	// Ownership belongs to the Issue, even with label admission turned off.
+	// A missing list is not a withdrawal. Source time fences delayed webhooks.
+	ids := event.AssigneeIDs
+	if ids == nil && event.Action == "unassigned" && !event.Assigned {
+		ids = []string{}
+	}
+	stamp := event.SourceTime
+	if stamp.IsZero() {
+		stamp = event.ReceivedAt
+	}
+	saveAssignment := func() error {
+		return saveIssueAssignment(ctx, tx, installation.ID, event.Repository, event.IssueNumber, stamp, ids, event.ScanClaimID != uuid.Nil)
+	}
+	// Closing automatic intake must not suppress later revocations.
+	if (mode != "manual" || !enabled) && !parent && !event.Assigned && event.Action != "closed" && event.Action != "close" && event.Action != "unlabeled" {
+		if event.ScanClaimID != uuid.Nil {
+			return domain.AgentTaskCommandOutcome{}, ErrConflict
+		}
+		if err = saveAssignment(); err != nil {
+			return domain.AgentTaskCommandOutcome{}, err
+		}
+		return domain.AgentTaskCommandOutcome{Reason: "automatic Agent admission is disabled"}, tx.Commit(ctx)
+	}
+	admit = admit && enabled && mode == "manual"
 	proceed, err := observeIssueTx(ctx, tx, installation, event, label, admit, parent)
 	if err != nil {
+		return domain.AgentTaskCommandOutcome{}, err
+	}
+	if err = saveAssignment(); err != nil {
 		return domain.AgentTaskCommandOutcome{}, err
 	}
 	if !admit || !proceed {
@@ -417,7 +452,7 @@ func (s *PostgresStore) ProcessAutomaticAgentTask(ctx context.Context, event dom
 	plainRevision := domain.AgentIssueRevision(event.Provider, installation.APIBaseURL, event.Repository, event.IssueNumber, event.Title, event.Body)
 	task, err = findIssueAgentTaskTx(ctx, tx, installation.TenantID, installation.ID, source, []string{plainRevision, revision}, true)
 	if errors.Is(err, pgx.ErrNoRows) {
-		task, err = scanAgentTask(tx.QueryRow(ctx, `INSERT INTO agent_tasks(id,tenant_id,installation_id,provider,api_base_url,repository,origin_kind,origin_number,origin_revision,intent,policy_revision,max_attempts,max_execution_seconds,max_feedback_cycles,executor_profile,decision_backend,execution_branch,requested_by) VALUES($1,$2,$3,$4,$5,$6,'issue',$7,$8,'implement',$9,$10,$11,$12,$13,$14,$15,'policy:auto') ON CONFLICT(tenant_id,installation_id,repository,origin_kind,origin_number,origin_revision,intent) DO NOTHING RETURNING `+agentTaskColumns, taskID, installation.TenantID, installation.ID, event.Provider, installation.APIBaseURL, event.Repository, event.IssueNumber, revision, policyRevision, maxAttempts, maxExecutionSeconds, maxFeedbackCycles, profile, decisionBackend, "agent/"+taskID.String()))
+		task, err = scanAgentTask(tx.QueryRow(ctx, `INSERT INTO agent_tasks(id,tenant_id,installation_id,provider,api_base_url,repository,origin_kind,origin_number,origin_revision,intent,policy_revision,max_attempts,max_execution_seconds,max_feedback_cycles,executor_profile,decision_backend,execution_branch,requested_by,intake_actor_id) VALUES($1,$2,$3,$4,$5,$6,'issue',$7,$8,'implement',$9,$10,$11,$12,$13,$14,$15,'policy:auto',$16) ON CONFLICT(tenant_id,installation_id,repository,origin_kind,origin_number,origin_revision,intent) DO NOTHING RETURNING `+agentTaskColumns, taskID, installation.TenantID, installation.ID, event.Provider, installation.APIBaseURL, event.Repository, event.IssueNumber, revision, policyRevision, maxAttempts, maxExecutionSeconds, maxFeedbackCycles, profile, decisionBackend, "agent/"+taskID.String(), event.SenderID))
 		if errors.Is(err, pgx.ErrNoRows) {
 			task, err = findIssueAgentTaskTx(ctx, tx, installation.TenantID, installation.ID, source, []string{plainRevision, revision}, true)
 		} else if err == nil {
@@ -470,7 +505,7 @@ func agentTaskLabelMatches(event domain.ProviderIssueEvent, wanted string) bool 
 	wanted = strings.TrimSpace(wanted)
 	if event.Provider == domain.ProviderGitHub {
 		switch event.Action {
-		case "opened", "edited", "reopened":
+		case "opened", "edited", "reopened", "assigned", "unassigned":
 		case "labeled":
 			if !strings.EqualFold(strings.TrimSpace(event.AddedLabel), wanted) {
 				return false
@@ -492,6 +527,9 @@ func automaticAgentTaskIssueRevision(event domain.ProviderIssueEvent) string {
 }
 
 func (s *PostgresStore) ListAgentTasks(ctx context.Context, actor, tenantSlug string, limit int, before uuid.UUID) (domain.AgentTaskPage, error) {
+	return s.listAgentTasks(ctx, actor, tenantSlug, limit, before, "")
+}
+func (s *PostgresStore) listAgentTasks(ctx context.Context, actor, tenantSlug string, limit int, before uuid.UUID, waiting string) (domain.AgentTaskPage, error) {
 	if limit < 1 || limit > 100 {
 		return domain.AgentTaskPage{}, ErrInvalidAgentTask
 	}
@@ -511,19 +549,26 @@ func (s *PostgresStore) ListAgentTasks(ctx context.Context, actor, tenantSlug st
 		}
 		cursorCreatedAt = createdAt
 	}
-	rows, err := s.pool.Query(ctx, `SELECT `+agentTaskColumns+` FROM agent_tasks
-		WHERE tenant_id=$1 AND ($3::timestamptz IS NULL OR (created_at,id) < ($3::timestamptz,$4::uuid))
-		ORDER BY created_at DESC,id DESC LIMIT $2`, tenantID, limit+1, cursorCreatedAt, before)
+	rows, err := s.pool.Query(ctx, `SELECT `+agentTaskColumns+`,flow FROM agent_tasks t `+flowJoin+`
+ WHERE tenant_id=$1 AND ($3::timestamptz IS NULL OR (created_at,id)<($3::timestamptz,$4::uuid)) AND ($5='' OR (flow ? 'action' AND CASE $5
+ WHEN 'human' THEN true
+ WHEN 'mine' THEN flow->>'assignee'=$6 OR flow->>'handler'=$6 OR flow->>'escalated_to'=$6
+ WHEN 'unassigned' THEN NOT flow ? 'handler'
+ WHEN 'escalated' THEN flow ? 'escalated_at'
+ WHEN 'delivery' THEN flow->>'action' IN ('accept','review')
+ ELSE false END))
+ ORDER BY created_at DESC,id DESC LIMIT $2`, tenantID, limit+1, cursorCreatedAt, before, waiting, actor)
 	if err != nil {
 		return domain.AgentTaskPage{}, fmt.Errorf("list agent tasks: %w", err)
 	}
 	defer rows.Close()
 	items := make([]domain.AgentTask, 0)
 	for rows.Next() {
-		item, err := scanAgentTask(rows)
+		item, err := scanAgentTaskFlow(rows, true)
 		if err != nil {
 			return domain.AgentTaskPage{}, err
 		}
+		markAssignment(item.Flow, actor)
 		items = append(items, item)
 	}
 	if err := rows.Err(); err != nil {
@@ -545,7 +590,7 @@ func (s *PostgresStore) GetAgentTask(ctx context.Context, actor, tenantSlug stri
 	if err != nil {
 		return domain.AgentTaskDetail{}, err
 	}
-	task, err := scanAgentTask(s.pool.QueryRow(ctx, `SELECT `+agentTaskColumns+` FROM agent_tasks WHERE tenant_id=$1 AND id=$2`, tenantID, taskID))
+	task, err := scanAgentTaskFlow(s.pool.QueryRow(ctx, `SELECT `+agentTaskColumns+`,flow FROM agent_tasks t `+flowJoin+` WHERE tenant_id=$1 AND id=$2`, tenantID, taskID), true)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.AgentTaskDetail{}, ErrNotFound
 	}
@@ -557,6 +602,7 @@ func (s *PostgresStore) GetAgentTask(ctx context.Context, actor, tenantSlug stri
 		return domain.AgentTaskDetail{}, fmt.Errorf("list agent task plans: %w", err)
 	}
 	defer rows.Close()
+	markAssignment(task.Flow, actor)
 	detail := domain.AgentTaskDetail{Task: task, Plans: []domain.AgentTaskPlan{}, Classifications: []domain.AgentTaskClassification{}, Attempts: []domain.AgentTaskAttempt{}, PublicationCheckpoints: []domain.AgentTaskPublicationCheckpoint{}, LinkedReviews: []domain.AgentTaskLinkedReview{}}
 	if task.State == "needs_attention" {
 		var block domain.AgentTaskExecutionBlock
@@ -665,7 +711,7 @@ func (s *PostgresStore) GetAgentTask(ctx context.Context, actor, tenantSlug stri
 		a := &detail.Attempts[0]
 		if a.Orca != nil {
 			var q domain.OrcaQuestion
-			err := s.pool.QueryRow(ctx, `SELECT id,question,CASE WHEN expires_at<=now() AND state IN ('open','answered') THEN 'expired' ELSE state END,expires_at FROM agent_orca_questions WHERE attempt_id=$1 ORDER BY created_at DESC LIMIT 1`, a.ID).Scan(&q.ID, &q.Text, &q.State, &q.Expires)
+			err := s.pool.QueryRow(ctx, `SELECT id,question,CASE WHEN expires_at<=now() AND state IN ('open','answered') THEN 'expired' ELSE state END,expires_at FROM agent_orca_questions WHERE attempt_id=$1 ORDER BY created_at DESC,id DESC LIMIT 1`, a.ID).Scan(&q.ID, &q.Text, &q.State, &q.Expires)
 			if err == nil {
 				a.Question = &q
 			} else if !errors.Is(err, pgx.ErrNoRows) {
@@ -804,6 +850,13 @@ func (s *PostgresStore) GetAgentTask(ctx context.Context, actor, tenantSlug stri
 		if err = s.loadAutomation(ctx, &detail); err != nil {
 			return domain.AgentTaskDetail{}, err
 		}
+	}
+	if err = s.loadTaskReceipts(ctx, &detail, actor, role); err != nil {
+		return domain.AgentTaskDetail{}, err
+	}
+	detail.Assignments, err = s.assignmentPage(ctx, taskID, 0, actor)
+	if err != nil {
+		return domain.AgentTaskDetail{}, err
 	}
 	err = s.loadAgentSessions(ctx, &detail, role)
 	return detail, err
@@ -1020,6 +1073,9 @@ func approveAgentTaskPlanTx(ctx context.Context, tx pgx.Tx, tenantID uuid.UUID, 
 	}
 	if createdBy == actor && !approvalPolicy.AllowAgentPlanSelfApproval {
 		return domain.AgentTaskPlan{}, ErrForbidden
+	}
+	if e := freezePlanSkills(ctx, tx, task, planID); e != nil {
+		return domain.AgentTaskPlan{}, e
 	}
 	result, err := scanAgentTaskPlan(tx.QueryRow(ctx, `UPDATE agent_task_plans SET state='approved',approved_by=$3,approved_at=now() WHERE id=$1 AND task_id=$2 AND revision=$4 AND state='awaiting_approval' AND revision=(SELECT MAX(revision) FROM agent_task_plans WHERE task_id=$2) RETURNING `+agentTaskPlanColumns, planID, task.ID, actor, input.Revision))
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -1482,9 +1538,14 @@ func (s *PostgresStore) RetryAgentTaskSource(ctx context.Context, actor, tenantS
 	return task, nil
 }
 
-func scanAgentTask(row rowScanner) (domain.AgentTask, error) {
+func scanAgentTask(row rowScanner) (domain.AgentTask, error) { return scanAgentTaskFlow(row, false) }
+func scanAgentTaskFlow(row rowScanner, flow bool) (domain.AgentTask, error) {
 	var item domain.AgentTask
-	err := row.Scan(&item.ID, &item.TenantID, &item.InstallationID, &item.Provider, &item.APIBaseURL, &item.Repository, &item.OriginKind, &item.OriginNumber, &item.OriginRevision, &item.Intent, &item.PolicyRevision, &item.MaxAttempts, &item.MaxExecutionSeconds, &item.MaxFeedbackCycles, &item.ExecutorProfile, &item.DecisionBackend, &item.FeedbackCycle, &item.ExecutionBranch, &item.ParentTaskID, &item.ParentAttemptID, &item.SourceState, &item.SourceBaseRef, &item.SourceBaseSHA, &item.SourceCapturedAt, &item.State, &item.Revision, &item.RequestedBy, &item.CreatedAt, &item.UpdatedAt, &item.Workflow)
+	fields := []any{&item.ID, &item.TenantID, &item.InstallationID, &item.Provider, &item.APIBaseURL, &item.Repository, &item.OriginKind, &item.OriginNumber, &item.OriginRevision, &item.Intent, &item.PolicyRevision, &item.MaxAttempts, &item.MaxExecutionSeconds, &item.MaxFeedbackCycles, &item.ExecutorProfile, &item.DecisionBackend, &item.FeedbackCycle, &item.ExecutionBranch, &item.ParentTaskID, &item.ParentAttemptID, &item.SourceState, &item.SourceBaseRef, &item.SourceBaseSHA, &item.SourceCapturedAt, &item.State, &item.Revision, &item.RequestedBy, &item.CreatedAt, &item.UpdatedAt, &item.Workflow}
+	if flow {
+		fields = append(fields, &item.Flow)
+	}
+	err := row.Scan(fields...)
 	return item, err
 }
 
@@ -1608,6 +1669,9 @@ func (s *PostgresStore) RecordAgentTaskSourceSnapshot(ctx context.Context, taskI
 			return domain.AgentTask{}, ErrInvalidAgentTask
 		}
 		if err := checkWorkPlanIssueAdmissionTx(ctx, tx, task, snapshot.Issue.Body); err != nil {
+			return domain.AgentTask{}, err
+		}
+		if err = saveIssueAssignment(ctx, tx, task.InstallationID, task.Repository, task.OriginNumber, snapshot.Issue.UpdatedAt, snapshot.Issue.AssigneeIDs, true); err != nil {
 			return domain.AgentTask{}, err
 		}
 		task.SourceBaseRef = snapshot.BaseRef
@@ -1756,6 +1820,9 @@ func scanAgentTaskAttempt(row rowScanner) (domain.AgentTaskAttempt, error) {
 // credentials. A caller must still supply a sandbox adapter after this method
 // has verified the task/plan tuple under the same transaction.
 func (s *PostgresStore) ClaimAgentTaskAttempt(ctx context.Context, workerID string, request domain.AgentTaskExecutionRequest, lease time.Duration) (*domain.AgentTaskAttempt, error) {
+	return s.ClaimRoutedAttempt(ctx, workerID, request, lease, nil)
+}
+func (s *PostgresStore) ClaimRoutedAttempt(ctx context.Context, workerID string, request domain.AgentTaskExecutionRequest, lease time.Duration, budget *OrcaBudget) (*domain.AgentTaskAttempt, error) {
 	workerID = strings.TrimSpace(workerID)
 	if workerID == "" || !request.Valid() || lease < agentTaskLeaseFloor {
 		return nil, ErrInvalidAgentTask
@@ -1772,6 +1839,13 @@ func (s *PostgresStore) ClaimAgentTaskAttempt(ctx context.Context, workerID stri
 	if err != nil {
 		return nil, fmt.Errorf("load agent task for execution: %w", err)
 	}
+	var disabled bool
+	if e := tx.QueryRow(ctx, "SELECT "+executionDisabledSQL, task.ID).Scan(&disabled); e != nil {
+		return nil, e
+	}
+	if disabled {
+		return nil, ErrNoQueuedAgentTask
+	}
 	allowed, e := campaignExecutionAllowedTx(ctx, tx, task)
 	if e != nil {
 		return nil, e
@@ -1779,12 +1853,23 @@ func (s *PostgresStore) ClaimAgentTaskAttempt(ctx context.Context, workerID stri
 	if !allowed {
 		return nil, ErrNoQueuedAgentTask
 	}
-	allowed, e = workPlanExecutionAllowedTx(ctx, tx, task)
+	deferQueued := func(reason string) (*domain.AgentTaskAttempt, error) {
+		if task.State == "execution_queued" && task.Revision == request.TaskRevision {
+			if _, e := tx.Exec(ctx, deferOrcaSQL, task.ID, task.Revision, reason, fmt.Sprintf("orca:%s:%s", task.ID, uuid.New()), request); e != nil {
+				return nil, e
+			}
+			if e := tx.Commit(ctx); e != nil {
+				return nil, e
+			}
+		}
+		return nil, ErrNoQueuedAgentTask
+	}
+	planWait, e := workPlanWaitTx(ctx, tx, task)
 	if e != nil {
 		return nil, e
 	}
-	if !allowed {
-		return nil, ErrNoQueuedAgentTask
+	if planWait != "" {
+		return deferQueued(planWait)
 	}
 	// The first claimant advances the task revision to executing inside this
 	// transaction. A broker redelivery may reclaim an expired pre-adapter
@@ -1821,6 +1906,13 @@ func (s *PostgresStore) ClaimAgentTaskAttempt(ctx context.Context, workerID stri
 	var attempt domain.AgentTaskAttempt
 	attempt, err = scanAgentTaskAttempt(tx.QueryRow(ctx, `SELECT `+agentTaskAttemptColumns+` FROM agent_task_attempts WHERE task_id=$1 AND task_revision=$2 AND plan_id=$3 AND plan_revision=$4 FOR UPDATE`, request.TaskID, request.TaskRevision, request.PlanID, request.PlanRevision))
 	if errors.Is(err, pgx.ErrNoRows) {
+		reason, e := tenantCapacity(ctx, tx, task.TenantID, false)
+		if e != nil {
+			return nil, e
+		}
+		if reason != "" {
+			return deferQueued(reason)
+		}
 		if e := checkAgentWorkflowBudgetTx(ctx, tx, task); e != nil {
 			if !errors.Is(e, ErrInvalidAgentTaskPlan) {
 				return nil, e
@@ -1836,6 +1928,12 @@ func (s *PostgresStore) ClaimAgentTaskAttempt(ctx context.Context, workerID stri
 		interval := fmt.Sprintf("%f seconds", lease.Seconds())
 		attempt, err = scanAgentTaskAttempt(tx.QueryRow(ctx, `INSERT INTO agent_task_attempts(task_id,plan_id,task_revision,plan_revision,attempt,state,worker_id,locked_until,deadline_at,started_at) VALUES($1,$2,$3,$4,1,'running',$5,LEAST(now()+$6::interval,now()+$7::interval),now()+$7::interval,now()) RETURNING `+agentTaskAttemptColumns, request.TaskID, request.PlanID, request.TaskRevision, request.PlanRevision, workerID, interval, executionInterval))
 	} else if err == nil {
+		if err := allowUnstartedAttempt(ctx, tx, task.TenantID); err != nil {
+			if errors.Is(err, ErrAgentTaskClaimLost) {
+				return nil, ErrNoQueuedAgentTask
+			}
+			return nil, err
+		}
 		if !canReclaimAgentAttempt(attempt, task.MaxAttempts, time.Now()) {
 			return nil, ErrNoQueuedAgentTask
 		}
@@ -1859,6 +1957,12 @@ func (s *PostgresStore) ClaimAgentTaskAttempt(ctx context.Context, workerID stri
 	}
 	if err != nil {
 		return nil, fmt.Errorf("lease agent task attempt: %w", err)
+	}
+	if err = freezePlanSkills(ctx, tx, task, attempt.PlanID); err != nil {
+		return nil, err
+	}
+	if err = reserveOrca(ctx, tx, task, &attempt, budget); err != nil {
+		return nil, err
 	}
 	if err = freezeWorkPlanAttemptDependencies(ctx, tx, task, attempt.ID); err != nil {
 		return nil, err
@@ -1940,7 +2044,7 @@ func (s *PostgresStore) RenewAgentTaskAttemptLease(ctx context.Context, attemptI
 		return ErrInvalidAgentTask
 	}
 	interval := fmt.Sprintf("%f seconds", lease.Seconds())
-	command, err := s.pool.Exec(ctx, `UPDATE agent_task_attempts SET locked_until=LEAST(now()+$3::interval,COALESCE(deadline_at,now()+$3::interval)),updated_at=now() WHERE id=$1 AND state='running' AND worker_id=$2 AND locked_until >= now() AND (deadline_at IS NULL OR deadline_at >= now())`, attemptID, workerID, interval)
+	command, err := s.pool.Exec(ctx, `UPDATE agent_task_attempts SET locked_until=LEAST(now()+$3::interval,COALESCE(deadline_at,now()+$3::interval)),updated_at=now() WHERE id=$1 AND state='running' AND worker_id=$2 AND locked_until >= now() AND (deadline_at IS NULL OR deadline_at >= now()) AND NOT `+strings.Replace(executionDisabledSQL, "$1", "agent_task_attempts.task_id", 1), attemptID, workerID, interval)
 	if err != nil {
 		return fmt.Errorf("renew agent task attempt lease: %w", err)
 	}
@@ -2014,7 +2118,31 @@ func (s *PostgresStore) LoadAgentTaskAttemptTarget(ctx context.Context, attemptI
 		}
 		target.Feedback = &binding
 	}
-	return target, nil
+	stage := "develop"
+	if target.Feedback != nil {
+		stage = "repair"
+	}
+	e := s.pool.QueryRow(ctx, `SELECT node_name,run_id FROM policy_skill_retries WHERE task_id=$1 AND task_revision=$2`, task.ID, attempt.TaskRevision).Scan(&target.RequiredNode, &target.RequiredRun)
+	if e != nil && !errors.Is(e, pgx.ErrNoRows) {
+		return target, e
+	}
+	if target.RequiredNode == "" && (attempt.Attempt > 1 || task.ParentAttemptID != nil) {
+		// Restrict locality to a retry of this task or its exact feedback parent.
+		e = s.pool.QueryRow(ctx, `SELECT d.node_name FROM agent_orca_dispatches d
+   JOIN agent_task_attempts a ON a.id=d.attempt_id JOIN agent_tasks t ON t.id=a.task_id
+   WHERE t.tenant_id=$1 AND t.installation_id=$2 AND t.repository=$3 AND t.execution_branch=$4
+   AND (t.id=$5 OR (t.id=$6 AND a.id=$7)) AND a.id<>$8 AND d.node_name<>''
+   ORDER BY d.recorded_at DESC,a.id LIMIT 1`, task.TenantID, task.InstallationID, task.Repository, task.ExecutionBranch, task.ID, task.ParentTaskID, task.ParentAttemptID, attempt.ID).Scan(&target.PreferredNode)
+		if e != nil && !errors.Is(e, pgx.ErrNoRows) {
+			return target, e
+		}
+	}
+	var skipped []string
+	target.Skills, skipped, err = s.planMaterials(ctx, task.TenantID, plan.ID, stage)
+	if err == nil && len(skipped) > 0 {
+		_, err = s.pool.Exec(ctx, `UPDATE agent_task_attempts SET skill_skipped=$1 WHERE id=$2 AND plan_id=$3`, skipped, attempt.ID, plan.ID)
+	}
+	return target, err
 }
 
 // AttachAgentTaskAdapterJob binds a running lease to the external adapter's
@@ -2090,6 +2218,20 @@ func (s *PostgresStore) ClaimAgentTaskAdapterStart(ctx context.Context, attemptI
 	}
 	if err != nil {
 		return fmt.Errorf("claim agent adapter start: %w", err)
+	}
+	var tenant uuid.UUID
+	if err = tx.QueryRow(ctx, "SELECT tenant_id FROM agent_tasks WHERE id=$1", taskID).Scan(&tenant); err != nil {
+		return err
+	}
+	var unbound bool
+	if err = tx.QueryRow(ctx, "SELECT "+requiredRoutingSQL+" AND NOT EXISTS(SELECT FROM orca_task_routes WHERE task_id=$1)", taskID).Scan(&unbound); err != nil {
+		return err
+	}
+	if unbound {
+		return ErrAgentTaskClaimLost
+	}
+	if err = allowUnstartedAttempt(ctx, tx, tenant); err != nil {
+		return err
 	}
 	allowed, err := workPlanStartAllowedTx(ctx, tx, taskID, attemptID)
 	if err != nil {
@@ -2237,14 +2379,15 @@ func (s *PostgresStore) RecordAgentTaskAdapterEvent(ctx context.Context, event d
 		}
 		var frozenWorkflow domain.AgentWorkflowPolicy
 		var sectionsRaw []byte
-		if err = tx.QueryRow(ctx, `SELECT t.workflow,p.sections FROM agent_tasks t JOIN agent_task_plans p ON p.id=$2 WHERE t.id=$1`, attempt.TaskID, attempt.PlanID).Scan(&frozenWorkflow, &sectionsRaw); err != nil {
+		var refs []skillset.Ref
+		if err = tx.QueryRow(ctx, `SELECT t.workflow,p.sections,coalesce(p.skill_manifest,'[]') FROM agent_tasks t JOIN agent_task_plans p ON p.id=$2 WHERE t.id=$1`, attempt.TaskID, attempt.PlanID).Scan(&frozenWorkflow, &sectionsRaw, &refs); err != nil {
 			return domain.AgentTaskAttempt{}, false, err
 		}
 		var sections domain.AgentTaskPlanSections
 		if err = json.Unmarshal(sectionsRaw, &sections); err != nil {
 			return domain.AgentTaskAttempt{}, false, err
 		}
-		if frozenWorkflow.RequireCriterionEvidence && !domain.CriteriaVerified(sections.AcceptanceCriteria, event.VerificationCriteria) {
+		if !domain.DeliveryVerified(refs, frozenWorkflow.RequireCriterionEvidence, sections.AcceptanceCriteria, event.VerificationCriteria) {
 			return domain.AgentTaskAttempt{}, false, ErrInvalidAgentTask
 		}
 	}
@@ -2410,7 +2553,7 @@ func (s *PostgresStore) ProcessAgentTaskFeedback(ctx context.Context, event doma
 		return domain.AgentTaskFeedbackOutcome{}, err
 	}
 	var role, actorSubject string
-	err = tx.QueryRow(ctx, `SELECT m.role,m.subject FROM provider_actor_mappings p JOIN memberships m ON m.tenant_id=p.tenant_id AND m.subject=p.subject AND m.active=TRUE WHERE p.tenant_id=$1 AND p.provider=$2 AND p.external_id=$3`, installation.TenantID, event.Provider, event.ActorExternalID).Scan(&role, &actorSubject)
+	err = tx.QueryRow(ctx, `SELECT m.role,m.subject FROM installation_actors p JOIN memberships m ON m.tenant_id=p.tenant_id AND m.subject=p.subject AND m.active=TRUE WHERE p.tenant_id=$1 AND p.provider=$2 AND p.external_id=$3 AND p.installation_id=$4`, installation.TenantID, event.Provider, event.ActorExternalID, installation.ID).Scan(&role, &actorSubject)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.AgentTaskFeedbackOutcome{}, ErrUnknownInstallation
 	}
@@ -2528,7 +2671,7 @@ func (s *PostgresStore) ProcessAgentTaskCommand(ctx context.Context, event domai
 	}
 	if !event.Valid() || source.LabelsBound() ||
 		!source.MatchesContent(event.IssueTitle, event.IssueBody, nil) ||
-		(!coord && command != "implement" && command != "cancel" && command != "status" && command != "approve" && command != "invalid") {
+		(!coord && command != "help" && command != "implement" && command != "cancel" && command != "status" && command != "approve" && command != "invalid") {
 		return domain.AgentTaskCommandOutcome{}, ErrInvalidAgentTask
 	}
 	planSHA := ""
@@ -2548,7 +2691,7 @@ func (s *PostgresStore) ProcessAgentTaskCommand(ctx context.Context, event domai
 		return domain.AgentTaskCommandOutcome{}, err
 	}
 	var role, actorSubject string
-	err = tx.QueryRow(ctx, `SELECT m.role,m.subject FROM provider_actor_mappings p JOIN memberships m ON m.tenant_id=p.tenant_id AND m.subject=p.subject AND m.active=TRUE WHERE p.tenant_id=$1 AND p.provider=$2 AND p.external_id=$3`, installation.TenantID, event.Provider, event.ActorExternalID).Scan(&role, &actorSubject)
+	err = tx.QueryRow(ctx, `SELECT m.role,m.subject FROM installation_actors p JOIN memberships m ON m.tenant_id=p.tenant_id AND m.subject=p.subject AND m.active=TRUE WHERE p.tenant_id=$1 AND p.provider=$2 AND p.external_id=$3 AND p.installation_id=$4`, installation.TenantID, event.Provider, event.ActorExternalID, installation.ID).Scan(&role, &actorSubject)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.AgentTaskCommandOutcome{}, ErrUnknownInstallation
 	}
@@ -2573,6 +2716,15 @@ func (s *PostgresStore) ProcessAgentTaskCommand(ctx context.Context, event domai
 			return domain.AgentTaskCommandOutcome{}, err
 		}
 		return domain.AgentTaskCommandOutcome{Reason: reason}, nil
+	}
+	if command == "help" {
+		if _, err = tx.Exec(ctx, "UPDATE agent_task_interactions SET result='accepted' WHERE id=$1", interactionID); err != nil {
+			return domain.AgentTaskCommandOutcome{}, err
+		}
+		if err = queueAgentTaskInteractionResponse(ctx, tx, installation, event, interactionID, "Issue commands with @openreview: implement, status, approve <plan-sha256>, cancel, analyze <plan>, answer <question> <text>, followup <session> <text>, takeover <task> <revision>. Repository policy, membership and approval rules apply.", domain.InteractionReactionEyes, nil); err != nil {
+			return domain.AgentTaskCommandOutcome{}, err
+		}
+		return domain.AgentTaskCommandOutcome{Accepted: true, Reason: "help"}, tx.Commit(ctx)
 	}
 	if command == "invalid" {
 		return reject("invalid command; use `@openreview implement`, `@openreview status`, `@openreview approve <full-plan-sha256>`, or `@openreview cancel` for the exact current Issue revision")
@@ -2606,7 +2758,7 @@ func (s *PostgresStore) ProcessAgentTaskCommand(ctx context.Context, event domai
 			return domain.AgentTaskCommandOutcome{}, e
 		}
 		var duplicate bool
-		e = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM agent_task_interactions WHERE tenant_id=$1 AND provider=$2 AND repository=$3 AND issue_number=$4 AND comment_external_id=$5 AND result='accepted' AND command IN ('answer','followup','takeover','analyze'))`, installation.TenantID, event.Provider, event.Repository, event.IssueNumber, event.CommentExternalID).Scan(&duplicate)
+		e = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM agent_task_interactions WHERE tenant_id=$1 AND provider=$2 AND repository=$3 AND issue_number=$4 AND comment_external_id=$5 AND instance_api=$6 AND result='accepted' AND command IN ('answer','followup','takeover','analyze'))`, installation.TenantID, event.Provider, event.Repository, event.IssueNumber, event.CommentExternalID, event.APIBaseURL).Scan(&duplicate)
 		if e != nil {
 			return domain.AgentTaskCommandOutcome{}, e
 		}
@@ -3575,6 +3727,29 @@ func (s *PostgresStore) SaveAgentTaskPolicy(ctx context.Context, actor, tenantSl
 		return domain.AgentTaskPolicy{}, err
 	}
 	result.Workflow = workflow
+	if input.Mode == "disabled" {
+		rows, e := tx.Query(ctx, `SELECT `+agentTaskColumns+` FROM agent_tasks WHERE tenant_id=$1 AND provider=$2 AND api_base_url=$3 AND repository=$4 AND state IN ('received','awaiting_approval','execution_queued','executing','needs_attention') ORDER BY id FOR UPDATE`, tenantID, input.Provider, input.APIBaseURL, input.Repository)
+		if e != nil {
+			return domain.AgentTaskPolicy{}, e
+		}
+		var tasks []domain.AgentTask
+		for rows.Next() {
+			t, e := scanAgentTask(rows)
+			if e != nil {
+				rows.Close()
+				return domain.AgentTaskPolicy{}, e
+			}
+			tasks = append(tasks, t)
+		}
+		if e := rows.Err(); e != nil {
+			return domain.AgentTaskPolicy{}, e
+		}
+		for _, t := range tasks {
+			if _, e := cancelAgentTaskTx(ctx, tx, t, actor, "Repository execution disabled"); e != nil {
+				return domain.AgentTaskPolicy{}, e
+			}
+		}
+	}
 	if _, err = tx.Exec(ctx, `INSERT INTO audit_events(tenant_id,actor_subject,action,target,metadata) VALUES($1,$2,'agent_task.policy_saved',$3,jsonb_build_object('provider',$4::text,'api_base_url',$5::text,'repository',$6::text,'mode',$7::text,'max_attempts',$8::int,'max_execution_seconds',$9::int,'max_feedback_cycles',$10::int,'executor_profile',$11::text,'decision_backend',$12::text,'auto_admission_enabled',$13::boolean,'auto_admission_label',$14::text,'revision',$15::int,'workflow',$16::jsonb))`, tenantID, actor, result.ID.String(), result.Provider, result.APIBaseURL, result.Repository, result.Mode, result.MaxAttempts, result.MaxExecutionSeconds, result.MaxFeedbackCycles, result.ExecutorProfile, result.DecisionBackend, result.AutoAdmissionEnabled, result.AutoAdmissionLabel, result.Revision, workflowJSON); err != nil {
 		return domain.AgentTaskPolicy{}, err
 	}

@@ -64,6 +64,9 @@ func New(cfg config.Config, oauthStore ...OAuthCredentialStore) (*ProviderResolv
 }
 
 func (r *ProviderResolver) Resolve(ctx context.Context, job domain.ReviewJob) (string, error) {
+	if strings.HasPrefix(job.CredentialRef, "bot:") {
+		return r.managedToken(ctx, job)
+	}
 	switch job.Provider {
 	case domain.ProviderGitHub:
 		if job.CredentialRef == "github-app" {

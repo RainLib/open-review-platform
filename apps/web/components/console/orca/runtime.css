@@ -1,0 +1,144 @@
+.oq-runtime small {
+  display: block;
+  color: var(--sub);
+}
+.oq-runtime a {
+  color: var(--link);
+}
+.oq-runtime :is(label, a) {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.oq-runtime input:not([type="checkbox"]) {
+  background: var(--paper);
+  border: 1px solid var(--line);
+  color: var(--ink);
+  border-radius: 9px;
+  padding: 9px 12px;
+  width: 100%;
+}
+.oq-runtime .or-actions input[type="number"] {
+  width: 84px;
+}
+.oq-runtime input[type="checkbox"] {
+  accent-color: var(--link);
+}
+.or-tabs,
+.or-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.or-tabs a {
+  padding: 9px 14px;
+  border-radius: 10px;
+  color: var(--sub);
+}
+.or-tabs a[aria-current] {
+  background: var(--sel);
+  color: var(--link);
+  font-weight: 600;
+}
+.or-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(148px, 100%), 1fr));
+  gap: 12px;
+}
+.or-stats > div,
+.or-item {
+  border-radius: 14px;
+  padding: 18px;
+  background: var(--paper);
+  border: 1px solid var(--line);
+}
+.or-stats strong {
+  font-size: 24px;
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  margin-top: 6px;
+}
+.or-stats strong small {
+  font-weight: 400;
+  font-size: 15px;
+}
+.or-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 320px;
+  gap: 18px;
+  align-items: start;
+}
+.or-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  border-top: 1px solid var(--line);
+  padding: 16px 0 4px;
+}
+.or-row b {
+  display: block;
+  margin-block: 5px;
+}
+.or-stages {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(235px, 100%), 1fr));
+  background: var(--wash);
+  border-radius: 15px;
+  gap: 16px;
+  padding: 16px;
+}
+.or-item {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+  margin-top: 10px;
+}
+.or-item strong {
+  font-size: 13px;
+  color: var(--link);
+}
+.or-overlay {
+  position: fixed;
+  inset: 0;
+  background: #15142c66;
+  display: grid;
+  place-items: center;
+  z-index: 200;
+  padding: 18px;
+}
+.or-overlay form {
+  width: min(440px, 100%);
+  box-shadow: var(--float);
+}
+@media (max-width: 820px) {
+  .or-split {
+    grid-template-columns: 1fr;
+  }
+  .or-tabs {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+  }
+  .or-tabs a {
+    padding: 8px;
+  }
+  .or-stats {
+    gap: 8px;
+  }
+  .or-stats > div {
+    padding: 12px;
+  }
+}
+
+.oq-runtime .or-actions .oq-btn.primary {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+.oq-runtime .oq-stack small {
+  overflow-wrap: anywhere;
+}

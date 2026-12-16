@@ -32,11 +32,21 @@ func main() {
 
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: openreview-orca check|register|nodes|metrics|drain|pause|resume|serve|verifier|intake|plan|follow|start|status|recover|import|snapshot-dependency [options]")
+		return fmt.Errorf("usage: openreview-orca personal|collect|receive|restore|fleet|check|register|nodes|metrics|drain|pause|resume|serve|verifier|intake|plan|follow|start|status|recover|import|snapshot-dependency [options]")
 	}
 	action := args[0]
 	switch action {
-	case "serve", "check", "verifier", "pause", "resume", "fleet", "nodes", "drain", "metrics", "register":
+	case "personal":
+		p, err := loadPersonalProfile()
+		if err != nil {
+			return err
+		}
+		result, err := personal(ctx, p, args[1:])
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(result)
+	case "collect", "receive", "restore", "serve", "check", "verifier", "pause", "resume", "fleet", "nodes", "drain", "metrics", "register":
 		return runDelivery(ctx, args)
 	case "recover", "status":
 		for _, arg := range args {

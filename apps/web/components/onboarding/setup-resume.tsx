@@ -1,6 +1,8 @@
 "use client";
 
 import Link from "next/link";
+import { useCopy, Tag, Notice as SetupMessage } from "@/components/console/orca/shared";
+import "@/components/console/orca/orca.css";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import {
@@ -208,6 +210,7 @@ export function SetupResume({
   workspace: string;
 }) {
   const router = useRouter();
+  const tr = useCopy();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string>();
   const [severity, setSeverity] = useState<Severity>(
@@ -264,8 +267,6 @@ export function SetupResume({
     (generalConfigSource !== "live" || !generalConfig);
   const reviewScopeInventoryUnavailable = displayStep === "review_scope" &&
     (repositoryData?.source !== "live" || !repositoryData.repositories.length);
-  const setupReturnTo = `/setup?tenant=${encodeURIComponent(workspace)}&next=${encodeURIComponent(next)}`;
-  const repositorySelectionHref = `/${encodeURIComponent(workspace)}/connect?tab=repositories${connection ? `&installation_id=${encodeURIComponent(connection.id)}` : ""}&return_to=${encodeURIComponent(setupReturnTo)}`;
 
   async function continueSetup() {
     if (!detail || pending) return;
@@ -313,6 +314,47 @@ export function SetupResume({
     } finally {
       setPending(false);
     }
+  }
+
+  if (repositoryStage && connection) {
+    const labels = [
+      tr("选择代码平台", "Select provider"), tr("连接应用", "Install app"),
+      tr("选择仓库", "Choose repositories"), tr("确定审查范围", "Review scope"),
+      tr("设置团队学习", "Team learning"), tr("设置严重级别", "Severity"),
+      tr("同步规则", "Sync rules"), tr("确认并启用", "Confirm and enable"),
+    ];
+    return <LuminousPublicFrame><div className="oq oq-setup">
+      <header className="oq-top">
+        <strong>{workspace}</strong><Tag tone="gold">{tr("待初始化", "Setup required")}</Tag>
+        <Link href="/workspaces">{tr("切换工作区", "Workspaces")}</Link><PublicThemeToggle />
+      </header>
+      <main>
+        <div className="oq-head"><div><h1>{tr("接入你的工作区","Set up your workspace")}</h1>
+          <p>{tr("已恢复到第 3 步。完成必要设置后，成员就能进入工作台。","Resumed at step 3. Complete setup to unlock the workspace.")}</p></div>
+        </div>
+        <div className="oq-grid oq-workspace">
+          <aside className="oq-panel oq-stack"><div className="oq-between"><h3>{tr("设置进度","Progress")}</h3><code>2 / 8</code></div>
+            <progress max={8} value={2}/>
+            <ol>{labels.map((label, i) => <li className="oq-tile" key={label} aria-current={i===2?"step":undefined}>
+              {i<2?<Check className="text-[var(--ls-success-text)]"/>:<b>{i+1}</b>}<span>{label}</span>
+            </li>)}</ol>
+          </aside>
+          <section className="oq-panel oq-sheet">
+            <div className="oq-between"><h2>{labels[2]}</h2><Tag>{connection.provider} · {connection.verification_state}</Tag></div>
+            <details><summary className="cursor-pointer text-sm">{tr("查看当前授权范围","Current scope")}</summary><RecordedCoverage connection={connection} workspace={workspace}/></details>
+            {repositoryData?.source==="live" ? <InstallationRepositoryScopeEditor
+              active={connection.verification_state==="verified"} currentScope={connection.repository_scope}
+              installationID={connection.id} key={connection.id+":"+connection.repository_scope}
+              org={workspace} onScopeDirtyChange={setRepositoryScopeDirty} repositories={repositoryData.repositories}
+            /> : <SetupMessage>{tr("暂时无法读取已同步的仓库。","Repository inventory unavailable.")}</SetupMessage>}
+            {repositoryScopeDirty && <SetupMessage>{tr("请先保存范围并等待平台重新验证。","Save the new scope and wait for verification.")}</SetupMessage>}
+            <div className="oq-actions"><Link href="/workspaces" className="oq-btn">{tr("返回工作区","Workspaces")}</Link>
+              <button className="oq-btn primary" disabled={pending||reviewScopeInventoryUnavailable||repositoryScopeDirty} onClick={continueSetup}>{tr("继续设置","Continue")}<ArrowRight/></button>
+            </div>
+          </section>
+        </div>
+      </main>
+    </div></LuminousPublicFrame>;
   }
 
   return (
@@ -416,31 +458,9 @@ export function SetupResume({
                   <p className="mt-2 text-sm leading-6 text-[var(--ls-text-secondary)]">
                     {detail.description}
                   </p>
-                  {repositoryStage && connection ? (
-                    <RecordedCoverage connection={connection} workspace={workspace} />
-                  ) : null}
                 </div>
               </div>
 
-              {repositoryStage && connection ? (
-                <div className="mt-7 overflow-hidden rounded-[18px] border border-[var(--ls-line)]">
-                  {repositoryData?.source === "live" ? (
-                    <InstallationRepositoryScopeEditor
-                      active={connection.verification_state === "verified"}
-                      currentScope={connection.repository_scope}
-                      installationID={connection.id}
-                      key={`${connection.id}:${connection.repository_scope}`}
-                      org={workspace}
-                      onScopeDirtyChange={setRepositoryScopeDirty}
-                      repositories={repositoryData.repositories}
-                    />
-                  ) : (
-                    <p className="bg-[var(--ls-surface-muted)] p-4 text-xs leading-5 text-[var(--ls-text-secondary)]">
-                      {repositoryData?.detail ?? "The verified repository inventory is not available yet. Refresh after the provider worker synchronizes it; no repository list is being guessed."}
-                    </p>
-                  )}
-                </div>
-              ) : null}
 
               {displayStep === "review_scope" && !repositoryStage ? (
                 <fieldset className="mt-7 grid gap-3 border-t border-[var(--ls-line)] pt-6">
@@ -510,14 +530,6 @@ export function SetupResume({
                 </div>
               ) : null}
 
-              {repositoryStage && connection ? (
-                <Link
-                  className="luminous-focus mt-4 inline-flex min-h-10 items-center gap-2 rounded-xl px-2 text-xs font-medium text-[var(--ls-accent)] hover:text-[var(--ls-accent-hover)]"
-                  href={repositorySelectionHref}
-                >
-                  Open full connection settings <ArrowRight className="size-4" />
-                </Link>
-              ) : null}
 
               <button
                 className={cn(

@@ -35,6 +35,7 @@ import {
 import type { AccessibleWorkspace } from "@/lib/control-api";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
+import { OrcaShell } from "./orca/shell";
 import { uiLanguageCookie, type UiLanguage } from "@/lib/ui-language";
 import { useUiLanguage, useUiText } from "@/components/console/ui-language-context";
 
@@ -169,6 +170,17 @@ export function LuminousConsoleShell({
 
   const ThemeIcon = theme === "light" ? Sun : theme === "dark" ? Moon : Monitor;
   const themeName = language === "zh-CN" ? { system: "跟随系统", light: "浅色", dark: "深色" }[theme] : { system: "System", light: "Light", dark: "Dark" }[theme];
+  if (pathname === `/${org}/agent-work`) {
+    return <div className={cn("luminous-console", `luminous-theme-${theme}`)}>
+      <OrcaShell org={org} title={title} role={visibleWorkspaces.find(w => w.slug === org)?.role}
+        cycleTheme={cycleTheme} theme={theme} search={openCommandPalette} changeLanguage={changeLanguage} modal={commandOpen}>
+        {preview && <PreviewModeNotice org={org} />}
+        {children}
+      </OrcaShell>
+      {commandOpen && <CommandPalette items={visibleCommandItems} language={language} onClose={closeCommandPalette}
+        onQueryChange={setCommandQuery} query={commandQuery} workspaces={visibleWorkspaces} />}
+    </div>;
+  }
   const accountLabel = language === "zh-CN" ? "账户选项" : "Account options";
 
   return (

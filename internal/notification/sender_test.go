@@ -126,3 +126,38 @@ func TestSenderDoesNotLeakCredentialURLOnTransportFailure(t *testing.T) {
 		t.Fatalf("transport error leaked credential URL: %v", err)
 	}
 }
+
+func TestDutyRobotsReceiveActionAndLinkOnly(t *testing.T) {
+	for _, provider := range []domain.NotificationProvider{domain.NotificationDingTalk, domain.NotificationFeishu, domain.NotificationSlack, domain.NotificationWebhook} {
+		t.Run(string(provider), func(t *testing.T) {
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, _ := io.ReadAll(r.Body)
+				text := string(raw)
+				if !strings.Contains(text, "/demo/agent-work?task=test") || !strings.Contains(text, "coordinator") || !strings.Contains(text, "team/repo") || strings.Contains(text, "private-title") || strings.Contains(text, "run_id") {
+					t.Error("incorrect duty payload", text)
+				}
+				if provider == domain.NotificationWebhook {
+					if !strings.Contains(text, "agent.task.escalated") || r.Header.Get("X-Open-Review-Signature-256") == "" {
+						t.Error("missing signed duty")
+					}
+				} else if !strings.Contains(text, "待办已升级") {
+					t.Error(text)
+				}
+				switch provider {
+				case domain.NotificationDingTalk:
+					_, _ = w.Write([]byte(`{"errcode":0}`))
+				case domain.NotificationFeishu:
+					_, _ = w.Write([]byte(`{"code":0}`))
+				default:
+					_, _ = w.Write([]byte("ok"))
+				}
+			}))
+			defer server.Close()
+			sender := Sender{Client: server.Client(), Resolver: fixedResolver{Credential{WebhookURL: server.URL, SigningSecret: "fixture"}}}
+			_, err := sender.Send(t.Context(), domain.NotificationDelivery{Destination: domain.NotificationDestination{Provider: provider}, Event: domain.NotificationEvent{Repository: "private-title", Duty: &domain.DutyNotice{Repository: "team/repo", Action: "approve", Kind: "escalated", Type: "agent.task.escalated", Supervisor: "coordinator", URL: "https://console.invalid/demo/agent-work?task=test"}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

@@ -32,6 +32,13 @@ type packet struct {
 	}
 }
 
+// A stalled consumer must not close the shared transport or lose the
+// completion event of another thread. Overflow invalidates this turn only.
+type threadStream struct {
+	events   chan packet
+	overflow chan struct{}
+}
+
 type Pool struct {
 	broker  *broker
 	cmd     *exec.Cmd
@@ -40,7 +47,7 @@ type Pool struct {
 	writes  sync.Mutex
 	mu      sync.Mutex
 	replies map[string]chan packet
-	threads map[string]chan packet
+	threads map[string]*threadStream
 	done    chan struct{}
 }
 
@@ -84,7 +91,7 @@ func StartPatch(m Model, host string, launch func(string, []string) *exec.Cmd) (
 
 func startWithBroker(b *broker, home, binary string, cmd *exec.Cmd) (*Pool, error) {
 	var err error
-	p := &Pool{broker: b, home: home, done: make(chan struct{}), threads: map[string]chan packet{}, replies: map[string]chan packet{}}
+	p := &Pool{broker: b, home: home, done: make(chan struct{}), threads: map[string]*threadStream{}, replies: map[string]chan packet{}}
 	if cmd != nil {
 		err = p.connect(cmd)
 	} else if b.patch {
@@ -189,17 +196,28 @@ func (p *Pool) read(out io.Reader) {
 		}
 		p.mu.Lock()
 		var ch chan packet
+		var stream *threadStream
 		if len(msg.ID) > 0 {
 			ch = p.replies[string(msg.ID)]
 		} else if msg.Method == "turn/completed" || msg.Method == "item/completed" && msg.Params.Item.Type == "agentMessage" {
-			ch = p.threads[msg.Params.ThreadID]
+			stream = p.threads[msg.Params.ThreadID]
+			if stream != nil {
+				ch = stream.events
+			}
 		}
 		p.mu.Unlock()
 		if ch != nil {
 			select {
 			case ch <- msg:
 			default:
-				return
+				// Duplicate replies are ignored. Only this reader signals overflow.
+				if stream != nil {
+					select {
+					case <-stream.overflow:
+					default:
+						close(stream.overflow)
+					}
+				}
 			}
 		}
 	}
@@ -221,13 +239,18 @@ func (p *Pool) call(ctx context.Context, method string, params any) (packet, err
 		return packet{}, err
 	}
 	timer := time.AfterFunc(15*time.Second, func() { _ = p.cmd.Process.Kill() })
-	defer timer.Stop()
-	if p.write(map[string]any{"id": id, "method": method, "params": params}) != nil {
+	writeErr := p.write(map[string]any{"id": id, "method": method, "params": params})
+	timer.Stop()
+	if writeErr != nil {
 		return packet{}, errOffline
 	}
 	select {
 	case <-p.done:
 		return packet{}, errOffline
+	case <-time.After(15 * time.Second):
+		// A missing RPC reply is local to its request. A blocked write, above,
+		// still requires replacing the shared transport.
+		return packet{}, fmt.Errorf("%s: %w", method, context.DeadlineExceeded)
 	case msg := <-ch:
 		if len(msg.Error) != 0 {
 			return packet{}, fmt.Errorf("%s refused", method)
@@ -272,7 +295,8 @@ func (p *Pool) Run(ctx context.Context, j domain.AnalysisJob, bind Bind) (string
 		p.mu.Unlock()
 		return "failed", ""
 	}
-	p.threads[thread] = events
+	stream := &threadStream{events: events, overflow: make(chan struct{})}
+	p.threads[thread] = stream
 	p.mu.Unlock()
 	defer func() {
 		_, _ = p.call(context.Background(), "thread/unsubscribe", map[string]string{"threadId": thread})
@@ -300,6 +324,12 @@ func (p *Pool) Run(ctx context.Context, j domain.AnalysisJob, bind Bind) (string
 	var deadline <-chan time.Time
 	for {
 		select {
+		case <-stream.overflow:
+			revoke()
+			if stop != nil {
+				_, _ = p.call(context.Background(), "turn/interrupt", map[string]string{"threadId": thread, "turnId": turn})
+			}
+			return "lost", ""
 		case <-stop:
 			revoke()
 			stop = nil
@@ -314,6 +344,11 @@ func (p *Pool) Run(ctx context.Context, j domain.AnalysisJob, bind Bind) (string
 				text = e.Params.Item.Text
 			}
 			if e.Method == "turn/completed" && e.Params.Turn.ID == turn {
+				select {
+				case <-stream.overflow:
+					return "lost", ""
+				default:
+				}
 				switch e.Params.Turn.Status {
 				case "interrupted":
 					return "interrupted", ""

@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { Check, LoaderCircle, Save, Search, TriangleAlert } from "lucide-react";
+import { useUiLanguage } from "./ui-language-context";
 import { useRouter } from "next/navigation";
 
 import type { ProviderRepository } from "@/lib/control-api";
@@ -25,6 +26,7 @@ export function InstallationRepositoryScopeEditor({
   onScopeDirtyChange?: (dirty: boolean) => void;
 }) {
   const router = useRouter();
+  const zh = useUiLanguage() === "zh-CN";
   const [scope, setScope] = useState(currentScope);
   const [query, setQuery] = useState("");
   const [searchResult, setSearchResult] = useState<{
@@ -142,12 +144,12 @@ export function InstallationRepositoryScopeEditor({
     <section className="border-b border-[var(--ls-line)] bg-[var(--ls-surface-muted)] p-5">
       <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-start">
         <div>
-          <p className="text-sm font-semibold text-[var(--ls-text)]">Review scope</p>
+          <p className="text-sm font-semibold text-[var(--ls-text)]">{zh?"仓库范围":"Review scope"}</p>
           <p className="mt-1 max-w-2xl text-xs leading-5 text-[var(--ls-text-secondary)]">
-            Select synchronized repositories within the current scope for a precise allowlist, or retain an approved self-managed <code className="font-mono">group/*</code> scope. Repositories outside this scope are not shown. Saving uses the displayed current scope as a compare-and-set boundary.
+            {zh?"仅展示已同步且在当前授权范围内的仓库。可选择精确仓库，或保留已批准的分组范围。":<>Select synchronized repositories within the current scope for a precise allowlist, or retain an approved self-managed <code className="font-mono">group/*</code> scope. Repositories outside this scope are not shown. Saving uses the displayed current scope as a compare-and-set boundary.</>}
           </p>
           <p className="mt-1 text-xs leading-5 text-[var(--ls-warning-text)]">
-            Saving a new scope pauses this installation&apos;s review admission until a fresh read-only provider verification succeeds.
+            {zh?"修改范围后将暂停审查准入，直到只读验证重新通过。":"Saving a new scope pauses this installation's review admission until a fresh read-only provider verification succeeds."}
           </p>
         </div>
         <button
@@ -157,7 +159,7 @@ export function InstallationRepositoryScopeEditor({
           type="button"
         >
           {pending ? <LoaderCircle className="size-3.5 animate-spin" /> : <Save className="size-3.5" />}
-          {pending ? "Saving…" : "Save scope"}
+          {zh?(pending?"保存中…":"保存范围"):pending ? "Saving…" : "Save scope"}
         </button>
       </div>
       {outsideSelection.length ? (
@@ -169,23 +171,23 @@ export function InstallationRepositoryScopeEditor({
       {hasBroadScope ? (
         <div className="mt-4 flex gap-2 rounded-[10px] border border-amber-500/25 bg-amber-500/[0.06] px-3 py-2.5 text-xs leading-5 text-[var(--ls-warning-text)]">
           <TriangleAlert className="mt-0.5 size-3.5 shrink-0" />
-          The current scope includes a wildcard. Checkbox changes require confirmation because replacing it with exact selections can exclude repositories that are not synchronized or displayed here.
+          {zh?"当前范围包含通配符。改用精确选择可能排除未同步或未显示的仓库，需要额外确认。":"The current scope includes a wildcard. Checkbox changes require confirmation because replacing it with exact selections can exclude repositories that are not synchronized or displayed here."}
         </div>
       ) : null}
       {pendingWildcardScope ? (
         <div className="mt-3 rounded-[10px] border border-amber-500/35 bg-amber-500/[0.08] p-3 text-xs leading-5 text-[var(--ls-warning-text)]" role="alert">
-          <p className="font-semibold">Replace wildcard review scope?</p>
+          <p className="font-semibold">{zh?"替换通配符范围？":"Replace wildcard review scope?"}</p>
           <p className="mt-1">This will keep only {repositoryScopeEntryCount(pendingWildcardScope)} exact repository entries. Repositories not shown here will be excluded from review.</p>
           <div className="mt-3 flex flex-wrap gap-2">
-            <button className="luminous-focus rounded-[8px] border border-amber-500/40 px-2.5 py-1.5 font-semibold" onClick={() => applyScope(pendingWildcardScope)} type="button">Replace wildcard</button>
-            <button className="luminous-focus rounded-[8px] px-2.5 py-1.5" onClick={() => setPendingWildcardScope(undefined)} type="button">Keep current scope</button>
+            <button className="luminous-focus rounded-[8px] border border-amber-500/40 px-2.5 py-1.5 font-semibold" onClick={() => applyScope(pendingWildcardScope)} type="button">{zh?"替换通配符":"Replace wildcard"}</button>
+            <button className="luminous-focus rounded-[8px] px-2.5 py-1.5" onClick={() => setPendingWildcardScope(undefined)} type="button">{zh?"保留当前范围":"Keep current scope"}</button>
           </div>
         </div>
       ) : null}
       {repositories.length >= 500 ? (
         <p className="mt-3 text-xs leading-5 text-[var(--ls-text-secondary)]">Showing the first 500 synchronized repositories in this scope. Search the server by repository name to find synchronized repositories beyond this page; other exact entries remain configured.</p>
       ) : null}
-      <p className="mt-3 text-xs leading-5 text-[var(--ls-text-tertiary)]">Search covers the worker-synchronized inventory within this scope. If the provider reports a partial inventory, enter an exact repository path in Advanced scope and reverify the connection.</p>
+      <p className="mt-3 text-xs leading-5 text-[var(--ls-text-tertiary)]">{zh?"如果列表不完整，请在高级范围中输入精确路径并重新验证。":"Search covers the worker-synchronized inventory within this scope. If the provider reports a partial inventory, enter an exact repository path in Advanced scope and reverify the connection."}</p>
       <label className="mt-4 flex h-10 items-center gap-2 rounded-[10px] border border-[var(--ls-line-strong)] bg-[var(--ls-surface)] px-3 text-[var(--ls-text-secondary)]">
         <Search aria-hidden="true" className="size-4 shrink-0" />
         <span className="sr-only">Search synchronized repositories</span>
@@ -193,7 +195,7 @@ export function InstallationRepositoryScopeEditor({
           className="h-full min-w-0 flex-1 bg-transparent text-sm text-[var(--ls-text)] outline-none placeholder:text-[var(--ls-text-tertiary)]"
           maxLength={120}
           onChange={(event) => setQuery(event.target.value)}
-          placeholder="Search synchronized repositories by name"
+          placeholder={zh?"搜索已同步仓库":"Search synchronized repositories by name"}
           type="search"
           value={query}
         />
@@ -205,7 +207,7 @@ export function InstallationRepositoryScopeEditor({
           onClick={() => replaceWithSelection(new Set([...selected, ...matchingRepositories.map((repository) => repository.external_id)]))}
           type="button"
         >
-          Select all matches
+          {zh?"全选匹配项":"Select all matches"}
         </button>
         <button
           className="luminous-focus rounded-[8px] px-2.5 py-1.5 text-xs font-medium text-[var(--ls-text-secondary)] hover:bg-[var(--ls-surface)] disabled:opacity-45"
@@ -213,9 +215,9 @@ export function InstallationRepositoryScopeEditor({
           onClick={() => replaceWithSelection(new Set([...selected].filter((id) => !matchingRepositories.some((repository) => repository.external_id === id))))}
           type="button"
         >
-          Clear matches
+          {zh?"清除选择":"Clear matches"}
         </button>
-        <span className="text-xs text-[var(--ls-text-tertiary)]">{matchingRepositories.length} shown · {selectedRepositories.length} selected{outsideSelection.length ? ` · ${outsideSelection.length} exact entries preserved` : ""}</span>
+        <span className="text-xs text-[var(--ls-text-tertiary)]">{matchingRepositories.length} {zh?"个仓库":"shown"} · {selectedRepositories.length} {zh?"已选":"selected"}{outsideSelection.length ? ` · ${outsideSelection.length} exact entries preserved` : ""}</span>
       </div>
       {searchTerm.length === 1 ? <p className="mt-3 text-xs text-[var(--ls-text-tertiary)]">Enter at least 2 characters to search the synchronized inventory.</p> : null}
       {searchTerm.length >= 2 && !currentSearch ? <p className="mt-3 text-xs text-[var(--ls-text-tertiary)]">Searching synchronized repositories…</p> : null}
@@ -253,7 +255,7 @@ export function InstallationRepositoryScopeEditor({
         <p className="mt-3 text-xs leading-5 text-[var(--ls-text-tertiary)]">No synchronized repositories match this search or the current review scope.</p>
       ) : null}
       <label className="mt-4 block">
-        <span className="mb-1.5 block text-xs font-medium text-[var(--ls-text-secondary)]">Advanced scope</span>
+        <span className="mb-1.5 block text-xs font-medium text-[var(--ls-text-secondary)]">{zh?"高级范围":"Advanced scope"}</span>
         <input
           className="luminous-focus h-10 w-full rounded-[10px] border border-[var(--ls-line-strong)] bg-[var(--ls-surface)] px-3 font-mono text-xs text-[var(--ls-text)]"
           disabled={!active}
@@ -264,7 +266,7 @@ export function InstallationRepositoryScopeEditor({
           }}
           value={scope}
         />
-        <span className="mt-1.5 block text-[11px] leading-4 text-[var(--ls-text-tertiary)]">{scopeEntryCount} / {MAX_REPOSITORY_SCOPE_ENTRIES} entries. Use comma-separated <code className="font-mono">owner/repository</code> entries or an approved <code className="font-mono">group/*</code> prefix. Final validation occurs in the control plane.</span>
+        <span className="mt-1.5 block text-[11px] leading-4 text-[var(--ls-text-tertiary)]">{scopeEntryCount} / {MAX_REPOSITORY_SCOPE_ENTRIES} {zh?"项。使用逗号分隔的 owner/repository 或已批准的 group/*，由控制面进行最终校验。":<>entries. Use comma-separated <code className="font-mono">owner/repository</code> entries or an approved <code className="font-mono">group/*</code> prefix. Final validation occurs in the control plane.</>}</span>
       </label>
       {message ? <p className="mt-3 text-xs leading-5 text-[var(--ls-danger-text)]">{message}</p> : null}
     </section>

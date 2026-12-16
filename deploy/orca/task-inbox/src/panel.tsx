@@ -1,10 +1,40 @@
 import { atom, Badge, Button, Card, Collapsible, Heading, Input, Link, plugin, read, Row, Separator, set, Stack, Text, type PanelContext } from 'orca'
-import type { CloudView, Inbox, InboxOptions, Lookup, OpenResult, PersonalSource, SessionResult, WorktreeChoice } from './protocol'
+import type { PersonalQueue, CloudView, Inbox, InboxOptions, Lookup, OpenResult, PersonalSource, SessionResult, WorktreeChoice } from './protocol'
 
 const github = atom('github-host', 'github.com', { persist: 'plugin' })
 const gitlab = atom('gitlab-host', 'gitlab.com', { persist: 'plugin' })
 const environment = atom('orca-environment', 'local', { persist: 'plugin' })
 const inbox = atom<{ data: Inbox; settings: string } | null>(null)
+const personal = atom<PersonalQueue | 'loading' | 'offline' | null>(null)
+const pageOffset = atom(0)
+let personalGeneration = 0
+async function loadPersonal(offset: number) {
+  const generation = ++personalGeneration
+  set(personal, 'loading')
+  try {
+    const data = await plugin.request('inbox.personal', { offset }, { timeoutMs: 12000 })
+    if (generation === personalGeneration) { set(personal, data); set(pageOffset, offset) }
+  } catch {
+    if (generation === personalGeneration) set(personal, 'offline')
+  }
+}
+function Personal() {
+  const q = read(personal)
+  const offset = read(pageOffset)
+  return <Stack gap="xs">
+    <Button disabled={q === 'loading'} onPress={() => loadPersonal(0)}>{q === 'loading' ? '正在同步' : '同步平台待办'}</Button>
+    {q === 'offline' ? <Text>请确认已安装 openreview-orca 并配置个人登录。终端可运行 openreview-orca personal list 检查。</Text> : null}
+    {q && typeof q === 'object' ? <Stack gap="xs">
+      <Text>{'平台身份 · ' + q.subject}</Text>
+      <Text muted>在个人终端执行下列命令。确认可接手后再绑定分支，回传提交不代表已通过验收。</Text>
+      {!q.tasks.length ? <Text>本页暂无平台待办</Text> : null}
+      {q.tasks.map(t => <Card key={t.id}><Stack gap="xs"><Text>{t.label + ' · ' + t.state}</Text><Text>{t.command}</Text></Stack></Card>)}
+      {offset ? <Button onPress={() => loadPersonal(offset - 50)}>上一页</Button> : null}
+      {q.tasks.length === 50 ? <Button onPress={() => loadPersonal(offset + 50)}>下一页</Button> : null}
+      <Button onPress={() => { personalGeneration++; set(personal, null) }}>清除平台视图</Button>
+    </Stack> : null}
+  </Stack>
+}
 const loading = atom(false)
 const error = atom(false)
 const expired = atom(false)
@@ -241,6 +271,8 @@ export default function Panel() {
       <Heading>我的任务</Heading>
       <Button onPress={refresh} disabled={read(loading)}>{read(loading) ? '刷新中' : '刷新'}</Button>
     </Row>
+    {Personal()}
+    <Separator />
     <Text muted size="xs">显示本机个人账号最近获派的开放 Issue，每个来源最多 30 项。</Text>
     <Text>{'工作树环境 · ' + (data?.environment || read(environment).trim() || 'local')}</Text>
     {read(error) ? <Text>读取失败，请重新刷新。</Text> : null}

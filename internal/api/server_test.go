@@ -78,6 +78,8 @@ type recordingStore struct {
 	agentTaskInput                      domain.AgentTaskInput
 	agentTaskErr                        error
 	agentTaskListPage                   domain.AgentTaskPage
+	agentTaskQueue                      string
+	agentTaskActor                      string
 	agentTaskListBefore                 uuid.UUID
 	agentTaskListErr                    error
 	agentTaskFromAnalysisID             uuid.UUID
@@ -1736,6 +1738,17 @@ func TestAgentTaskListRequiresAValidTenantScopedCursor(t *testing.T) {
 	if response.Code != http.StatusOK || backend.agentTaskListBefore != cursor || !strings.Contains(response.Body.String(), `"next_cursor":"`+cursor.String()+`"`) {
 		t.Fatalf("valid cursor status=%d body=%s before=%s", response.Code, response.Body.String(), backend.agentTaskListBefore)
 	}
+	for _, q := range []string{"mine", "unassigned", "escalated", "other", "mine&waiting=human"} {
+		response = httptest.NewRecorder()
+		mux.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/v1/tenants/acme/agent-tasks?waiting="+q+"&actor=someone-else&cursor="+cursor.String(), nil))
+		if q == "mine" || q == "unassigned" || q == "escalated" {
+			if response.Code != 200 || backend.agentTaskActor != "operator" || backend.agentTaskQueue != q || backend.agentTaskListBefore != cursor {
+				t.Fatalf("wrong authenticated queue %s %d", q, response.Code)
+			}
+		} else if response.Code != 400 {
+			t.Fatalf("invalid queue accepted %s", q)
+		}
+	}
 	backend.agentTaskListErr = store.ErrNotFound
 	response = httptest.NewRecorder()
 	mux.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/v1/tenants/acme/agent-tasks?cursor="+cursor.String(), nil))
@@ -2429,6 +2442,11 @@ func (s *recordingStore) CreateAgentTaskFromProviderIssue(_ context.Context, _ s
 		s.agentTask = domain.AgentTask{ID: uuid.New(), State: "received", Revision: 1}
 	}
 	return s.agentTask, nil
+}
+
+func (s *recordingStore) ListAgentTasksAssigned(ctx context.Context, actor, slug string, limit int, before uuid.UUID, waiting string) (domain.AgentTaskPage, error) {
+	s.agentTaskActor, s.agentTaskQueue = actor, waiting
+	return s.ListAgentTasks(ctx, actor, slug, limit, before)
 }
 
 func (s *recordingStore) ListAgentTasks(_ context.Context, _ string, _ string, _ int, before uuid.UUID) (domain.AgentTaskPage, error) {
@@ -4282,5 +4300,41 @@ func TestGitLabIssueQuestionReplyRoutesToAgentTask(t *testing.T) {
 	}
 	if recording.interactionCalled {
 		t.Fatal("GitLab Issue reply must not start a merge-request review")
+	}
+}
+
+type assignmentHistoryStore struct {
+	*recordingStore
+	task uuid.UUID
+}
+
+func (s *assignmentHistoryStore) ListAssignments(_ context.Context, actor, slug string, task uuid.UUID, before int64) (domain.AssignmentPage, error) {
+	if actor != "operator" || slug != "acme" || task != s.task {
+		return domain.AssignmentPage{}, store.ErrForbidden
+	}
+	if before != 9007199254740994 {
+		return domain.AssignmentPage{}, store.ErrNotFound
+	}
+	return domain.AssignmentPage{Events: []domain.AssignmentEvent{{Seq: before - 1, Kind: "escalated"}}}, nil
+}
+
+func TestAssignmentHistoryScopeAndCursor(t *testing.T) {
+	backend := &assignmentHistoryStore{&recordingStore{}, uuid.New()}
+	mux := http.NewServeMux()
+	New(backend, fixedAuthenticator{}, "secret", "gitlab-secret").Register(mux)
+	path := "/v1/tenants/acme/agent-tasks/" + backend.task.String() + "/assignments"
+	for url, expected := range map[string]int{
+		path + "?actor=someone-else&before=9007199254740994": 200,
+		path + "?before=1&before=2":                          400,
+		path + "?before=0":                                   400,
+		path + "?before=bogus":                               400,
+		path + "?before=42":                                  404,
+		strings.Replace(path, "/acme/", "/other/", 1) + "?before=9007199254740994": 404,
+	} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, url, nil))
+		if rec.Code != expected || (expected == 200 && !strings.Contains(rec.Body.String(), `"seq":"9007199254740993"`)) {
+			t.Fatalf("GET %s status=%d body=%s", url, rec.Code, rec.Body.String())
+		}
 	}
 }

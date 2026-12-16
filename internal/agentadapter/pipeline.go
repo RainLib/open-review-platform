@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/RainLib/open-review-platform/internal/skillset"
 	"html"
 	"io"
 	"net/http"
@@ -76,6 +77,9 @@ type Pipeline struct {
 }
 
 func (pipeline Pipeline) Execute(ctx context.Context, jobID string, submission Submission) (ExecutionResult, error) {
+	if submission.RequiredNode != "" && pipeline.OrcaDelivery == nil {
+		return ExecutionResult{}, &orcaDeliveryFailure{cause: fmt.Errorf("pinned retry requires Orca fleet")}
+	}
 	if err := pipeline.valid(); err != nil {
 		return ExecutionResult{}, err
 	}
@@ -91,6 +95,9 @@ func (pipeline Pipeline) Execute(ctx context.Context, jobID string, submission S
 	}
 	if !submission.Limits.Workflow.Valid() || (submission.Task.Campaign != nil && (!submission.Limits.Workflow.Enabled || !submission.Limits.Workflow.RequireCriterionEvidence)) {
 		return ExecutionResult{}, fmt.Errorf("invalid frozen workflow policy")
+	}
+	if criteria, gated := skillset.DeliveryCriteria(submission.Skills.Refs(), submission.Plan.AcceptanceCriteria); gated && (len(criteria) > 20 || verificationProfile == nil || !verificationProfile.CriterionReportRequired) {
+		return ExecutionResult{}, fmt.Errorf("required skill checks need an independent criterion report within 20 criteria")
 	}
 	pipeline.sharedVerification = pipeline.sharedTask(submission)
 	if pipeline.OrcaDelivery != nil {
@@ -696,7 +703,7 @@ func (pipeline Pipeline) runAgent(ctx context.Context, workspace string, submiss
 }
 
 func (pipeline Pipeline) runAgentWithIdentity(ctx context.Context, workspace string, submission Submission, identity *executorIdentity) (resultErr error) {
-	prompt := "You are editing an isolated repository checkout. Implement only the approved plan below. Do not read or reveal credentials, do not change files outside the allowed task scope, do not create a pull request, do not run network installs, and stop when the requested change is complete. Edit source files only: do not commit, create or switch branches, change Git configuration, or modify .git. The trusted adapter owns staging, commits, verification, and publication.\n\nApproved plan:\n" + submission.Plan.Summary + pipeline.repairFeedback
+	prompt := "You are editing an isolated repository checkout. Implement only the approved plan below. Do not read or reveal credentials, do not change files outside the allowed task scope, do not create a pull request, do not run network installs, and stop when the requested change is complete. Edit source files only: do not commit, create or switch branches, change Git configuration, or modify .git. The trusted adapter owns staging, commits, verification, and publication.\n\nApproved plan:\n" + submission.Plan.Summary + submission.Skills.Prompt() + pipeline.repairFeedback
 	for _, dependency := range pipeline.workspaceDependencies {
 		prompt += fmt.Sprintf("\nRead-only workspace dependency ../%s at %s. Do not modify or publish it.\n", dependency.Directory, dependency.CommitSHA)
 	}

@@ -65,6 +65,8 @@
 | [35-orca-execution-and-context.md](35-orca-execution-and-context.md) | 可选 Orca 执行试点、候选补丁回收及仓库上下文 / 接手方案 | 平台、运维、验收负责人 |
 | [38-orca-linux-pilot.md](38-orca-linux-pilot.md) | Docker 上的官方 Orca、项目配置、个人任务插件与原生 Review 验证 | 平台、开发、验收负责人 |
 | [41-employee-orca-workflow.md](41-employee-orca-workflow.md) | 从员工接单到 Orca 桌面接手、AI 交付和企业试用的开发及验收顺序 | 研发负责人、开发、运维 |
+| [43-orca-saas-management.md](43-orca-saas-management.md) | Orca 工作区管理的 Layerquill 源稿、任务与人工处理流程、移动端和离线原型 | 产品、设计、研发、运维 |
+| [44-review-rules-and-skills.md](44-review-rules-and-skills.md) | 按仓库配置 Review 规则、Skill 版本与执行阶段关联方案 | 管理员、研发、运维 |
 
 ## 4. 视觉设计稿
 

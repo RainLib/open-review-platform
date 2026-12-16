@@ -1,0 +1,24 @@
+# Overlay for the control plane and Runner only. Each isolated adapter
+# receives just its own AGENT_TASK_ADAPTER_SECRET and matching route.
+x-orca-env: &orca-env
+  AGENT_TASK_ADAPTER_SECRET: ""
+  AGENT_TASK_ORCA_ROUTES: /run/secrets/orca-routes.json
+  AGENT_TASK_ADAPTER_SECRET_API: ${AGENT_TASK_ADAPTER_SECRET_API:?set API route secret}
+  AGENT_TASK_ADAPTER_SECRET_WEB: ${AGENT_TASK_ADAPTER_SECRET_WEB:?set Web route secret}
+x-routes: &routes
+  type: bind
+  source: ${ORCA_ROUTE_CATALOG:?set absolute path to private route catalog}
+  target: /run/secrets/orca-routes.json
+  read_only: true
+  bind:
+    create_host_path: false
+services:
+  control-api:
+    environment:
+      <<: *orca-env
+    volumes: [*routes]
+  agent-task-runner:
+    environment:
+      <<: *orca-env
+      AGENT_TASK_ADAPTER_URL: ""
+    volumes: [*routes]

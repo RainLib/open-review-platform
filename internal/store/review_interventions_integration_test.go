@@ -104,7 +104,36 @@ func TestTerminalRunsCreateClaimResolveAndRetryInterventions(t *testing.T) {
 	if err != nil || len(secondItems) != 1 || secondItems[0].State != domain.ReviewInterventionOpen {
 		t.Fatalf("second intervention=%#v err=%v", secondItems, err)
 	}
-	resolved, err := postgres.ResolveReviewIntervention(ctx, "owner", tenantSlug, secondRunID, domain.ReviewInterventionResolutionInput{ExpectedRevision: secondItems[0].Revision, Reason: "Provider incident is tracked externally and requires no retry."})
+	// A blocked group has an independent duty even if no delivery task exists.
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec := func(sql string, args ...any) { _, e := postgres.pool.Exec(ctx, sql, args...); must(e) }
+	exec(`INSERT INTO policy_review_receipts(run_id,groups) VALUES($1,'[{"status":"blocked","skills":[]}]')`, secondRunID)
+	exec(`INSERT INTO agent_task_policies(tenant_id,provider,api_base_url,repository,updated_by,incident_notifications) VALUES($1,'github','https://api.github.com','RainLib/open-review-platform','owner',true)`, tenantID)
+	dest, e := postgres.CreateNotificationDestination(ctx, "owner", tenantSlug, domain.NotificationDestinationInput{Name: "review desk", Provider: "slack_dm", SecretRef: "env:REVIEW_FIXTURE", Enabled: true})
+	must(e)
+	must(postgres.ChangeNotificationIdentity(ctx, "owner", tenantSlug, dest.ID, domain.IdentityChange{Subject: "owner", Recipient: "U00000001", DestinationRevision: dest.Revision}))
+	_, e = postgres.CreateNotificationRoute(ctx, "owner", tenantSlug, domain.NotificationRouteInput{DestinationID: dest.ID, RepositoryGlob: "RainLib/*", BranchGlob: "*", MinSeverity: "low", EventTypes: []string{"agent.task.assigned", "agent.task.reminder", "agent.task.escalated"}, Enabled: true})
+	must(e)
+	for i, kind := range []string{"assigned", "reminder", "escalated"} {
+		exec("UPDATE review_run_interventions SET opened_at=now()-$2::int*interval '16 minutes' WHERE run_id=$1", secondRunID, i)
+		must(postgres.TickDuties(ctx))
+		must(postgres.TickDuties(ctx))
+		job, ok, e := postgres.claimResponse(ctx)
+		must(e)
+		if !ok || job.Event.Duty == nil || job.Event.Duty.TaskID != secondRunID || job.Recipient != "U00000001" || job.Event.Duty.Kind != kind {
+			t.Fatal("delivery", kind, ok, job)
+		}
+		must(postgres.FinishDuty(ctx, job.ID, job.Attempt, 200, true))
+		if _, again, e := postgres.claimResponse(ctx); e != nil || again {
+			t.Fatal("duplicate", e)
+		}
+	}
+	resolved, err := postgres.ResolveReviewIntervention(ctx, "owner", tenantSlug, secondRunID, domain.ReviewInterventionResolutionInput{ExpectedRevision: secondItems[0].Revision + 1, Reason: "Provider incident is tracked externally and requires no retry."})
 	if err != nil || resolved.State != domain.ReviewInterventionResolved || resolved.Resolution != "acknowledged" || resolved.Reason == "" {
 		t.Fatalf("manual intervention resolution=%#v err=%v", resolved, err)
 	}

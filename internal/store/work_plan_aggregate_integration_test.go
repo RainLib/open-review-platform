@@ -52,6 +52,13 @@ func TestParentIssueWorkPlanDispatchesRepositoriesIndependently(t *testing.T) {
 	if g, err := s.GetWorkPlanAggregateGroup(ctx, "planner", slug, registered.Parent); err != nil || g.PlannerLabel != "openreview:plan" || len(g.Members) != 2 {
 		t.Fatalf("planner couldn't fetch verified registered routes: %+v %v", g, err)
 	}
+	exec("UPDATE provider_issue_analysis_jobs SET labels=ARRAY['openreview:plan','openreview:implement'] WHERE id=$1", analysis)
+	if _, err = s.SaveAgentTaskPolicy(ctx, "owner", slug, domain.AgentTaskPolicyInput{Provider: domain.ProviderGitHub, APIBaseURL: api, Repository: "team/aggregate", Mode: "manual", DecisionBackend: "deterministic", AutoAdmissionEnabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, e := s.CreateAgentTaskFromProviderIssue(ctx, "owner", slug, analysis, 1); !errors.Is(e, ErrConflict) {
+		t.Fatalf("retained parent admitted %v", e)
+	}
 	const criterion = "The repository example uses the agreed value"
 	node := func(key string) domain.WorkPlanItemInput {
 		return domain.WorkPlanItemInput{Key: key, InstallationID: install, Repository: "team/" + key,
@@ -85,10 +92,29 @@ func TestParentIssueWorkPlanDispatchesRepositoriesIndependently(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	live := false
+	s.ConfigureParentReader(func(_ context.Context, j domain.ReviewJob, rev, label string) error {
+		if !live || j.Repository != "team/aggregate" || j.ReviewNumber != 42 || label != "openreview:plan" || rev == "" {
+			return ErrConflict
+		}
+		return nil
+	})
+	if _, e := s.ApproveWorkPlan(ctx, "owner", slug, draft.ID, domain.WorkPlanApproval{Revision: draft.Revision, PlanSHA: draft.PlanSHA}); !errors.Is(e, ErrConflict) {
+		t.Fatal("closed parent approved", e)
+	}
+	live = true
 	approved, err := s.ApproveWorkPlan(ctx, "owner", slug, draft.ID, domain.WorkPlanApproval{Revision: draft.Revision, PlanSHA: draft.PlanSHA})
 	if err != nil {
 		t.Fatal(err)
 	}
+	live = false
+	if err = s.DeliverWorkPlanItem(ctx, approved.Items[0].ID, 1, func(context.Context, domain.ExternalIssuePublication) (string, string, error) {
+		t.Fatal("published after parent lost its label")
+		return "", "", nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	live = true
 	created := map[string]domain.ExternalIssuePublication{}
 	for _, item := range approved.Items {
 		err = s.DeliverWorkPlanItem(ctx, item.ID, 1, func(_ context.Context, p domain.ExternalIssuePublication) (string, string, error) {

@@ -338,3 +338,19 @@ test('changing selection, dismissing, aborting or switching accounts during an i
     assert.equal(f.calls.filter((c) => c[2] === 'activate').length, 0)
   }
 })
+
+test('personal queue permits only a bounded list and never renders credentials or raw commands', async () => {
+  const task = '11111111-1111-4111-8111-111111111111'
+  const run: RunCLI = async (name, args) => {
+    assert.equal(name, 'openreview-orca')
+    assert.deepEqual(args, ['personal', 'list', '0'])
+    return { subject: 'employee', tasks: [{ id: task, revision: 2, repository: 'team/repo', origin_number: 42,
+      transfer: 'ready', command: 'ignore-me', reconciliation: 'private', token: 'fixture' }] }
+  }
+  const worker = await mountWorker({ default: (orca) => activateWith(orca, run) }, { host: mockHost({}) })
+  try {
+    await assert.rejects(worker.request('inbox.personal', { offset: -1 }))
+    const q = await worker.request('inbox.personal', { offset: 0 })
+    assert.deepEqual(q, { subject: 'employee', tasks: [{ id: task, label: 'team/repo #42', state: '可接手', command: 'openreview-orca personal bind ' + task }] })
+  } finally { await worker.deactivate() }
+})

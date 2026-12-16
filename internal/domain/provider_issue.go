@@ -3,6 +3,7 @@ package domain
 import (
 	"encoding/json"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,6 +17,9 @@ type ProviderIssueEvent struct {
 	SourceTime   time.Time
 	ScanClaimID  uuid.UUID `json:"-"`
 	RemovedLabel string
+	Assigned     bool
+	AssigneeIDs  []string
+	SenderID     string
 
 	Provider               Provider
 	APIBaseURL             string
@@ -33,6 +37,40 @@ type ProviderIssueEvent struct {
 	AddedLabel             string // The specific label in a GitHub issues.labeled delivery.
 	Payload                json.RawMessage
 	ReceivedAt             time.Time
+}
+
+// IssueAssigneeIDs distinguishes a missing snapshot from an explicit empty
+// list and never treats usernames, the reporter or the sender as assignees.
+func IssueAssigneeIDs(many []json.RawMessage, one *json.RawMessage, ids []int64) []string {
+	if many == nil && one == nil && ids == nil {
+		return nil
+	}
+	out := []string{}
+	if many == nil && one != nil {
+		many = []json.RawMessage{*one}
+	}
+	if many != nil {
+		for _, raw := range many {
+			var user struct {
+				ID   json.Number
+				Type string
+				Bot  bool
+			}
+			if json.Unmarshal(raw, &user) != nil || user.Bot || strings.EqualFold(user.Type, "Bot") {
+				continue
+			}
+			if n, e := strconv.ParseUint(user.ID.String(), 10, 64); e == nil && n > 0 {
+				out = append(out, strconv.FormatUint(n, 10))
+			}
+		}
+	} else {
+		for _, id := range ids {
+			if id > 0 {
+				out = append(out, strconv.FormatInt(id, 10))
+			}
+		}
+	}
+	return out
 }
 
 func (event ProviderIssueEvent) IsGitHubLabelAddition() bool {

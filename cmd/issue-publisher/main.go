@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/RainLib/open-review-platform/internal/agenttasksource"
 	"github.com/RainLib/open-review-platform/internal/config"
 	"github.com/RainLib/open-review-platform/internal/credentials"
 	"github.com/RainLib/open-review-platform/internal/domain"
@@ -44,6 +45,8 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+
+	database.ConfigureParentReader((agenttasksource.Resolver{Resolver: resolver, AllowGitLabHTTP: cfg.GitLab.AllowHTTP}).CheckPlannerParent)
 	consumer, err := messaging.OpenAMQPConsumer(cfg.Broker.URL, cfg.Broker.Exchange)
 	if err != nil {
 		log.Fatal(err)

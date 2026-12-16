@@ -14,10 +14,12 @@ import (
 	"time"
 
 	"github.com/RainLib/open-review-platform/internal/agentmerge"
+	"github.com/RainLib/open-review-platform/internal/botlink"
 	"github.com/RainLib/open-review-platform/internal/config"
 	"github.com/RainLib/open-review-platform/internal/credentials"
 	"github.com/RainLib/open-review-platform/internal/health"
 	"github.com/RainLib/open-review-platform/internal/store"
+	"github.com/google/uuid"
 )
 
 func main() {
@@ -41,16 +43,20 @@ func main() {
 	if !githubEnabled && !gitlabEnabled {
 		log.Fatal("no merge provider enabled")
 	}
-	if githubEnabled && resolver.GitHubApp == nil {
+	ids, err := managedMergeIDs(os.Getenv("OPEN_REVIEW_BOT_MERGE_IDENTITIES"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	if githubEnabled && len(ids) == 0 && resolver.GitHubApp == nil {
 		log.Fatal("GitHub App installation credential is required")
 	}
-	if gitlabEnabled && (resolver.OAuthCipher == nil || strings.TrimSpace(os.Getenv("GITLAB_API_URL")) == "") {
+	if gitlabEnabled && (len(ids) == 0 && resolver.OAuthCipher == nil || strings.TrimSpace(os.Getenv("GITLAB_API_URL")) == "") {
 		log.Fatal("GitLab requires an explicit API origin and OAuth credential encryption key")
 	}
 	id := health.EnvironmentWorkerID("AGENT_MERGE_WORKER_ID", "agent-merge-worker")
 	reporter := &health.Reporter{Store: db, WorkerID: id, Kind: "agent-merge-worker", Version: health.EnvironmentBuildVersion(), Capacity: 1}
 	go reporter.Run(ctx)
-	processor := agentmerge.Processor{Store: db, Resolver: resolver, WorkerID: id, AllowPrivateNetworks: enabled("AGENT_MERGE_ALLOW_PRIVATE_NETWORKS")}
+	processor := agentmerge.Processor{ManagedConnections: ids, Store: db, Resolver: resolver, WorkerID: id, AllowPrivateNetworks: enabled("AGENT_MERGE_ALLOW_PRIVATE_NETWORKS")}
 	if githubEnabled {
 		processor.TrustedAPIBase = cfg.GitHub.APIURL
 	}
@@ -112,4 +118,26 @@ func writerFor(processor agentmerge.Processor) agentmerge.Processor {
 		writer.TrustedGitLabAPIBase = ""
 	}
 	return writer
+}
+
+// Select managed connections at startup. Ordinary App and OAuth workers
+// must not acquire a lease belonging to a managed deployment or vice versa.
+func managedMergeIDs(path string) ([]uuid.UUID, error) {
+	if path == "" {
+		return nil, nil
+	}
+	var list []credentials.BotIdentity
+	if botlink.Read(path, &list) != nil || len(list) == 0 {
+		return nil, botlink.ErrProfile
+	}
+	var ids []uuid.UUID
+	seen := map[uuid.UUID]bool{}
+	for _, v := range list {
+		if !v.Valid() || seen[v.ID] {
+			return nil, botlink.ErrProfile
+		}
+		seen[v.ID] = true
+		ids = append(ids, v.ID)
+	}
+	return ids, nil
 }

@@ -122,9 +122,24 @@ type pulse struct {
 }
 
 func (q *Queue) Ready() error {
+	return q.ReadyForRun("")
+}
+func (q *Queue) ReadyForRun(run string) error {
+	return q.ReadyForTarget(run, "")
+}
+
+// ReadyForTarget runs the same placement checks as reservation, without
+// consuming capacity. A retry pin must identify both the node and its Run.
+func (q *Queue) ReadyForTarget(run, node string) error {
+	if node != "" && (run == "" || !nodeID.MatchString(node)) {
+		return errors.New("invalid Orca target")
+	}
 	if q.fleet != nil {
-		_, err := q.choose(Ticket{}, nil)
+		_, err := q.choose(Ticket{Run: run, RequiredNode: node}, nil)
 		return err
+	}
+	if node != "" && (q.node == nil || q.node.Name != node) || run != "" && q.route.Run != run {
+		return errors.New("Orca Run unavailable")
 	}
 	var p pulse
 	if !q.enabled() || readJSON(filepath.Join(q.root, "bridge.json"), 1024, &p) != nil || p.RouteSHA != q.route.hash() || time.Since(p.At) < 0 || time.Since(p.At) > 30*time.Second {
@@ -154,6 +169,9 @@ func replaceJSON(root, name string, value any) error {
 	}
 	defer os.Remove(f.Name())
 	err = json.NewEncoder(f).Encode(value)
+	if err == nil {
+		err = f.Sync()
+	}
 	closeErr := f.Close()
 	if err != nil {
 		return err

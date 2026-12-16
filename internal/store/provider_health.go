@@ -44,7 +44,7 @@ func (s *PostgresStore) RequestInstallationVerification(ctx context.Context, act
 	// and scope changes. A retry cannot race a new scope's verification receipt.
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO provider_health_probes (installation_id)
-		SELECT id FROM provider_installations WHERE id=$1 AND tenant_id=$2
+		SELECT id FROM provider_installations WHERE id=$1 AND tenant_id=$2 AND credential_ref NOT LIKE 'bot:%'
 		ON CONFLICT (installation_id) DO NOTHING`, installationID, tenantID); err != nil {
 		return domain.InstallationSummary{}, fmt.Errorf("seed installation verification probe: %w", err)
 	}
@@ -126,7 +126,7 @@ func (s *PostgresStore) ClaimProviderHealthProbe(ctx context.Context, workerID s
 	defer tx.Rollback(ctx)
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO provider_health_probes (installation_id)
-		SELECT id FROM provider_installations WHERE active=true
+		SELECT id FROM provider_installations WHERE active=true AND credential_ref NOT LIKE 'bot:%'
 		ON CONFLICT (installation_id) DO NOTHING`); err != nil {
 		return nil, fmt.Errorf("seed provider health probes: %w", err)
 	}
@@ -136,7 +136,7 @@ func (s *PostgresStore) ClaimProviderHealthProbe(ctx context.Context, workerID s
 			SELECT probe.installation_id
 			FROM provider_health_probes probe
 			JOIN provider_installations installation ON installation.id=probe.installation_id
-			WHERE installation.active=true AND ($3::uuid IS NULL OR probe.installation_id=$3) AND (
+			WHERE installation.active=true AND installation.credential_ref NOT LIKE 'bot:%' AND ($3::uuid IS NULL OR probe.installation_id=$3) AND (
 				(probe.state IN ('queued','completed') AND probe.available_at <= now())
 				OR (probe.state='running' AND probe.locked_until < now())
 			)

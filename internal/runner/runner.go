@@ -413,7 +413,7 @@ func (p Processor) resumePublication(ctx context.Context, job domain.ReviewJob, 
 }
 
 func isTerminalExecutionFailure(err error) bool {
-	return errors.Is(err, domain.ErrReviewTimedOut) || errors.Is(err, domain.ErrReviewContextExhausted) || publisher.IsTerminalPublicationError(err)
+	return errors.Is(err, errReviewGate) || errors.Is(err, domain.ErrReviewTimedOut) || errors.Is(err, domain.ErrReviewContextExhausted) || publisher.IsTerminalPublicationError(err)
 }
 
 // keepClaimAlive makes the database lease explicit. A restart therefore makes
@@ -956,6 +956,13 @@ func (p Processor) reviewWithSnapshot(ctx context.Context, job domain.ReviewJob,
 		return nil, fmt.Errorf("load rule snapshot for review: %w", err)
 	} else {
 		retained = &snapshot
+		var scoped rules.Snapshot
+		if err := json.Unmarshal(snapshot.CanonicalPayload, &scoped); err != nil {
+			return nil, err
+		}
+		if scoped.Grouped() {
+			return p.reviewGroups(ctx, job, directory, base, plan, scoped)
+		}
 	}
 	ruleFile, err := CompileExecutionRuleFile(ctx, directory, retained)
 	if err != nil {

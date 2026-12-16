@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"github.com/RainLib/open-review-platform/internal/skillset"
 	"strings"
 	"time"
 
@@ -189,6 +190,31 @@ func CriteriaVerified(criteria []string, results []AgentCriterionResult) bool {
 	for _, c := range criteria {
 		if !passed[c] {
 			return false
+		}
+	}
+	return true
+}
+
+// DeliveryVerified checks the frozen manifest on both sides of the adapter
+// boundary. A passing status without the configured observation is insufficient.
+func DeliveryVerified(refs []skillset.Ref, required bool, base []string, results []AgentCriterionResult) bool {
+	criteria, gated := skillset.DeliveryCriteria(refs, base)
+	if !gated && !required {
+		return true
+	}
+	if !CriteriaVerified(criteria, results) {
+		return false
+	}
+	for _, r := range refs {
+		if !r.Required || (r.Stage != "develop" && r.Stage != "repair") {
+			continue
+		}
+		for _, c := range r.Checks {
+			for _, result := range results {
+				if result.Criterion == r.Label(c)+" "+c.Contains && !c.Matches(result.Evidence) {
+					return false
+				}
+			}
 		}
 	}
 	return true

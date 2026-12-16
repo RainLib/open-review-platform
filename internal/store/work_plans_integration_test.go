@@ -67,6 +67,11 @@ func testWorkPlanCoordinatesNativeIssues(t *testing.T, orcaRun string) {
 	input := domain.WorkPlanDraft{IdempotencyKey: uuid.New(), Title: "Document API response", Requirement: "Agree on a response and document how the client consumes it.", Concurrency: 1, OrcaRunID: orcaRun,
 		Items: []domain.WorkPlanItemInput{node("contract", "team/contracts", left), node("consumer", "team/client", right, "contract"), node("docs", "group/documentation", third)}}
 	input.Items[2].AssigneeID = "7002"
+	exec("UPDATE agent_task_policies SET planner_domain='separate' WHERE tenant_id=$1 AND repository='team/client'", tenant)
+	if _, e := s.CreateWorkPlan(ctx, "planner", slug, input); !errors.Is(e, ErrConflict) {
+		t.Fatal("mixed planner domains", e)
+	}
+	exec("UPDATE agent_task_policies SET planner_domain='' WHERE tenant_id=$1", tenant)
 	other := input
 	other.Items = []domain.WorkPlanItemInput{node("private", "other/private", foreign)}
 	if _, err = s.CreateWorkPlan(ctx, "planner", slug, other); !errors.Is(err, ErrNotFound) {
@@ -124,6 +129,25 @@ func testWorkPlanCoordinatesNativeIssues(t *testing.T, orcaRun string) {
 		t.Fatalf("approved replay produced duplicate publication instructions: %v", err)
 	}
 
+	exec("UPDATE outbox_messages SET available_at=now()-interval '10 minutes' WHERE topic=$1", domain.WorkPlanIssueTopic)
+	var stalled, aged int
+	if err := s.pool.QueryRow(ctx, "SELECT (SELECT count(*) FROM orca_open_alerts WHERE tenant_id=$1 AND kind='delivery_stalled'),(SELECT count(*) FROM outbox_messages WHERE topic=$2 AND published_at IS NULL AND available_at<now()-interval '2 minutes')", tenant, domain.WorkPlanIssueTopic).Scan(&stalled, &aged); err != nil {
+		t.Fatal(err)
+	}
+	if aged != 3 || stalled != 3 {
+		t.Fatal(aged, stalled)
+	}
+
+	exec("UPDATE outbox_messages SET published_at=now()-interval '9 minutes' WHERE topic=$1", domain.WorkPlanIssueTopic)
+	var after, pendingItems int
+	if err := s.pool.QueryRow(ctx, "SELECT (SELECT count(*) FROM orca_open_alerts WHERE tenant_id=$1 AND kind='delivery_stalled'), (SELECT count(*) FROM work_plan_items WHERE plan_id=$2 AND admitted_at IS NULL)", tenant, draft.ID).Scan(&after, &pendingItems); err != nil {
+		t.Fatal(err)
+	}
+	if after != 3 || pendingItems != 3 {
+		t.Fatal("unconsumed publications", after, pendingItems)
+	}
+	t.Logf("Before publish alerts=%d; 9 min after simulated publish without consuming: alerts=%d pendingItems=%d", stalled, after, pendingItems)
+	exec("UPDATE outbox_messages SET published_at=NULL WHERE topic=$1", domain.WorkPlanIssueTopic)
 	native := make(map[string]domain.ExternalIssuePublication)
 	write := func(_ context.Context, p domain.ExternalIssuePublication) (string, string, error) {
 		current, exists := native[p.Repository]
@@ -201,6 +225,13 @@ func testWorkPlanCoordinatesNativeIssues(t *testing.T, orcaRun string) {
 		state.Items[1].IssueState != "published" || !slices.Equal(state.Items[1].BlockedBy, []string{"contract"}) {
 		t.Fatalf("only upstream and independent nodes should be admitted: %+v", state.Items)
 	}
+	var absent, linked int
+	if err := s.pool.QueryRow(ctx, "SELECT count(*) FILTER(WHERE plan_id IS NULL),count(*) FILTER(WHERE plan_id=$2) FROM orca_operations_events WHERE task_id=$1", *state.Items[0].AgentTaskID, approved.ID).Scan(&absent, &linked); err != nil {
+		t.Fatal(err)
+	}
+	if absent != 0 || linked < 2 {
+		t.Fatal(absent, linked)
+	}
 	in := workPlanDelivery{ID: consumer.ID, PlanID: approved.ID, Number: 41, Node: consumer.Node, Provider: domain.ProviderGitHub, APIBase: githubBase}.input()
 	if _, err = s.CreateAgentTask(ctx, "planner", slug, in); !errors.Is(err, ErrConflict) {
 		t.Fatalf("manual API bypassed the dependency gate: %v", err)
@@ -252,6 +283,25 @@ func testWorkPlanCoordinatesNativeIssues(t *testing.T, orcaRun string) {
 	}
 	root, request := prepare(state.Items[0])
 	_, independent := prepare(state.Items[2])
+	graph, err := s.OrcaOperations(ctx, "operator", slug, OperationsCommand{Action: "plans", Plan: approved.ID})
+	if err != nil || !strings.Contains(string(graph.(json.RawMessage)), "contract") {
+		t.Fatal("DAG", err)
+	}
+	ctl := OperationsCommand{Action: "control", ID: approved.ID, Paused: true, Limit: 1, Reason: "pause for dependency inspection"}
+	if _, err = s.OrcaOperations(ctx, "operator", slug, ctl); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.ClaimAgentTaskAttempt(ctx, runner, request, time.Minute); !errors.Is(err, ErrNoQueuedAgentTask) {
+		t.Fatal("paused plan started", err)
+	}
+	ctl.Paused = false
+	if _, err = s.OrcaOperations(ctx, "operator", slug, ctl); !errors.Is(err, ErrConflict) {
+		t.Fatal("stale control", err)
+	}
+	ctl.Revision++
+	if _, err = s.OrcaOperations(ctx, "operator", slug, ctl); err != nil {
+		t.Fatal(err)
+	}
 	attempt, err := s.ClaimAgentTaskAttempt(ctx, runner, request, time.Minute)
 	if err != nil {
 		t.Fatal(err)

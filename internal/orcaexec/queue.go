@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/RainLib/open-review-platform/internal/skillset"
 	"io"
 	"net/url"
 	"os"
@@ -73,6 +74,7 @@ var sha = regexp.MustCompile("^[a-f0-9]{40}([a-f0-9]{24})?$")
 // Ticket contains no provider or callback credentials. It is created by the
 // sandbox adapter only after its ordinary signed Start gate.
 type Ticket struct {
+	Skills skillset.Bundle `json:"skills,omitempty"`
 	Repository
 	ParentIssue           *domain.WorkPlanAggregateSource `json:"parent_issue,omitempty"`
 	WorkspaceDependencies []workspacedeps.Pin             `json:"workspace_dependencies,omitempty"`
@@ -91,6 +93,9 @@ type Ticket struct {
 }
 
 func (t Ticket) valid() bool {
+	if !t.Skills.Valid() {
+		return false
+	}
 	id, err := uuid.Parse(t.AttemptID)
 	return err == nil && id != uuid.Nil && id.String() == t.AttemptID && t.Repository.valid() &&
 		(t.Origin == "issue" || t.Origin == "pull_request") && t.Number > 0 &&

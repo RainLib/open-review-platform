@@ -242,6 +242,13 @@ func nativePlannerDraft(t *testing.T, ctx context.Context, run, coordinator, tre
 				group.Members = append(group.Members, domain.WorkPlanRepoRoute{InstallationID: repo.InstallationID, Repository: repo.Repository})
 			}
 			_ = encoder.Encode(group)
+		case "POST /v1/tenants/fixture/work-plan-skills":
+			var repos []orcaplanner.Repository
+			if json.NewDecoder(r.Body).Decode(&repos) != nil || len(repos) != len(catalog) {
+				w.WriteHeader(400)
+				return
+			}
+			_ = encoder.Encode(repos)
 		case "POST /v1/tenants/fixture/work-plans":
 			var draft domain.WorkPlanDraft
 			if json.NewDecoder(r.Body).Decode(&draft) != nil {

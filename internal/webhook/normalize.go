@@ -235,7 +235,8 @@ func NormalizeGitHubAgentTaskPullRequestComment(deliveryID string, body []byte) 
 // on open, user-authored Issues for automatic Agent admission.
 func NormalizeGitHubIssue(deliveryID string, body []byte, now time.Time) (domain.ProviderIssueEvent, bool, error) {
 	var payload struct {
-		Action string `json:"action"`
+		Sender struct{ ID json.Number } `json:"sender"`
+		Action string                   `json:"action"`
 		Label  struct {
 			Name string `json:"name"`
 		} `json:"label"`
@@ -247,12 +248,14 @@ func NormalizeGitHubIssue(deliveryID string, body []byte, now time.Time) (domain
 			CloneURL string `json:"clone_url"`
 		} `json:"repository"`
 		Issue struct {
-			Number  int       `json:"number"`
-			State   string    `json:"state"`
-			Updated time.Time `json:"updated_at"`
-			Title   string    `json:"title"`
-			Body    string    `json:"body"`
-			User    struct {
+			Assignees []json.RawMessage
+			Assignee  *json.RawMessage
+			Number    int       `json:"number"`
+			State     string    `json:"state"`
+			Updated   time.Time `json:"updated_at"`
+			Title     string    `json:"title"`
+			Body      string    `json:"body"`
+			User      struct {
 				Login string `json:"login"`
 				Type  string `json:"type"`
 			} `json:"user"`
@@ -269,7 +272,7 @@ func NormalizeGitHubIssue(deliveryID string, body []byte, now time.Time) (domain
 	}
 	var addedLabel, removedLabel string
 	switch payload.Action {
-	case "opened", "edited", "reopened":
+	case "opened", "edited", "reopened", "assigned", "unassigned":
 		if payload.Issue.State == "closed" {
 			payload.Action = "closed"
 		}
@@ -315,6 +318,8 @@ func NormalizeGitHubIssue(deliveryID string, body []byte, now time.Time) (domain
 		EventName: "issues", InstallationExternalID: installationID, Repository: payload.Repository.FullName,
 		IssueNumber: payload.Issue.Number, Action: payload.Action, Title: boundedRunes(payload.Issue.Title, 500),
 		Body: boundedRunes(payload.Issue.Body, 30000), Author: boundedRunes(payload.Issue.User.Login, 255), AuthorType: payload.Issue.User.Type,
+		AssigneeIDs: domain.IssueAssigneeIDs(payload.Issue.Assignees, payload.Issue.Assignee, nil),
+		Assigned:    len(payload.Issue.Assignees) > 0 || payload.Issue.Assignee != nil, SenderID: providerActorID(payload.Sender.ID),
 		Labels: labels, AddedLabel: addedLabel, RemovedLabel: removedLabel, SourceTime: payload.Issue.Updated, Payload: append(json.RawMessage(nil), body...), ReceivedAt: now.UTC(),
 	}, true, nil
 }
@@ -565,6 +570,7 @@ func NormalizeGitLabAgentTaskMergeRequestNote(deliveryID string, body []byte) (d
 // body digest when a self-managed GitLab version omits the event UUID.
 func NormalizeGitLabIssue(deliveryID string, body []byte, now time.Time) (domain.ProviderIssueEvent, bool, error) {
 	var payload struct {
+		Assignees  []json.RawMessage
 		ObjectKind string `json:"object_kind"`
 		Project    struct {
 			ID                json.Number `json:"id"`
@@ -574,6 +580,7 @@ func NormalizeGitLabIssue(deliveryID string, body []byte, now time.Time) (domain
 			WebURL            string      `json:"web_url"`
 		} `json:"project"`
 		ObjectAttributes struct {
+			AssigneeIDs []int64     `json:"assignee_ids"`
 			Updated     string      `json:"updated_at"`
 			State       string      `json:"state"`
 			Action      string      `json:"action"`
@@ -583,6 +590,7 @@ func NormalizeGitLabIssue(deliveryID string, body []byte, now time.Time) (domain
 			Description string      `json:"description"`
 		} `json:"object_attributes"`
 		User struct {
+			ID       json.Number
 			Username string `json:"username"`
 			Name     string `json:"name"`
 			Bot      bool   `json:"bot"`
@@ -635,6 +643,8 @@ func NormalizeGitLabIssue(deliveryID string, body []byte, now time.Time) (domain
 	return domain.ProviderIssueEvent{
 		Provider: domain.ProviderGitLab, APIBaseURL: providerAPIBase, DeliveryID: deliveryID,
 		EventName: "Issue Hook", InstallationExternalID: projectID, Repository: payload.Project.PathWithNamespace,
+		AssigneeIDs: domain.IssueAssigneeIDs(payload.Assignees, nil, payload.ObjectAttributes.AssigneeIDs),
+		Assigned:    len(payload.Assignees) > 0 || len(payload.ObjectAttributes.AssigneeIDs) > 0, SenderID: providerActorID(payload.User.ID),
 		IssueNumber: payload.ObjectAttributes.IID, SourceTime: updated, Action: payload.ObjectAttributes.Action, Title: boundedRunes(payload.ObjectAttributes.Title, 500),
 		Body: boundedRunes(payload.ObjectAttributes.Description, 30000), Author: boundedRunes(payload.User.Username, 255), AuthorType: "User",
 		Labels: labels, Payload: append(json.RawMessage(nil), body...), ReceivedAt: now.UTC(),
@@ -972,4 +982,12 @@ func githubIssueAPIBaseURL(cloneURL, repository string) string {
 		return ""
 	}
 	return base
+}
+
+// MatchesBotRepository shares the native event parser's exact instance boundary.
+func MatchesBotRepository(provider domain.Provider, api, repo, clone string) bool {
+	if provider == domain.ProviderGitHub {
+		return githubIssueAPIBaseURL(clone, repo) == api
+	}
+	return provider == domain.ProviderGitLab && gitLabAPIBaseURL(clone, repo) == api
 }

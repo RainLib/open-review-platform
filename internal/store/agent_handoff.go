@@ -69,7 +69,10 @@ func employeeHandoffTx(ctx context.Context, tx pgx.Tx, actor string, task uuid.U
 			return out, ErrConflict
 		}
 		tag, err := tx.Exec(ctx, `UPDATE agent_handoff_requests SET state='ready',confirmed_by=$2,confirmation_id=$3,confirmed_at=now(),reconciliation=$4
- WHERE id=$1 AND NOT EXISTS(SELECT FROM agent_task_attempts WHERE task_id=$5 AND state='running')`, in.HandoffID, actor, in.RequestID, text, task)
+ WHERE id=$1 AND NOT EXISTS(SELECT FROM agent_task_attempts WHERE task_id=$5 AND state='running')
+ AND NOT EXISTS(SELECT FROM agent_task_publication_recoveries r JOIN agent_task_attempts a ON a.id=r.attempt_id WHERE a.task_id=$5 AND r.state='queued')
+ AND NOT EXISTS(SELECT FROM agent_task_credential_issuances c JOIN agent_task_attempts a ON a.id=c.attempt_id WHERE a.task_id=$5 AND c.state='reserved')
+ AND NOT EXISTS(SELECT FROM agent_merge_ledger WHERE task_id=$5 AND (locked_until>now() OR state IN ('ready','retry')))`, in.HandoffID, actor, in.RequestID, text, task)
 		if err != nil {
 			return out, err
 		}

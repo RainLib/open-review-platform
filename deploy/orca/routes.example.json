@@ -1,0 +1,34 @@
+[
+  {
+    "tenant_id": "00000000-0000-4000-8000-000000000002",
+    "installation_id": "00000000-0000-4000-8000-000000000001",
+    "provider": "github",
+    "api_base_url": "https://api.github.com",
+    "repository": "example/api",
+    "executor_profile": "codex",
+    "account": "team",
+    "limit": 3,
+    "daily_tokens": 1500000,
+    "reserve_tokens": 60000,
+    "daily_micros": 75000000,
+    "reserve_micros": 3000000,
+    "endpoint": "https://api-adapter.example.invalid",
+    "secret_env": "AGENT_TASK_ADAPTER_SECRET_API"
+  },
+  {
+    "tenant_id": "00000000-0000-4000-8000-000000000002",
+    "installation_id": "00000000-0000-4000-8000-000000000001",
+    "provider": "github",
+    "api_base_url": "https://api.github.com",
+    "repository": "example/web",
+    "executor_profile": "codex",
+    "account": "team",
+    "limit": 3,
+    "daily_tokens": 1500000,
+    "reserve_tokens": 60000,
+    "daily_micros": 75000000,
+    "reserve_micros": 3000000,
+    "endpoint": "https://web-adapter.example.invalid",
+    "secret_env": "AGENT_TASK_ADAPTER_SECRET_WEB"
+  }
+]

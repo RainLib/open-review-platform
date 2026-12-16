@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"github.com/RainLib/open-review-platform/internal/skillset"
 	"regexp"
 
 	"github.com/RainLib/open-review-platform/internal/domain"
@@ -206,14 +207,59 @@ const analysisJoin = ` FROM agent_session_turns v JOIN agent_sessions s ON v.ses
 
 func (s *PostgresStore) ClaimAnalysis(ctx context.Context, n domain.AnalysisNode) (domain.AnalysisJob, error) {
 	var job domain.AnalysisJob
-	err := s.pool.QueryRow(ctx, `WITH claim AS (SELECT v.id,s.id AS sid,coalesce(s.thread_id,'') AS thread,s.base_sha,p.sections::text AS plan,
- coalesce(NULLIF(v.snapshot,''),(SELECT result FROM agent_session_turns h WHERE h.session_id=s.id AND h.state='completed' ORDER BY h.created_at DESC LIMIT 1),'') AS previous`+analysisJoin+`
- AND n.instance_id=$1 AND NOT n.paused AND v.state='queued' AND v.created_at>now()-interval '5 minutes'
- ORDER BY v.created_at LIMIT 1 FOR UPDATE OF v SKIP LOCKED)
- UPDATE agent_session_turns v SET state='running',instance_id=$1,started_at=now() FROM claim c
- WHERE v.id=c.id RETURNING v.id,c.sid,c.thread,v.purpose,c.base_sha,c.plan,c.previous,v.instruction`, n.InstanceID).Scan(&job.TurnID, &job.SessionID, &job.ThreadID, &job.Purpose, &job.BaseSHA, &job.Plan, &job.Previous, &job.Instruction)
+	var planID uuid.UUID
+	// Serialize admission per instance, not model execution. A second statement
+	// observes the latest committed slot count after waiting for the node lock.
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return job, err
+	}
+	defer tx.Rollback(ctx)
+	var capacity int
+	err = tx.QueryRow(ctx, `SELECT least(capacity,nullif(operator_limit,0)) FROM agent_session_nodes
+ WHERE node_id=$1 AND instance_id=$2 AND tenant_id=$3 AND installation_id=$4 AND repository=$5 AND profile=$6
+ AND NOT paused AND NOT draining AND heartbeat>now()-interval '20 seconds' FOR UPDATE`,
+		n.Name, n.InstanceID, n.TenantID, n.InstallationID, n.Repository, n.Profile).Scan(&capacity)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return job, ErrNoQueuedAgentTask
+	}
+	if err != nil {
+		return job, err
+	}
+	reason, err := tenantCapacity(ctx, tx, n.TenantID, true)
+	if err != nil {
+		return job, err
+	}
+	if reason != "" {
+		return job, ErrNoQueuedAgentTask
+	}
+	err = tx.QueryRow(ctx, `WITH claim AS (SELECT v.id,p.id AS plan_id,s.id AS sid,coalesce(s.thread_id,'') AS thread,s.base_sha,p.sections::text AS plan,
+ coalesce(NULLIF(v.snapshot,''),(SELECT result FROM agent_session_turns h WHERE h.session_id=s.id AND h.state='completed' ORDER BY h.created_at DESC LIMIT 1),'') AS previous`+analysisJoin+`
+ AND n.instance_id=$1 AND NOT n.paused AND v.state='queued' AND v.created_at>now()-interval '5 minutes'
+ AND (SELECT count(*) FROM agent_session_turns live WHERE live.instance_id=$1 AND live.state IN ('running','stopping'))<$2
+ ORDER BY v.created_at,v.id LIMIT 1 FOR UPDATE OF v SKIP LOCKED)
+ UPDATE agent_session_turns v SET state='running',instance_id=$1,started_at=now() FROM claim c
+ WHERE v.id=c.id RETURNING v.id,c.sid,c.thread,v.purpose,c.base_sha,c.plan,c.previous,v.instruction,c.plan_id`, n.InstanceID, capacity).Scan(&job.TurnID, &job.SessionID, &job.ThreadID, &job.Purpose, &job.BaseSHA, &job.Plan, &job.Previous, &job.Instruction, &planID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return job, ErrNoQueuedAgentTask
+	}
+	if err == nil {
+		err = tx.Commit(ctx)
+	}
+	if err == nil {
+		stage := "plan"
+		if job.Purpose == "verification" {
+			stage = "verify"
+		}
+		materials, skipped, e := s.planMaterials(ctx, n.TenantID, planID, stage)
+		if e == nil && len(skipped) > 0 {
+			_, e = s.pool.Exec(ctx, `UPDATE agent_session_turns SET skill_skipped=$1 WHERE id=$2 AND instance_id=$3`, skipped, job.TurnID, n.InstanceID)
+		}
+		if e != nil {
+			_ = s.FinishAnalysis(ctx, n, job, "failed", "")
+			return job, e
+		}
+		job.Instruction += materials.Prompt()
 	}
 	return job, err
 }
@@ -276,6 +322,19 @@ func (s *PostgresStore) FinishAnalysis(ctx context.Context, n domain.AnalysisNod
 	}
 	if err != nil {
 		return err
+	}
+	if state == "completed" {
+		var refs []skillset.Ref
+		var stage string
+		if err = tx.QueryRow(ctx, `SELECT coalesce(p.skill_manifest,'[]'),CASE WHEN v.purpose='verification' THEN 'verify' ELSE 'plan' END FROM agent_session_turns v JOIN agent_sessions j ON j.id=v.session_id JOIN agent_task_plans p ON p.id=j.plan_id WHERE v.id=$1`, j.TurnID).Scan(&refs, &stage); err != nil {
+			return err
+		}
+		if missing := skillset.Missing(refs, stage, result); len(missing) > 0 {
+			state = "failed"
+			if _, err = tx.Exec(ctx, `UPDATE agent_session_turns SET skill_missing=$2 WHERE id=$1`, j.TurnID, missing); err != nil {
+				return err
+			}
+		}
 	}
 	var final, purpose string
 	err = tx.QueryRow(ctx, `WITH decision AS (SELECT v.id,CASE
@@ -349,9 +408,16 @@ func enqueueAnalysisTx(ctx context.Context, tx pgx.Tx, actor string, task uuid.U
       AND s.node_id=n.node_id AND s.profile=n.profile AND s.thread_id IS NOT NULL AND
        (SELECT state FROM agent_session_turns WHERE session_id=s.id ORDER BY created_at DESC LIMIT 1)='completed'))
     ORDER BY (SELECT count(*)::numeric FROM agent_sessions x JOIN agent_session_turns y ON y.session_id=x.id
-      WHERE x.node_id=n.node_id AND y.state IN ('queued','running','stopping'))/n.capacity,n.node_id LIMIT 1`, task, in.PlanID, nullableSession(in.SessionID)).Scan(&node, &profile, &base)
+      WHERE x.node_id=n.node_id AND y.state IN ('queued','running','stopping'))/least(n.capacity,nullif(n.operator_limit,0)),n.node_id LIMIT 1`, task, in.PlanID, nullableSession(in.SessionID)).Scan(&node, &profile, &base)
 	if err != nil {
 		return out, sessionError(err)
+	}
+	source, e := scanAgentTask(tx.QueryRow(ctx, `SELECT `+agentTaskColumns+` FROM agent_tasks WHERE id=$1`, task))
+	if e != nil {
+		return out, e
+	}
+	if e = freezePlanSkills(ctx, tx, source, in.PlanID); e != nil {
+		return out, e
 	}
 	out.SessionID = in.SessionID
 	if in.Action == "analysis" {

@@ -146,11 +146,19 @@ esac
 	done := make(chan error, 1)
 	go func() { done <- client.Serve(ctx, q, mount) }()
 	t.Cleanup(func() { cancel(); <-done })
-	for i := 0; i < 150 && q.Ready() != nil; i++ {
-		time.Sleep(20 * time.Millisecond)
-	}
-	if err := q.Ready(); err != nil {
-		t.Fatal(err)
+	// A cold fixture CLI can take several seconds under concurrent race builds.
+	// Surface a registration failure immediately instead of masking it as offline.
+	deadline := time.NewTimer(15 * time.Second)
+	defer deadline.Stop()
+	for q.Ready() != nil {
+		select {
+		case err := <-done:
+			done <- err
+			t.Fatalf("fixture bridge stopped before readiness: %v", err)
+		case <-deadline.C:
+			t.Fatalf("fixture readiness timed out: %v", q.Ready())
+		case <-time.After(20 * time.Millisecond):
+		}
 	}
 	other := *s
 	other.Task.InstallationID = uuid.NewString()

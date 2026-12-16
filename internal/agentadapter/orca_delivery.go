@@ -25,7 +25,7 @@ func deliveryRepository(submission Submission) orcafleet.Repository {
 
 func (pipeline Pipeline) importDeliveryCandidate(ctx context.Context, workspace string, submission Submission, deadline time.Time) error {
 	ticket := orcafleet.Ticket{
-		Repository: deliveryRepository(submission), AttemptID: submission.AttemptID,
+		PreferredNode: submission.PreferredNode, Skills: submission.Skills, Repository: deliveryRepository(submission), AttemptID: submission.AttemptID,
 		Origin: submission.Task.OriginKind, Number: submission.Task.OriginNumber, Revision: submission.Task.OriginRevision,
 		BaseRef: submission.Task.SourceBaseRef, BaseSHA: strings.ToLower(submission.Task.SourceBaseSHA),
 		PlanSHA: strings.ToLower(submission.Plan.SHA256), Plan: submission.Plan.Summary,
@@ -34,6 +34,13 @@ func (pipeline Pipeline) importDeliveryCandidate(ctx context.Context, workspace 
 	if b := submission.Task.WorkPlanOrca; b != nil {
 		ticket.Run = b.RunID
 		ticket.ContextPaths = b.ContextPaths
+	}
+	if submission.RequiredNode != "" {
+		if submission.RequiredRun == "" || ticket.Run != "" && submission.RequiredRun != ticket.Run {
+			return &orcaDeliveryFailure{cause: fmt.Errorf("required Run conflicts with plan")}
+		}
+		ticket.RequiredNode = submission.RequiredNode
+		ticket.Run = submission.RequiredRun
 	}
 	if f := submission.Task.Feedback; f != nil && f.Internal() {
 		ticket.Diagnostics = f.SystemInstruction
@@ -131,4 +138,18 @@ func (p Pipeline) checkRoute(attempt string) error {
 		return p.OrcaDelivery.PublicationReady(attempt)
 	}
 	return p.OrcaDelivery.Ready()
+}
+
+func (p Pipeline) CheckOrcaRoute(ctx context.Context, s domain.OrcaRouteScope) error {
+	if p.OrcaDelivery == nil {
+		return fmt.Errorf("managed Orca delivery required")
+	}
+	r := p.OrcaDelivery.Route()
+	if s.Installation.String() != r.Installation || s.Provider != r.Provider || s.Repository != r.Name || s.APIBase != r.APIBase || s.Profile != r.Agent {
+		return fmt.Errorf("Orca route mismatch")
+	}
+	if err := p.OrcaDelivery.ReadyForTarget(s.Run, s.Node); err != nil {
+		return err
+	}
+	return p.CheckOrcaExecutionReady(ctx)
 }

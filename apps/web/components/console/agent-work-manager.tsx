@@ -3,6 +3,8 @@
 import { useUiLanguage, useWorkflowStatus, useWorkflowText } from "@/components/console/ui-language-context";
 
 import Link from "next/link";
+import { TaskBoard, TaskPath } from "./agent-task-flow";
+import { nextStep, taskURL } from "@/lib/agent-flow";
 import { SectionDisclosure } from "./section-disclosure";
 import { TabStateRouter } from "./tab-state-router";
 import { useCallback, useEffect, useState, useTransition } from "react";
@@ -23,6 +25,7 @@ import {
 import type {
   AgentTask,
   AgentTaskData,
+  TaskQueue,
   AgentTaskDetail,
   AgentTaskPolicy,
   AgentTaskPlanSections,
@@ -42,16 +45,20 @@ type Notice = { tone: "error" | "success"; message: string } | undefined;
 export function AgentWorkManager({
   data,
   org,
+  waiting = "",
 }: {
   data: AgentTaskData;
+  waiting?: TaskQueue;
   org: string;
 }) {
   const t = useWorkflowText();
   const router = useRouter();
   const [notice, setNotice] = useState<Notice>();
   const [pending, startTransition] = useTransition();
+  const zh = useUiLanguage() === "zh-CN";
+  const humanOnly = waiting !== "";
   const isOperational = data.source === "live" || data.source === "partial";
-  const watching = isOperational && (agentTaskNeedsLiveRefresh(data.tasks, data.selected?.task) ||
+  const watching = isOperational && (humanOnly || data.tasks.some(task => task.flow?.action || task.flow?.delivery === "reviewing") || agentTaskNeedsLiveRefresh(data.tasks, data.selected?.task) ||
     data.selected?.sessions?.some(s => (s.controller === "orca" && !s.detached) ||
       s.question || s.turns?.some(turn => ["queued", "running", "stopping"].includes(turn.state))));
   const emptyQueueStage = agentTaskEmptyQueueStage(data);
@@ -110,11 +117,22 @@ export function AgentWorkManager({
               </button>
             </div>
           </div>
-          {data.tasks.length ? (
+          <nav className="flex flex-wrap items-center gap-2 border-b border-[var(--ls-line)] px-4 py-3 text-xs font-semibold">
+            {([["", "全部任务", "All tasks"], ["human", "待人工处理", "Needs input"], ["mine", "我的待办", "My tasks"], ["escalated", "已升级", "Escalated"], ["unassigned", "缺少处理人", "No handler"]] as const).map(([key, cnLabel, enLabel]) =>
+              <Link key={key} aria-current={waiting === key ? "page" : undefined}
+              className={cn("luminous-focus rounded-lg px-3 py-2", waiting === key ? "bg-[var(--ls-accent)] text-white" : "bg-[var(--ls-surface-muted)] hover:underline")}
+              href={taskURL(org, key)}>
+              {zh ? cnLabel : enLabel}
+            </Link>)}
+            {data.selectedTaskRequested && <Link className="luminous-focus text-[var(--ls-accent)]" href={taskURL(org,waiting,data.taskCursor)}>{zh ? "返回看板" : "Back to board"}</Link>}
+          </nav>
+          {data.tasks.length && !data.selectedTaskRequested ? (
+            <TaskBoard org={org} waiting={waiting} tasks={data.tasks} cursor={data.taskCursor} />
+          ) : data.tasks.length ? (
             <div className="divide-y divide-[var(--ls-line)] xl:max-h-[65vh] xl:overflow-y-auto">
               {data.tasks.map((task) => (
                 <TaskRow
-                  href={`/${encodeURIComponent(org)}/agent-work?task=${encodeURIComponent(task.id)}${data.taskCursor ? `&cursor=${encodeURIComponent(data.taskCursor)}` : ""}`}
+                  href={taskURL(org,waiting,data.taskCursor,task.id)}
                   key={task.id}
                   selected={data.selected?.task.id === task.id}
                   task={task}
@@ -123,6 +141,11 @@ export function AgentWorkManager({
             </div>
           ) : data.availability.tasks && data.taskCursor ? (
             <p className="px-5 py-8 text-sm text-[var(--ls-text-secondary)]">{t("No older Agent tasks on this page. Return to the latest tasks below.")}</p>
+          ) : data.availability.tasks && humanOnly ? (
+            <p className="p-5 text-sm text-[var(--ls-text-secondary)]">{waiting === "mine" ? (zh ? "当前没有需要你跟进或处理的任务" : "No tasks assigned to you") :
+              waiting === "escalated" ? (zh ? "当前没有已升级的任务" : "No escalated tasks") :
+              waiting === "unassigned" ? (zh ? "当前没有缺少处理人的任务" : "No tasks are missing a handler") :
+              (zh ? "当前没有待人工处理的任务" : "No tasks need human input")}</p>
           ) : data.availability.tasks ? (
             <div className="px-5 py-8 text-sm text-[var(--ls-text-secondary)]">
               <p className="font-medium text-[var(--ls-text)]">{t("No Agent tasks yet")}</p>
@@ -144,8 +167,8 @@ export function AgentWorkManager({
           )}
           {data.taskCursor || (data.availability.tasks && data.nextTaskCursor) ? (
             <nav aria-label={t("Agent task history")} className="flex items-center justify-between gap-3 border-t border-[var(--ls-line)] px-5 py-3 text-xs font-semibold">
-              {data.taskCursor ? <Link className="luminous-focus text-[var(--ls-accent)] hover:underline" href={`/${encodeURIComponent(org)}/agent-work`}>{t("Latest tasks")}</Link> : <span />}
-              {data.nextTaskCursor ? <Link className="luminous-focus text-[var(--ls-accent)] hover:underline" href={`/${encodeURIComponent(org)}/agent-work?cursor=${encodeURIComponent(data.nextTaskCursor)}`}>{t("Older tasks →")}</Link> : <span className="text-[var(--ls-text-tertiary)]">{t("End of history")}</span>}
+              {data.taskCursor ? <Link className="luminous-focus text-[var(--ls-accent)] hover:underline" href={taskURL(org,waiting)}>{t("Latest tasks")}</Link> : <span />}
+              {data.nextTaskCursor ? <Link className="luminous-focus text-[var(--ls-accent)] hover:underline" href={taskURL(org,waiting,data.nextTaskCursor)}>{t("Older tasks →")}</Link> : <span className="text-[var(--ls-text-tertiary)]">{t("End of history")}</span>}
             </nav>
           ) : null}
         </section>
@@ -215,7 +238,7 @@ function agentInstallationLabel(installation: ProviderInstallation): string {
   return `${provider} · ${installation.repository_scope} · ${endpoint} · ${installation.id.slice(-8)}`;
 }
 
-function PolicyForm({
+export function PolicyForm({
   disabled,
   installations,
   policies,
@@ -744,6 +767,8 @@ function TaskRow({
   task: AgentTask;
 }) {
   const t = useWorkflowText();
+  const zh = useUiLanguage() === "zh-CN";
+  const step = nextStep(task, zh);
   return (
     <Link
       aria-current={selected ? "page" : undefined}
@@ -763,6 +788,7 @@ function TaskRow({
           </span>
         </p>
         <div className="mt-2 flex flex-wrap items-center gap-2"><StatePill state={task.state} /><span className="text-xs text-[var(--ls-text-tertiary)]">{task.executor_profile}</span></div>
+        {step && <p className="mt-1 text-xs text-[var(--ls-warning-text)]">{task.flow?.escalated_at && (zh ? "已升级 · " : "Escalated · ")}{step.label} · {task.flow?.handler || (zh ? "缺少处理人" : "No handler")}</p>}
       </div>
       <ChevronRight className="size-4 text-[var(--ls-text-tertiary)]" />
     </Link>
@@ -785,7 +811,7 @@ function TaskInspector({
   const t = useWorkflowText();
   const language = useUiLanguage();
   const status = useWorkflowStatus();
-  const [view, setView] = useState(detail?.task.state === "awaiting_approval" ? "plan" : "overview");
+  const [view, setView] = useState<string>((detail && nextStep(detail.task, false)?.panel) ?? (detail?.task.state === "awaiting_approval" ? "plan" : "overview"));
   if (selectionUnavailable)
     return (
       <aside className="h-fit rounded-[18px] border border-amber-500/25 bg-amber-500/[0.045] p-6 text-sm text-[var(--ls-text-secondary)]">
@@ -820,6 +846,8 @@ function TaskInspector({
     conversation?.question?.id,
     detail.attempts?.[0]?.orca_question?.id,
     detail.handoff_request?.id,
+    detail.handoff_request?.state,
+    detail.attempts?.[0]?.orca_question?.state,
   ].join("/");
   const admissionBlocked =
     classification !== undefined && classification.decision !== "requires_human";
@@ -887,6 +915,7 @@ function TaskInspector({
         </div>
 
       </div>
+      <TaskPath detail={detail} org={org} onView={setView} />
       <div className="border-b border-[var(--ls-line)] px-5 pt-3">
         <TabStateRouter label={t("Task detail views")} className="flex gap-1 overflow-x-auto">
           {[{key:"overview",label:t("Overview")},{key:"plan",label:t("Plan and approval")},{key:"execution",label:t("Execution history")},{key:"source",label:t("Source and admission")}].map(tab => <button key={tab.key} id={`task-tab-${tab.key}`} role="tab" aria-selected={view === tab.key} aria-controls={`task-panel-${tab.key}`} tabIndex={view === tab.key ? 0 : -1} className={cn("luminous-focus shrink-0 border-b-2 px-3 py-3 text-sm font-medium",view===tab.key?"border-[var(--ls-accent)] text-[var(--ls-accent)]":"border-transparent text-[var(--ls-text-secondary)]")} onClick={()=>setView(tab.key)}>{tab.label}</button>)}
@@ -1418,7 +1447,8 @@ function ApprovedVerificationEvidence({
   );
 }
 
-function PlanControls({
+export function PlanControls({
+  compact = false,
   detail,
   disabled,
   newestPlan,
@@ -1428,6 +1458,7 @@ function PlanControls({
   detail: AgentTaskDetail;
   disabled: boolean;
   newestPlan?: AgentTaskDetail["plans"][number];
+  compact?: boolean;
   onChanged: (message: string) => void;
   org: string;
 }) {
@@ -1496,7 +1527,7 @@ function PlanControls({
         <Sparkles className="size-4 text-[var(--ls-accent)]" /> {t(" Bounded plan ")}</h3>
       {newestPlan ? (
         <>
-          {newestPlan.sections?.objective ? (
+          {!compact && <>{newestPlan.sections?.objective ? (
             <dl className="mt-3 grid gap-3 text-sm">
               {([
                 ["objective", t("Objective")], ["scope", t("Scope and impact")],
@@ -1514,7 +1545,7 @@ function PlanControls({
           )}
           {newestPlan.sections?.acceptance_criteria?.length ? <ol className="mt-3 list-decimal space-y-1 pl-5 text-xs">{newestPlan.sections.acceptance_criteria.map((criterion,index)=><li key={index}>{criterion}</li>)}</ol> : null}
           {newestPlan.sections.source_requirements ? <details className="mt-3 text-xs"><summary className="cursor-pointer font-semibold">{t("Full frozen requirements")}</summary><pre className="mt-2 whitespace-pre-wrap break-words">{newestPlan.sections.source_requirements}</pre></details> : null}
-          {newestPlan.sections.repository_evidence ? <details className="mt-3 text-xs"><summary className="cursor-pointer font-semibold">{t("Repository evidence at the frozen commit")}</summary><pre className="mt-2 whitespace-pre-wrap break-words">{newestPlan.sections.repository_evidence}</pre></details> : null}
+          {newestPlan.sections.repository_evidence ? <details className="mt-3 text-xs"><summary className="cursor-pointer font-semibold">{t("Repository evidence at the frozen commit")}</summary><pre className="mt-2 whitespace-pre-wrap break-words">{newestPlan.sections.repository_evidence}</pre></details> : null}</>}
           <p className="mt-2 text-xs text-[var(--ls-text-tertiary)]">
             {t(" revision ")}{newestPlan.revision} · {status(newestPlan.state)}
           </p>
@@ -1710,7 +1741,7 @@ function NoticeBanner({ notice }: { notice: Exclude<Notice, undefined> }) {
   );
 }
 
-function AcceptanceControls({ detail, disabled, onChanged, org }: {
+export function AcceptanceControls({ detail, disabled, onChanged, org }: {
   detail: AgentTaskDetail;
   disabled: boolean;
   onChanged: (message: string) => void;
@@ -1829,7 +1860,8 @@ function AcceptanceControls({ detail, disabled, onChanged, org }: {
   );
 }
 
-function TaskSessions({detail, org, disabled, onChanged}: {
+export function TaskSessions({detail, org, disabled, onChanged,requestOnly}: {
+  requestOnly?: boolean;
   detail: AgentTaskDetail;
   org: string;
   disabled: boolean;
@@ -1849,7 +1881,8 @@ function TaskSessions({detail, org, disabled, onChanged}: {
   const handoff = detail.handoff_request;
   const current = sessions.find(s => s.controller === "codex" && s.plan_id === plan?.id);
   const native = detail.attempts?.[0]?.orca_question;
-  const openNative = native?.state === "open";
+  const openNative = native?.state === "open" && detail.task.state === "executing" &&
+    (!detail.task.flow || detail.task.flow.action === "answer");
   const question = openNative ? native : current?.question;
   const zh = language === "zh-CN";
   const takeover = detail.manage_sessions && ["received","awaiting_approval","execution_queued","executing","needs_attention"].includes(detail.task.state);
@@ -1878,6 +1911,10 @@ function TaskSessions({detail, org, disabled, onChanged}: {
       setBusy(false);
     }
   }
+  if (requestOnly) return detail.can_request_handoff && (!handoff || handoff.state==="declined") ? <div>
+    <button type="button" className={button} disabled={busy || disabled} onClick={() => update("request_takeover")}>{zh ? "申请人工接管" : "Request takeover"}</button>
+    {error && <p role="alert">{t("Could not update the session. Refresh and check the plan and node.")}</p>}
+  </div> : null;
   return (
     <section className="space-y-3 rounded-xl border border-[var(--ls-line)] p-4 text-sm">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1888,7 +1925,7 @@ function TaskSessions({detail, org, disabled, onChanged}: {
       </div>
       {detail.analysis_available && <p className="text-xs leading-5 text-[var(--ls-text-secondary)]">{t("The analysis uses the pending plan and its evidence. It cannot approve a plan or change code.")}</p>}
       {error && <p role="alert" className="text-[var(--ls-warning-text)]">{t("Could not update the session. Refresh and check the plan and node.")}</p>}
-      {detail.can_request_handoff && (!handoff || handoff.state === "declined") && (
+      {detail.can_request_handoff && detail.task.flow?.action !== "handoff" && (!handoff || handoff.state === "declined") && (
         <button className={button} type="button" disabled={busy || disabled} onClick={() => update("request_takeover")}>{zh ? "申请人工接管" : "Request takeover"}</button>
       )}
       {handoff && <section className="space-y-2 rounded-lg border border-[var(--ls-line)] p-3">
@@ -1904,6 +1941,9 @@ function TaskSessions({detail, org, disabled, onChanged}: {
           <button type="button" className={button} disabled={busy || disabled} onClick={() => update("decline_takeover")}>{zh ? "拒绝接管" : "Decline takeover"}</button>
         </div>}
         {detail.manage_sessions && handoff.state === "reconciling" && <form className="space-y-2" onSubmit={event => {event.preventDefault(); void update("confirm_takeover");}}>
+          {(zh ? ["Worker 已停止，自动执行权已撤销", "已核对分支、Draft 及在途写入", "已确认恢复点和未完成事项"] :
+            ["Worker stopped and authority revoked", "Branch, Draft and in-flight writes checked", "Recovery point and remaining work confirmed"]).map(item =>
+              <label className="flex items-center gap-2" key={item}><input required type="checkbox" />{item}</label>)}
           <label className="block">{zh ? "核对 Worker 停止状态、分支、Draft 和未完成项，记录可恢复的提交" : "Check the stopped Worker, branch, Draft and outstanding work. Record the recovery commit."}
             <textarea className="mt-1 block w-full rounded-lg border p-2" value={inspection} onChange={e => setInspection(e.target.value)} required minLength={8} maxLength={1800} />
           </label>
@@ -1912,13 +1952,13 @@ function TaskSessions({detail, org, disabled, onChanged}: {
       </section>}
       {detail.handoff && (
         <div className="space-y-2 rounded-lg bg-[var(--ls-surface-muted)] p-3">
-          <strong>{t("Taken over by {actor}", {actor: detail.handoff.actor})}</strong>
+          <strong>{handoff?.state === "reconciling" ? (zh ? "交接尚未完成" : "Handoff pending") : t("Taken over by {actor}", {actor: detail.handoff.actor})}</strong>
           <p className="text-xs">{status(detail.handoff.previous_state)} · {formatTime(detail.handoff.created_at, language)}</p>
           <code className="block break-all text-xs">{detail.task.execution_branch} · {detail.attempts[0]?.head_sha || detail.task.source_base_sha}</code>
-          <p>{t("Check the branch and Draft for in-flight writes before editing.")}</p>
+          <p>{handoff?.state === "ready" ? (zh ? "请按已记录的恢复点在个人分支接续。" : "Continue from the recorded recovery point on a personal branch.") : t("Check the branch and Draft for in-flight writes before editing.")}</p>
         </div>
       )}
-      {native && <div role="status" className="space-y-1 rounded-lg bg-[var(--ls-surface-muted)] p-3">
+      {native && detail.task.state !== "awaiting_approval" && <div role="status" className="space-y-1 rounded-lg bg-[var(--ls-surface-muted)] p-3">
         <strong>{t("Managed by Orca")} · {detail.attempts[0]?.orca?.dispatch_id}</strong>
         <p>{({
           open: zh ? "等待业务选择。工具授权和登录请回到原工作区。" : "Business decision pending. Use the original workspace for permissions and login.",
@@ -1934,7 +1974,7 @@ function TaskSessions({detail, org, disabled, onChanged}: {
         <p className="break-words">{question.question}</p>
         <p className="text-xs">{t("Reply before {time}", {time: formatTime(question.expires_at, language)})}</p>
       </div>}
-      {((openNative && detail.manage_sessions) || (current && detail.analysis_available && !pending && current.turns?.[0]?.state === "completed")) && (
+      {(openNative ? detail.manage_sessions : (current && detail.task.state === "awaiting_approval" && detail.analysis_available && !pending && current.turns?.[0]?.state === "completed")) && (
         <form className="space-y-2" onSubmit={e => {e.preventDefault(); void update(question ? "answer" : "followup", openNative ? undefined : current?.id);}}>
           <label className="block text-xs font-medium">{question ? t("Your answer") : t("Ask a follow-up")}
             <textarea value={message} onChange={e => setMessage(e.target.value)} maxLength={2000} required rows={2}

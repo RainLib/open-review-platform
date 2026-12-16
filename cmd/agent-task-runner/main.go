@@ -59,6 +59,10 @@ func main() {
 	if lease < 15*time.Second {
 		log.Fatal("AGENT_TASK_LEASE_DURATION must be at least 15s")
 	}
+	routes, err := loadRoutes(os.Getenv("AGENT_TASK_ORCA_ROUTES"))
+	if err != nil {
+		log.Fatal(err)
+	}
 	var adapter *agentadapter.Client
 	if endpoint := strings.TrimSpace(os.Getenv("AGENT_TASK_ADAPTER_URL")); endpoint != "" {
 		allowHTTP := boolEnv("AGENT_TASK_ADAPTER_ALLOW_HTTP")
@@ -72,7 +76,10 @@ func main() {
 	}
 	// Report only validated local configuration, never adapter reachability.
 	// An invalid adapter configuration must not publish a live runner heartbeat.
-	reporter.AdapterConfigured = adapter != nil
+	if routes != nil && adapter != nil {
+		log.Fatal("choose either AGENT_TASK_ORCA_ROUTES or a single adapter")
+	}
+	reporter.AdapterConfigured = adapter != nil || routes != nil
 	if adapter != nil {
 		reporter.AdapterProbe = adapter.Probe
 	}
@@ -93,6 +100,17 @@ func main() {
 				request, err := cancellationRequestFromPayload(message.Payload)
 				if err != nil {
 					return err
+				}
+				if routes != nil {
+					scope, pin, err := database.OrcaScope(ctx, request.TaskID)
+					if err != nil {
+						return err
+					}
+					r := routes.lookup(scope, pin)
+					if pin == "" || r == nil {
+						return errors.New("original Orca cancellation route unavailable")
+					}
+					return r.client.Cancel(ctx, request)
 				}
 				// The control plane revokes the lease before publishing this
 				// request. Without an adapter there is no remote sandbox to
@@ -124,7 +142,13 @@ func main() {
 			if adapter != nil {
 				configuredAdapter = adapter
 			}
-			attempt, err := claimReadyAgentTaskAttempt(ctx, database, configuredAdapter, workerID, request, lease)
+			selected := adapter
+			var attempt *domain.AgentTaskAttempt
+			if routes != nil {
+				attempt, selected, err = routes.claim(ctx, database, workerID, request, lease)
+			} else {
+				attempt, err = claimReadyAgentTaskAttempt(ctx, database, configuredAdapter, workerID, request, lease)
+			}
 			if err != nil {
 				return err
 			}
@@ -133,17 +157,20 @@ func main() {
 			}
 			done := reporter.BeginTask()
 			defer done()
-			if adapter == nil {
+			if selected == nil {
 				if err := database.MarkAgentTaskAttemptNeedsAttention(ctx, attempt.ID, workerID, "agent_executor_not_configured", "No isolated coding-agent adapter is deployed. Configure a sandbox adapter before retrying this approved plan."); err != nil && !errors.Is(err, store.ErrAgentTaskClaimLost) {
 					return err
 				}
 				return nil
 			}
 			target, err := database.LoadAgentTaskAttemptTarget(ctx, attempt.ID, workerID)
+			if errors.Is(err, store.ErrSkillUnavailable) {
+				return database.MarkAgentTaskAttemptNeedsAttention(ctx, attempt.ID, workerID, "required_skill_unavailable", "A required Skill could not be verified. Check the pinned version and retry the approved plan.")
+			}
 			if err != nil {
 				return err
 			}
-			return dispatchApprovedAgentTask(ctx, database, adapter, workerID, attempt.ID, target)
+			return dispatchApprovedAgentTask(ctx, database, selected, workerID, attempt.ID, target)
 		})
 	}); err != nil && !errors.Is(err, context.Canceled) {
 		slog.Error("agent task runner stopped", "error", err)
@@ -173,6 +200,15 @@ type agentTaskReadyAdapter interface {
 }
 
 func claimReadyAgentTaskAttempt(ctx context.Context, database agentTaskReadyStore, adapter agentTaskReadyAdapter, workerID string, request domain.AgentTaskExecutionRequest, lease time.Duration) (*domain.AgentTaskAttempt, error) {
+	if db, ok := database.(*store.PostgresStore); ok {
+		required, e := db.MandatoryRoute(ctx, request.TaskID)
+		if e != nil {
+			return nil, e
+		}
+		if required {
+			return nil, db.DeferOrca(ctx, request, "route_unavailable")
+		}
+	}
 	// An attached reservation may have an ambiguous Start response. Recover
 	// only that same job before applying readiness to any new execution.
 	if adapter != nil {
@@ -191,7 +227,19 @@ func claimReadyAgentTaskAttempt(ctx context.Context, database agentTaskReadyStor
 			return nil, err
 		}
 		if useOrca {
-			readyErr = adapter.CheckOrcaExecutionReady(ctx)
+			db, real := database.(*store.PostgresStore)
+			client, remote := adapter.(*agentadapter.Client)
+			if real && remote {
+				scope, pin, e := db.OrcaScope(ctx, request.TaskID)
+				if e != nil {
+					return nil, e
+				}
+				if pin != "" || client.CheckOrcaRoute(ctx, scope) != nil {
+					return nil, db.DeferOrca(ctx, request, "bound_run_unavailable")
+				}
+			} else {
+				readyErr = adapter.CheckOrcaExecutionReady(ctx)
+			}
 		} else {
 			readyErr = adapter.CheckExecutionReady(ctx)
 		}

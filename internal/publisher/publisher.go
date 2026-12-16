@@ -487,6 +487,7 @@ func (p *HTTPPublisher) PrepareInteractionResponse(ctx context.Context, response
 		APIBaseURL:             response.APIBaseURL,
 		InstallationExternalID: response.InstallationExternalID,
 		CredentialRef:          response.CredentialRef,
+		Repository:             response.Repository,
 	}
 	token, err := p.resolve(ctx, job)
 	if err != nil {

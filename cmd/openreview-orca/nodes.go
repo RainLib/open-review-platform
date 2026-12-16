@@ -21,7 +21,7 @@ progress{width:100%;accent-color:#157d81}footer{margin-top:16px}aside{margin-top
 <main>{{range .Nodes}}<article>
 <section><h2>{{.Name}}</h2><b class="{{.State}}">{{.State}}</b></section>
 <small>{{.Run}} · {{.Agent}} / {{.Model}}</small>
-<dl><dt>已占用执行槽</dt><dd>{{.Active}} / {{.Capacity}}</dd></dl>
+<dl><dt>已占用执行槽</dt><dd>{{.Active}} / {{.Capacity}}</dd><dt>当前并发上限 · 资源压力</dt><dd>{{.EffectiveCapacity}} · {{.Pressure}}%</dd></dl>
 <progress max="{{.Capacity}}" value="{{.Active}}"></progress>
 <dl><dt>账号并发 · {{.Account}}</dt><dd>{{.AccountActive}} / {{.AccountLimit}}</dd>
 <dt>今日预留 Token</dt><dd>{{.ReservedTokens}} / {{.DailyTokens}}</dd>

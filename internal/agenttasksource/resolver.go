@@ -263,6 +263,9 @@ func (r Resolver) readIssue(ctx context.Context, task domain.AgentTask, token st
 func (r Resolver) githubIssue(ctx context.Context, source identity.IssueSource, base, token string) (domain.AgentTaskIssueSnapshot, error) {
 	owner, repo, _ := strings.Cut(source.Repository, "/")
 	var issue struct {
+		Assignees     []json.RawMessage
+		Assignee      *json.RawMessage
+		UpdatedAt     time.Time        `json:"updated_at"`
 		Number        *int             `json:"number"`
 		RepositoryURL string           `json:"repository_url"`
 		Title         string           `json:"title"`
@@ -290,7 +293,7 @@ func (r Resolver) githubIssue(ctx context.Context, source identity.IssueSource, 
 			return domain.AgentTaskIssueSnapshot{}, fmt.Errorf("%w: GitHub Issue repository does not match", ErrIssueSourceStale)
 		}
 	}
-	snapshot := domain.AgentTaskIssueSnapshot{Title: issue.Title, Body: issue.Body}
+	snapshot := domain.AgentTaskIssueSnapshot{Title: issue.Title, Body: issue.Body, AssigneeIDs: domain.IssueAssigneeIDs(issue.Assignees, issue.Assignee, nil), UpdatedAt: issue.UpdatedAt}
 	for _, label := range issue.Labels {
 		if name := strings.TrimSpace(label.Name); name != "" {
 			snapshot.Labels = append(snapshot.Labels, name)
@@ -301,11 +304,14 @@ func (r Resolver) githubIssue(ctx context.Context, source identity.IssueSource, 
 
 func (r Resolver) gitLabIssue(ctx context.Context, source identity.IssueSource, base, token string) (domain.AgentTaskIssueSnapshot, error) {
 	var issue struct {
-		IID         *int     `json:"iid"`
-		Title       string   `json:"title"`
-		Description string   `json:"description"`
-		State       string   `json:"state"`
-		Labels      []string `json:"labels"`
+		Assignees   []json.RawMessage
+		Assignee    *json.RawMessage
+		UpdatedAt   time.Time `json:"updated_at"`
+		IID         *int      `json:"iid"`
+		Title       string    `json:"title"`
+		Description string    `json:"description"`
+		State       string    `json:"state"`
+		Labels      []string  `json:"labels"`
 	}
 	endpoint := base + "/projects/" + url.PathEscape(source.Repository) + "/issues/" + strconv.Itoa(source.Number)
 	if err := r.getJSON(ctx, endpoint, token, domain.ProviderGitLab, &issue); err != nil {
@@ -317,7 +323,7 @@ func (r Resolver) gitLabIssue(ctx context.Context, source identity.IssueSource, 
 	if issue.IID != nil && *issue.IID != source.Number {
 		return domain.AgentTaskIssueSnapshot{}, fmt.Errorf("%w: GitLab Issue IID does not match", ErrIssueSourceStale)
 	}
-	return domain.AgentTaskIssueSnapshot{Title: issue.Title, Body: issue.Description, Labels: issue.Labels}, nil
+	return domain.AgentTaskIssueSnapshot{Title: issue.Title, Body: issue.Description, Labels: issue.Labels, AssigneeIDs: domain.IssueAssigneeIDs(issue.Assignees, issue.Assignee, nil), UpdatedAt: issue.UpdatedAt}, nil
 }
 
 func verifiedFeedbackInstruction(body string, binding *domain.AgentTaskFeedbackBinding) (string, error) {

@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/RainLib/open-review-platform/internal/skillset"
 	"io"
 	"net/url"
 	"os"
@@ -72,6 +73,9 @@ var sha = regexp.MustCompile("^[a-f0-9]{40}([a-f0-9]{24})?$")
 // Ticket contains no provider or callback credentials. It is created by the
 // sandbox adapter only after its ordinary signed Start gate.
 type Ticket struct {
+	PreferredNode string                        `json:"preferred_node,omitempty"`
+	RequiredNode  string                        `json:"required_node,omitempty"`
+	Skills        skillset.Bundle               `json:"skills,omitempty"`
 	Diagnostics   string                        `json:"repair_diagnostics,omitempty"`
 	Run           string                        `json:"required_run,omitempty"`
 	ContextPaths  []string                      `json:"context_paths,omitempty"`
@@ -92,6 +96,9 @@ type Ticket struct {
 }
 
 func (t Ticket) valid() bool {
+	if !t.Skills.Valid() || t.PreferredNode != "" && !nodeID.MatchString(t.PreferredNode) {
+		return false
+	}
 	id, err := uuid.Parse(t.AttemptID)
 	return err == nil && id != uuid.Nil && id.String() == t.AttemptID && t.Repository.valid() &&
 		(t.Origin == "issue" && t.Diagnostics == "" || t.Origin == "pull_request" && t.BaseSHA == t.Revision && strings.HasPrefix(t.BaseRef, "agent/") && len(t.Diagnostics) <= 12000) && t.Number > 0 && (t.Run == "" || domain.ValidOrcaRunID(t.Run)) && domain.ValidWorkPlanPrerequisites(t.Prerequisites) &&
@@ -123,6 +130,9 @@ func (q *Queue) AwaitPatch(ctx context.Context, t Ticket, bind func(Receipt) err
 		return q.schedule(ctx, t, bind)
 	}
 	t.RouteSHA = q.route.hash()
+	if t.RequiredNode != "" && (q.node == nil || q.node.Name != t.RequiredNode) {
+		return nil, fmt.Errorf("required node mismatch")
+	}
 	if t.Run != "" && t.Run != q.route.Run {
 		return nil, fmt.Errorf("approved Run mismatch")
 	}
@@ -145,7 +155,7 @@ func (q *Queue) AwaitPatch(ctx context.Context, t Ticket, bind func(Receipt) err
 		return nil, err
 	}
 	renewAt := time.Now().Add(ticketRenewEvery)
-	if err := publish(dir, TicketFile, t); err != nil {
+	if err := publishTicket(dir, t); err != nil {
 		return nil, fmt.Errorf("write approved Orca ticket: %w", err)
 	}
 	var boundReceipt Receipt
@@ -275,6 +285,9 @@ func loadTicket(dir string) (Ticket, error) {
 	}
 	if err := readJSON(filepath.Join(dir, TicketFile), maxTicketBytes, &t); err != nil {
 		return t, err
+	}
+	if err := hydrateTicket(dir, &t); err != nil {
+		return Ticket{}, err
 	}
 	if !t.valid() || filepath.Base(dir) != t.AttemptID {
 		return Ticket{}, fmt.Errorf("invalid approved Orca ticket")

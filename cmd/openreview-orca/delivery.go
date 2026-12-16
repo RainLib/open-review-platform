@@ -6,7 +6,11 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"log"
+	"net/http"
 	"os"
+	"strings"
+	"time"
 
 	"github.com/RainLib/open-review-platform/internal/agentadapter"
 	"github.com/RainLib/open-review-platform/internal/orcafleet"
@@ -19,7 +23,14 @@ func runDelivery(ctx context.Context, args []string) error {
 	}
 	action := args[0]
 	flags := flag.NewFlagSet(action, flag.ContinueOnError)
+	addr := flags.String("listen", "127.0.0.1:9089", "receiver loopback address behind TLS proxy")
+	endpoint := flags.String("endpoint", "", "trusted HTTPS receiver origin")
+	remote := flags.Bool("remote-collection", false, "require authenticated node uploads")
+	previous := flags.String("previous", "", "revoked attempt")
+	source := flags.String("source-node", "", "previous fleet node")
+	sha := flags.String("sha", "", "confirmed checkpoint hash")
 	html := flags.Bool("html", false, "render private node snapshot as HTML")
+	proposals := flags.Bool("thread-proposals", false, "offer the node-scoped proposal socket to native Workers")
 	questions := flags.Bool("questions", false, "relay marked Orca business questions")
 	node := flags.String("node", "", "fleet node name")
 	metrics := flags.String("file", "", "fresh resource sample JSON")
@@ -35,6 +46,22 @@ func runDelivery(ctx context.Context, args []string) error {
 	}
 	if flags.NArg() != 0 {
 		return fmt.Errorf("unexpected positional arguments")
+	}
+	token := os.Getenv("ORCA_COLLECTOR_TOKEN")
+	if action == "collect" {
+		c := orcafleet.Collector{Endpoint: *endpoint, Root: *mount, Token: token, MetricsFile: *metrics}
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		for {
+			if e := c.Collect(ctx); e != nil {
+				log.Printf("collection unavailable: %v", e)
+			}
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-ticker.C:
+			}
+		}
 	}
 	if action == "verifier" {
 		h, err := agentadapter.VerificationDigest(*verifier)
@@ -57,13 +84,41 @@ func runDelivery(ctx context.Context, args []string) error {
 		}
 		return json.NewEncoder(os.Stdout).Encode(report)
 	}
+	pool := q
 	if *node != "" || action != "pause" && action != "resume" {
 		q, err = q.NodeQueue(*node)
 		if err != nil {
 			return err
 		}
 	}
+	var vault *orcafleet.Vault
+	if action == "receive" || action == "restore" || *remote {
+		vault, err = orcafleet.NewVault(os.Getenv("ORCA_SNAPSHOT_KEY"))
+		if err != nil {
+			return err
+		}
+	}
 	switch action {
+	case "restore":
+		old, e := pool.NodeQueue(*source)
+		if e != nil {
+			return e
+		}
+		return vault.Restore(old, q, *previous, *attempt, *sha)
+	case "receive":
+		if !strings.HasPrefix(*addr, "127.0.0.1:") {
+			return fmt.Errorf("receiver requires loopback")
+		}
+		handler, e := vault.Receiver(q, token)
+		if e != nil {
+			return e
+		}
+		server := http.Server{Addr: *addr, Handler: handler, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: time.Minute}
+		go func() { <-ctx.Done(); server.Close() }()
+		if e = server.ListenAndServe(); e != http.ErrServerClosed {
+			return e
+		}
+		return nil
 	case "drain":
 		return q.Drain()
 	case "metrics":
@@ -90,6 +145,8 @@ func runDelivery(ctx context.Context, args []string) error {
 		return nil
 	case "serve":
 		c.Questions = *questions
+		c.ThreadProposals = *proposals
+		c.Vault = vault
 		return c.Serve(ctx, q, *mount)
 	case "status", "recover":
 		id, err := uuid.Parse(*attempt)

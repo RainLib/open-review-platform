@@ -42,6 +42,8 @@ func (r Resolver) ScanIssues(ctx context.Context, s domain.IssueScan) ([]domain.
 		params.Set("updated_after", since)
 	}
 	var rows []struct {
+		Assignees                       []json.RawMessage
+		Assignee                        *json.RawMessage
 		Number, IID                     int
 		Title, Body, Description, State string
 		Updated                         time.Time `json:"updated_at"`
@@ -88,7 +90,7 @@ func (r Resolver) ScanIssues(ctx context.Context, s domain.IssueScan) ([]domain.
 		if len(description) > 30000 {
 			description = description[:30000]
 		}
-		e := domain.ProviderIssueEvent{Provider: s.Provider, APIBaseURL: s.APIBaseURL, InstallationExternalID: s.InstallationExternalID, Repository: s.Repository, EventName: "issue-reconciliation", Action: action, IssueNumber: number, Title: string(title), Body: string(description), Author: author, AuthorType: "User", ReceivedAt: time.Now().UTC(), SourceTime: row.Updated, ScanClaimID: s.ID}
+		e := domain.ProviderIssueEvent{AssigneeIDs: domain.IssueAssigneeIDs(row.Assignees, row.Assignee, nil), Assigned: len(row.Assignees) > 0 || row.Assignee != nil, Provider: s.Provider, APIBaseURL: s.APIBaseURL, InstallationExternalID: s.InstallationExternalID, Repository: s.Repository, EventName: "issue-reconciliation", Action: action, IssueNumber: number, Title: string(title), Body: string(description), Author: author, AuthorType: "User", ReceivedAt: time.Now().UTC(), SourceTime: row.Updated, ScanClaimID: s.ID}
 		for _, raw := range row.Labels {
 			var label string
 			if s.Provider == domain.ProviderGitHub {
@@ -107,4 +109,25 @@ func (r Resolver) ScanIssues(ctx context.Context, s domain.IssueScan) ([]domain.
 		events = append(events, e)
 	}
 	return events, len(rows) >= 20, nil
+}
+
+// CheckPlannerParent reuses source capture's origin, revision and open-Issue checks.
+func (r Resolver) CheckPlannerParent(ctx context.Context, j domain.ReviewJob, revision, label string) error {
+	if r.Resolver == nil || label == "" {
+		return ErrIssueSourceStale
+	}
+	token, e := r.Resolver.Resolve(ctx, j)
+	if e != nil || token == "" {
+		return ErrIssueSourceStale
+	}
+	s, e := r.readIssue(ctx, domain.AgentTask{Provider: j.Provider, APIBaseURL: j.APIBaseURL, Repository: j.Repository, OriginNumber: j.ReviewNumber, OriginKind: "issue", OriginRevision: revision}, token)
+	if e != nil {
+		return e
+	}
+	for _, v := range s.Labels {
+		if v == label && !strings.Contains(s.Body, domain.WorkPlanMarkerPrefix) {
+			return nil
+		}
+	}
+	return ErrIssueSourceStale
 }

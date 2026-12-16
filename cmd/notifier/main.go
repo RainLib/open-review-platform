@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -41,9 +43,24 @@ func main() {
 		log.Fatal(err)
 	}
 	defer consumer.Close()
+	addr := os.Getenv("OPENREVIEW_DM_REPLY_ADDR")
+	if addr != "" {
+		listener, err := net.Listen("tcp", addr)
+		if err != nil {
+			log.Fatal(err)
+		}
+		server := &http.Server{Handler: notification.ReplyHandler{Store: database, Resolver: notification.EnvResolver{}}.Routes(), ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 8 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10}
+		defer server.Close()
+		go func() {
+			if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				slog.Error("private reply listener stopped")
+				cancel()
+			}
+		}()
+	}
 	service := notification.Service{
 		Store:  database,
-		Sender: notification.Sender{Resolver: notification.EnvResolver{}},
+		Sender: notification.Sender{Resolver: notification.EnvResolver{}, EnableReplies: addr != ""},
 	}
 	reporter := &health.Reporter{
 		Store: database, WorkerID: health.EnvironmentWorkerID("NOTIFIER_WORKER_ID", "notifier"),
@@ -51,6 +68,10 @@ func main() {
 		Interval: 15 * time.Second,
 	}
 	go reporter.Run(ctx)
+	if addr != "" {
+		go (notification.FeedbackWorker{Store: database, Sender: service.Sender}).Run(ctx)
+	}
+	go (notification.DutyWorker{Store: database, Sender: service.Sender, AppURL: os.Getenv("OPEN_REVIEW_APP_URL")}).Run(ctx)
 	if err := consumer.Consume(ctx, notificationQueue, notificationConsumer, func(ctx context.Context, body []byte) error {
 		done := reporter.BeginTask()
 		defer done()

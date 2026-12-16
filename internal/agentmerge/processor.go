@@ -33,6 +33,7 @@ type Store interface {
 }
 
 type Processor struct {
+	ManagedConnections   []uuid.UUID
 	preview              bool
 	TrustedGitLabVersion string
 	Store                Store
@@ -55,7 +56,7 @@ func (p Processor) PreviewOnce(ctx context.Context) (bool, error) {
 	if !ok {
 		return false, errors.New("preview store unavailable")
 	}
-	t, err := db.NextMergePreview(ctx, store.AgentMergeScope{GitHubAPIBase: p.TrustedAPIBase, GitLabAPIBase: p.TrustedGitLabAPIBase, GitLabRepositories: slices.Collect(maps.Keys(p.TrustedGitLabProjectIDs))})
+	t, err := db.NextMergePreview(ctx, store.AgentMergeScope{ManagedConnections: p.ManagedConnections, GitHubAPIBase: p.TrustedAPIBase, GitLabAPIBase: p.TrustedGitLabAPIBase, GitLabRepositories: slices.Collect(maps.Keys(p.TrustedGitLabProjectIDs))})
 	if errors.Is(err, store.ErrNoQueuedAgentTask) {
 		return false, nil
 	}
@@ -71,7 +72,7 @@ func (p Processor) PreviewOnce(ctx context.Context) (bool, error) {
 }
 
 func (p Processor) RunOnce(ctx context.Context) (bool, error) {
-	target, err := p.Store.ClaimAgentMerge(ctx, p.WorkerID, store.AgentMergeScope{
+	target, err := p.Store.ClaimAgentMerge(ctx, p.WorkerID, store.AgentMergeScope{ManagedConnections: p.ManagedConnections,
 		GitHubAPIBase: p.TrustedAPIBase, GitLabAPIBase: p.TrustedGitLabAPIBase,
 		GitLabRepositories: slices.Collect(maps.Keys(p.TrustedGitLabProjectIDs)),
 	})
@@ -123,12 +124,27 @@ type pull struct {
 	} `json:"base"`
 }
 
+func managedMerge(j domain.ReviewJob) bool {
+	return j.InstallationID != uuid.Nil && j.CredentialRef == "bot:"+j.InstallationID.String()
+}
+func (p Processor) mergeToken(ctx context.Context, j domain.ReviewJob) (string, error) {
+	if !managedMerge(j) {
+		return p.Resolver.Resolve(ctx, j)
+	}
+	scoped, ok := p.Resolver.(interface {
+		ResolveMerge(context.Context, domain.ReviewJob) (string, error)
+	})
+	if !ok {
+		return "", errors.New("independent merge identity required")
+	}
+	return scoped.ResolveMerge(ctx, j)
+}
 func (p Processor) process(ctx context.Context, t store.AgentWorkflowTarget) (string, string) {
 	if t.Job.Provider == domain.ProviderGitLab {
 		return p.processGitLab(ctx, t)
 	}
 	j := t.Job
-	if p.Resolver == nil || j.Provider != domain.ProviderGitHub || j.CredentialRef != "github-app" || j.TenantID == uuid.Nil || j.InstallationID == uuid.Nil || t.Task.ID == uuid.Nil || t.Attempt.ID == uuid.Nil || !t.Task.Workflow.Enabled || t.Acceptance.Decision == "changes_requested" || t.Acceptance.State == "superseded" || j.InstallationExternalID == "" || j.ReviewNumber < 1 || j.ReviewNumber != t.Attempt.PullRequestNumber || t.Attempt.TaskID != t.Task.ID || t.Acceptance.TaskID != t.Task.ID || t.Acceptance.AttemptID != t.Attempt.ID || t.Attempt.State != "succeeded" || t.Attempt.BranchName != t.Task.ExecutionBranch || t.Attempt.HeadSHA != t.Acceptance.HeadSHA || j.HeadSHA != t.Acceptance.HeadSHA || j.HeadRef != t.Attempt.BranchName || !validSHA(t.Acceptance.HeadSHA) || !validSHA(j.BaseSHA) || j.BaseRef == "" || j.Repository != t.Task.Repository || j.Provider != t.Task.Provider || j.APIBaseURL != t.Task.APIBaseURL || j.InstallationID != t.Task.InstallationID || j.TenantID != t.Task.TenantID {
+	if p.Resolver == nil || j.Provider != domain.ProviderGitHub || (j.CredentialRef != "github-app" && !managedMerge(j)) || j.TenantID == uuid.Nil || j.InstallationID == uuid.Nil || t.Task.ID == uuid.Nil || t.Attempt.ID == uuid.Nil || !t.Task.Workflow.Enabled || t.Acceptance.Decision == "changes_requested" || t.Acceptance.State == "superseded" || j.InstallationExternalID == "" || j.ReviewNumber < 1 || j.ReviewNumber != t.Attempt.PullRequestNumber || t.Attempt.TaskID != t.Task.ID || t.Acceptance.TaskID != t.Task.ID || t.Acceptance.AttemptID != t.Attempt.ID || t.Attempt.State != "succeeded" || t.Attempt.BranchName != t.Task.ExecutionBranch || t.Attempt.HeadSHA != t.Acceptance.HeadSHA || j.HeadSHA != t.Acceptance.HeadSHA || j.HeadRef != t.Attempt.BranchName || !validSHA(t.Acceptance.HeadSHA) || !validSHA(j.BaseSHA) || j.BaseRef == "" || j.Repository != t.Task.Repository || j.Provider != t.Task.Provider || j.APIBaseURL != t.Task.APIBaseURL || j.InstallationID != t.Task.InstallationID || j.TenantID != t.Task.TenantID {
 		return "blocked", ""
 	}
 	installationID, err := strconv.ParseInt(j.InstallationExternalID, 10, 64)
@@ -149,7 +165,10 @@ func (p Processor) process(ctx context.Context, t store.AgentWorkflowTarget) (st
 			return "blocked", ""
 		}
 	}
-	token, err := p.Resolver.Resolve(ctx, j)
+	token, err := p.mergeToken(ctx, j)
+	if managedMerge(j) && (err != nil || token == "") {
+		return "blocked", ""
+	}
 	if err != nil || token == "" {
 		return "retry", ""
 	}

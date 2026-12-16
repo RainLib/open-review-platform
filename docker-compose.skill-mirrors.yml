@@ -1,0 +1,12 @@
+# Optional overlay. Mount the administrator-provisioned mirror tree read-only.
+services:
+  control-api:
+    environment:
+      OPEN_REVIEW_SKILL_MIRRORS: /var/lib/openreview/skill-mirrors
+    volumes:
+      - type: bind
+        source: ${OPEN_REVIEW_SKILL_MIRRORS:?Set the absolute host mirror directory}
+        target: /var/lib/openreview/skill-mirrors
+        read_only: true
+        bind:
+          create_host_path: false

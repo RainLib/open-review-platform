@@ -55,6 +55,7 @@ func (pipeline Pipeline) CheckOrcaExecutionReady(ctx context.Context) error {
 
 func (pipeline Pipeline) importOrcaCandidate(ctx context.Context, workspace string, submission Submission, deadline time.Time, pins []workspacedeps.Pin) error {
 	ticket := orcaexec.Ticket{
+		Skills:     submission.Skills,
 		Repository: orcaRepository(submission), AttemptID: submission.AttemptID,
 		Origin: submission.Task.OriginKind, Number: submission.Task.OriginNumber, Revision: submission.Task.OriginRevision,
 		BaseRef: submission.Task.SourceBaseRef, BaseSHA: strings.ToLower(submission.Task.SourceBaseSHA),

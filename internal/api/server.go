@@ -54,6 +54,7 @@ type Server struct {
 	artifactCipher                   *governance.ArtifactCipher
 	providerOAuthCipher              *providercredentials.Cipher
 	agentTaskAdapterSecret           string
+	orcaCallbacks                    map[string]string
 	agentTaskLeaseDuration           time.Duration
 }
 
@@ -242,6 +243,8 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/tenants/{slug}/review-config-change-requests/{requestID}/decision", s.decideReviewConfigChange)
 	mux.HandleFunc("GET /v1/tenants/{slug}/model-probes", s.listModelProbes)
 	mux.HandleFunc("POST /v1/tenants/{slug}/model-probes", s.requestModelProbe)
+	mux.HandleFunc("GET /v1/tenants/{slug}/notification-destinations/{destinationID}/identities", s.notificationIdentities)
+	mux.HandleFunc("PUT /v1/tenants/{slug}/notification-destinations/{destinationID}/identities", s.notificationIdentities)
 	mux.HandleFunc("POST /v1/tenants/{slug}/notification-destinations", s.createNotificationDestination)
 	mux.HandleFunc("GET /v1/tenants/{slug}/notification-destinations", s.listNotificationDestinations)
 	mux.HandleFunc("PATCH /v1/tenants/{slug}/notification-destinations/{destinationID}", s.updateNotificationDestination)
@@ -276,6 +279,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/tenants/{slug}/work-plan-repository-groups", s.workPlanRepositoryGroups)
 	mux.HandleFunc("PUT /v1/tenants/{slug}/work-plan-repository-groups", s.workPlanRepositoryGroups)
 	mux.HandleFunc("GET /v1/tenants/{slug}/work-plans", s.workPlans)
+	mux.HandleFunc("POST /v1/tenants/{slug}/work-plan-skills", s.workPlanSkills)
 	mux.HandleFunc("POST /v1/tenants/{slug}/work-plans", s.workPlans)
 	mux.HandleFunc("GET /v1/tenants/{slug}/work-plans/{planID}", s.workPlans)
 	mux.HandleFunc("PUT /v1/tenants/{slug}/work-plans/{planID}", s.workPlans)
@@ -292,12 +296,21 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/tenants/{slug}/agent-tasks", s.createAgentTask)
 	mux.HandleFunc("GET /v1/tenants/{slug}/agent-tasks", s.listAgentTasks)
 	mux.HandleFunc("GET /v1/tenants/{slug}/agent-tasks/{taskID}", s.getAgentTask)
+	mux.HandleFunc("GET /v1/tenants/{slug}/agent-tasks/{taskID}/assignments", s.getAssignments)
+	mux.HandleFunc("POST /v1/tenants/{slug}/agent-tasks/{taskID}/notes", s.consoleNote)
+	mux.HandleFunc("GET /v1/tenants/{slug}/skill-console", s.skillConsole)
+	mux.HandleFunc("POST /v1/tenants/{slug}/skill-console", s.skillConsole)
+	mux.HandleFunc("GET /v1/tenants/{slug}/orca-operations", s.orcaOperations)
+	mux.HandleFunc("POST /v1/tenants/{slug}/orca-operations", s.orcaOperations)
+	mux.HandleFunc("GET /v1/tenants/{slug}/orca-nodes", s.consoleNodes)
+	mux.HandleFunc("POST /v1/tenants/{slug}/orca-nodes", s.consoleNodes)
 	mux.HandleFunc("POST /v1/tenants/{slug}/agent-tasks/{taskID}/retry-source", s.retryAgentTaskSource)
 	mux.HandleFunc("POST /v1/tenants/{slug}/agent-tasks/{taskID}/plans", s.createAgentTaskPlan)
 	mux.HandleFunc("POST /v1/tenants/{slug}/agent-tasks/{taskID}/plans/{planID}/approve", s.approveAgentTaskPlan)
 	mux.HandleFunc("POST /v1/tenants/{slug}/agent-tasks/{taskID}/cancel", s.cancelAgentTask)
 	mux.HandleFunc("POST /v1/tenants/{slug}/agent-tasks/{taskID}/acceptance", s.decideAgentTaskAcceptance)
 	mux.HandleFunc("POST /v1/tenants/{slug}/agent-tasks/{taskID}/sessions", s.manageAgentSession)
+	mux.HandleFunc("POST /v1/tenants/{slug}/personal-orca", s.personalOrca)
 	mux.HandleFunc("POST /v1/tenants/{slug}/agent-tasks/{taskID}/retry-checks", s.retryAgentTaskChecks)
 	mux.HandleFunc("POST /v1/tenants/{slug}/rule-exceptions", s.createRuleException)
 	mux.HandleFunc("GET /v1/tenants/{slug}/rule-exceptions", s.listRuleExceptions)
@@ -321,6 +334,10 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/tenants/{slug}/runs/{runID}/schedules", s.createReviewSchedule)
 	mux.HandleFunc("POST /v1/tenants/{slug}/review-schedules/{scheduleID}/cancel", s.cancelReviewSchedule)
 	mux.HandleFunc("GET /v1/tenants/{slug}/runs/{runID}/events", s.streamRunEvents)
+	mux.HandleFunc("GET /v1/tenants/{slug}/bots", s.botConsole)
+	mux.HandleFunc("POST /v1/tenants/{slug}/bots", s.botConsole)
+	mux.HandleFunc("POST /v1/bot-connectors/{id}/sync", s.botSync)
+	mux.HandleFunc("POST /v1/bot-connectors/{id}/hook", s.botWebhook)
 	mux.HandleFunc("POST /v1/webhooks/github", s.githubWebhook)
 	mux.HandleFunc("POST /v1/webhooks/gitlab", s.gitlabWebhook)
 	mux.HandleFunc("POST /v1/agent-adapter/events", s.agentTaskAdapterEvent)
@@ -343,8 +360,34 @@ type agentTaskAutomaticAdmissionStore interface {
 	ProcessAutomaticAgentTask(context.Context, domain.ProviderIssueEvent) (domain.AgentTaskCommandOutcome, error)
 }
 
+func (s *Server) SetOrcaCallbacks(keys map[string]string, lease time.Duration) {
+	s.orcaCallbacks = keys
+	s.agentTaskLeaseDuration = lease
+}
+
+func (s *Server) verifyAdapter(r *http.Request, body []byte) bool {
+	secret := s.agentTaskAdapterSecret
+	if s.orcaCallbacks != nil {
+		var input struct {
+			AttemptID uuid.UUID `json:"attempt_id"`
+		}
+		db, ok := s.store.(interface {
+			OrcaAttemptBinding(context.Context, uuid.UUID) (string, error)
+		})
+		if !ok || json.Unmarshal(body, &input) != nil || input.AttemptID == uuid.Nil {
+			return false
+		}
+		binding, err := db.OrcaAttemptBinding(r.Context(), input.AttemptID)
+		if err != nil {
+			return false
+		}
+		secret = s.orcaCallbacks[binding]
+	}
+	return len(secret) >= 32 && agentadapter.Verify(secret, r.Header.Get(agentadapter.HeaderTimestamp), r.Header.Get(agentadapter.HeaderSignature), body, s.now(), 5*time.Minute)
+}
+
 func (s *Server) agentTaskAdapterStart(w http.ResponseWriter, r *http.Request) {
-	if s.agentTaskAdapterSecret == "" {
+	if s.agentTaskAdapterSecret == "" && s.orcaCallbacks == nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "agent adapter start gate is not configured"})
 		return
 	}
@@ -352,7 +395,7 @@ func (s *Server) agentTaskAdapterStart(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	if !agentadapter.Verify(s.agentTaskAdapterSecret, r.Header.Get(agentadapter.HeaderTimestamp), r.Header.Get(agentadapter.HeaderSignature), body, s.now(), 5*time.Minute) {
+	if !s.verifyAdapter(r, body) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid agent adapter signature"})
 		return
 	}
@@ -389,7 +432,7 @@ func (s *Server) agentTaskAdapterStart(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) agentTaskAdapterEvent(w http.ResponseWriter, r *http.Request) {
-	if s.agentTaskAdapterSecret == "" {
+	if s.agentTaskAdapterSecret == "" && s.orcaCallbacks == nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "agent adapter callback is not configured"})
 		return
 	}
@@ -397,7 +440,7 @@ func (s *Server) agentTaskAdapterEvent(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	if !agentadapter.Verify(s.agentTaskAdapterSecret, r.Header.Get(agentadapter.HeaderTimestamp), r.Header.Get(agentadapter.HeaderSignature), body, s.now(), 5*time.Minute) {
+	if !s.verifyAdapter(r, body) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid agent adapter signature"})
 		return
 	}
@@ -3975,7 +4018,39 @@ func (s *Server) listAgentTasks(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	page, err := s.store.ListAgentTasks(r.Context(), principal.Subject, r.PathValue("slug"), limit, before)
+	list := s.store.ListAgentTasks
+	waiting := r.URL.Query().Get("waiting")
+	if len(r.URL.Query()["waiting"]) > 1 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "ambiguous task queue"})
+		return
+	}
+	switch waiting {
+	case "":
+	case "human":
+		db, ok := s.store.(interface {
+			ListAgentTasksWaiting(context.Context, string, string, int, uuid.UUID) (domain.AgentTaskPage, error)
+		})
+		if !ok {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "human queue unavailable"})
+			return
+		}
+		list = db.ListAgentTasksWaiting
+	case "mine", "unassigned", "escalated", "delivery":
+		db, ok := s.store.(interface {
+			ListAgentTasksAssigned(context.Context, string, string, int, uuid.UUID, string) (domain.AgentTaskPage, error)
+		})
+		if !ok {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "assignment queue unavailable"})
+			return
+		}
+		list = func(ctx context.Context, actor, slug string, limit int, before uuid.UUID) (domain.AgentTaskPage, error) {
+			return db.ListAgentTasksAssigned(ctx, actor, slug, limit, before, waiting)
+		}
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown task queue"})
+		return
+	}
+	page, err := list(r.Context(), principal.Subject, r.PathValue("slug"), limit, before)
 	if errors.Is(err, store.ErrForbidden) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "tenant not found"})
 		return
@@ -5574,6 +5649,9 @@ func (s *Server) githubWebhook(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid webhook signature"})
 		return
 	}
+	s.githubEvent(w, r.WithContext(store.WebhookContext(r.Context(), uuid.Nil, 0)), body)
+}
+func (s *Server) githubEvent(w http.ResponseWriter, r *http.Request, body []byte) {
 	switch r.Header.Get("X-GitHub-Event") {
 	case "pull_request":
 		event, accepted, err := webhook.NormalizeGitHub(r.Header.Get("X-GitHub-Delivery"), "pull_request", body, s.now())
@@ -5653,7 +5731,7 @@ func (s *Server) providerIssue(ctx context.Context, w http.ResponseWriter, norma
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	if event.IsGitHubLabelAddition() || event.Action == "unlabeled" || event.Action == "closed" || event.Action == "close" {
+	if event.Action == "assigned" || event.Action == "unassigned" || event.IsGitHubLabelAddition() || event.Action == "unlabeled" || event.Action == "closed" || event.Action == "close" {
 		// A delayed label delivery can carry older Issue text. Only lifecycle
 		// events may replace the retained triage analysis.
 		outcome, ok := s.admitAutomaticAgentTask(ctx, w, event)
@@ -5682,12 +5760,13 @@ func (s *Server) providerIssue(ctx context.Context, w http.ResponseWriter, norma
 		return
 	}
 	// A retry can recover an admission failure after triage committed.
-	if _, ok := s.admitAutomaticAgentTask(ctx, w, event); !ok {
+	auto, ok := s.admitAutomaticAgentTask(ctx, w, event)
+	if !ok {
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"accepted": !outcome.Skipped, "duplicate": outcome.Duplicate, "skipped": outcome.Skipped,
-		"reason": outcome.Reason, "job_id": outcome.Job.ID,
+		"reason": outcome.Reason, "job_id": outcome.Job.ID, "task_id": auto.TaskID,
 	})
 }
 
@@ -5775,7 +5854,7 @@ func (s *Server) providerAgentTaskComment(ctx context.Context, w http.ResponseWr
 	if parsed.Kind == interaction.Stop {
 		command = "cancel"
 	}
-	if parseErr != nil || (parsed.Kind != interaction.Implement && parsed.Kind != interaction.Approve && parsed.Kind != interaction.Cancel && parsed.Kind != interaction.Stop && parsed.Kind != interaction.Status) || ((parsed.Kind == interaction.Cancel || parsed.Kind == interaction.Stop || parsed.Kind == interaction.Status) && parsed.Target != "") {
+	if parseErr != nil || (parsed.Kind != interaction.Help && parsed.Kind != interaction.Implement && parsed.Kind != interaction.Approve && parsed.Kind != interaction.Cancel && parsed.Kind != interaction.Stop && parsed.Kind != interaction.Status) || ((parsed.Kind == interaction.Cancel || parsed.Kind == interaction.Stop || parsed.Kind == interaction.Status) && parsed.Target != "") {
 		command, normalized = "invalid", strings.TrimSpace(event.Body)
 	}
 	if action, safe, ok := domain.ParseSessionCommand(event.Body); ok {
@@ -5865,6 +5944,9 @@ func (s *Server) gitlabWebhook(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid webhook token"})
 		return
 	}
+	s.gitlabEvent(w, r.WithContext(store.WebhookContext(r.Context(), uuid.Nil, 0)), body)
+}
+func (s *Server) gitlabEvent(w http.ResponseWriter, r *http.Request, body []byte) {
 	deliveryID := r.Header.Get("X-Gitlab-Event-UUID")
 	switch r.Header.Get("X-Gitlab-Event") {
 	case "Merge Request Hook":

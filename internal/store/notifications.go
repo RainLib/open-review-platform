@@ -115,6 +115,9 @@ func (s *PostgresStore) RequestNotificationTest(ctx context.Context, actor, tena
 	if err != nil {
 		return domain.NotificationDeliverySummary{}, fmt.Errorf("load notification destination for test: %w", err)
 	}
+	if destination.Provider.Direct() {
+		return domain.NotificationDeliverySummary{}, ErrInvalidNotification
+	}
 	if destination.Revision != input.ExpectedRevision {
 		return domain.NotificationDeliverySummary{}, ErrRevisionConflict
 	}
@@ -181,6 +184,9 @@ func (s *PostgresStore) CreateNotificationRoute(ctx context.Context, actor, tena
 	defer func() { _ = tx.Rollback(ctx) }()
 	if _, err := tx.Exec(ctx, `SELECT id FROM tenants WHERE id = $1 FOR UPDATE`, tenantID); err != nil {
 		return domain.NotificationRoute{}, fmt.Errorf("lock notification route tenant: %w", err)
+	}
+	if err := validateDestinationTopics(ctx, tx, tenantID, input.DestinationID, input.EventTypes); err != nil {
+		return domain.NotificationRoute{}, err
 	}
 	var priority int
 	if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(priority), 0) + 1 FROM notification_routes WHERE tenant_id = $1`, tenantID).Scan(&priority); err != nil {
@@ -378,6 +384,19 @@ func (s *PostgresStore) UpdateNotificationRoute(ctx context.Context, actor, tena
 	}
 	if role != "owner" && role != "admin" {
 		return domain.NotificationRoute{}, ErrForbidden
+	}
+	if input.EventTypes != nil {
+		var dest uuid.UUID
+		err = tx.QueryRow(ctx, "SELECT destination_id FROM notification_routes WHERE id=$1 AND tenant_id=$2", routeID, tenantID).Scan(&dest)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.NotificationRoute{}, ErrNotFound
+		}
+		if err != nil {
+			return domain.NotificationRoute{}, err
+		}
+		if err = validateDestinationTopics(ctx, tx, tenantID, dest, *input.EventTypes); err != nil {
+			return domain.NotificationRoute{}, err
+		}
 	}
 	var result domain.NotificationRoute
 	err = tx.QueryRow(ctx, `
@@ -844,13 +863,36 @@ func severityRank(value string) int {
 	}
 }
 
+func dutyTopic(topic string) bool {
+	return topic == "agent.task.assigned" || topic == "agent.task.reminder" || topic == "agent.task.escalated"
+}
+
+func validateDestinationTopics(ctx context.Context, tx pgx.Tx, tenant, id uuid.UUID, topics []string) error {
+	var provider domain.NotificationProvider
+	err := tx.QueryRow(ctx, "SELECT provider FROM notification_destinations WHERE tenant_id=$1 AND id=$2", tenant, id).Scan(&provider)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if provider.Direct() {
+		for _, topic := range topics {
+			if !dutyTopic(topic) {
+				return ErrInvalidNotification
+			}
+		}
+	}
+	return nil
+}
+
 func validNotificationEvents(events []string) bool {
-	if len(events) == 0 || len(events) > len(terminalNotificationTopics) {
+	if len(events) == 0 || len(events) > len(terminalNotificationTopics)+3 {
 		return false
 	}
 	seen := make(map[string]struct{}, len(events))
 	for _, event := range events {
-		if _, ok := terminalNotificationTopics[event]; !ok {
+		if _, ok := terminalNotificationTopics[event]; !ok && !dutyTopic(event) {
 			return false
 		}
 		if _, duplicate := seen[event]; duplicate {
@@ -867,6 +909,9 @@ func validNotificationRoutePreview(input domain.NotificationRoutePreviewInput) b
 	}
 	if strings.ContainsAny(input.Repository, "*?#[]") || strings.ContainsAny(input.TargetBranch, "*?#[]") {
 		return false
+	}
+	if dutyTopic(input.EventType) {
+		return true
 	}
 	if _, ok := terminalNotificationTopics[input.EventType]; !ok {
 		return false
@@ -890,7 +935,7 @@ func notificationRouteMatches(route domain.NotificationRoute, destination domain
 	if !routeGlobMatches(route.BranchGlob, event.TargetBranch) {
 		return false, "target branch does not match the route scope"
 	}
-	if event.FindingCount > 0 && severityRank(event.HighestSeverity) < severityRank(route.MinSeverity) {
+	if !dutyTopic(event.Type) && event.FindingCount > 0 && severityRank(event.HighestSeverity) < severityRank(route.MinSeverity) {
 		return false, fmt.Sprintf("highest severity %s is below the %s threshold", event.HighestSeverity, route.MinSeverity)
 	}
 	return true, notificationRouteMatchReason(event)
@@ -908,7 +953,7 @@ func notificationRoutePreviewDecision(route domain.NotificationRoute, destinatio
 }
 
 func notificationRouteMatchReason(event domain.NotificationEvent) string {
-	if event.FindingCount == 0 {
+	if dutyTopic(event.Type) || event.FindingCount == 0 {
 		return "event and scope match; no finding threshold applies"
 	}
 	return "event, repository, branch, and severity match"

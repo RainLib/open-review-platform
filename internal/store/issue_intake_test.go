@@ -44,6 +44,11 @@ func TestIssueIntakeShadowAndWithdrawal(t *testing.T) {
 	exec(`UPDATE agent_issue_intake SET shadow=false WHERE installation_id=$1`, n.InstallationID)
 	exec(`INSERT INTO work_plan_repository_groups(tenant_id,parent_installation_id,parent_repository,parent_provider_repository_id,members)
  VALUES($1,$2,$3,'parent','[]')`, manual.TenantID, n.InstallationID, n.Repository)
+	e.Assigned = true
+	if send().Accepted {
+		t.Fatal("assigned Issue must stay with employee")
+	}
+	e.Assigned = false
 	e.Labels = []string{"cloud", "openreview:plan"}
 	if send().Accepted {
 		t.Fatal("aggregate parent was also admitted to coding")

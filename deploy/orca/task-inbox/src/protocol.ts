@@ -45,8 +45,14 @@ export type SessionResult =
   | { status: 'ready'; sessions: WorktreeSession[]; truncated: boolean }
   | { status: 'stale' | 'unavailable' }
 
+export type PersonalQueue = {
+  subject: string
+  tasks: { id: string; label: string; state: string; command: string }[]
+}
+
 declare module 'orca' {
   interface PluginRequests {
+    'inbox.personal': { input: { offset: number }; output: PersonalQueue }
     'inbox.refresh': { input: InboxOptions; output: Inbox }
     'inbox.dismiss': { input: { snapshot: string }; output: null }
     'inbox.lookup': { input: { issue: string }; output: Lookup }

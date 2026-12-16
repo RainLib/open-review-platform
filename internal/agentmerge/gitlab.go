@@ -79,7 +79,7 @@ func (p Processor) processGitLab(ctx context.Context, t store.AgentWorkflowTarge
 	}
 	const prefix = "secret://provider/gitlab-oauth/"
 	credentialID, err := uuid.Parse(strings.TrimPrefix(j.CredentialRef, prefix))
-	if !strings.HasPrefix(j.CredentialRef, prefix) || err != nil || credentialID == uuid.Nil || j.CredentialRef != prefix+credentialID.String() {
+	if !managedMerge(j) && (!strings.HasPrefix(j.CredentialRef, prefix) || err != nil || credentialID == uuid.Nil || j.CredentialRef != prefix+credentialID.String()) {
 		return "blocked", ""
 	}
 	base, err := url.Parse(j.APIBaseURL)
@@ -99,7 +99,10 @@ func (p Processor) processGitLab(ctx context.Context, t store.AgentWorkflowTarge
 			return "blocked", ""
 		}
 	}
-	token, err := p.Resolver.Resolve(ctx, j)
+	token, err := p.mergeToken(ctx, j)
+	if managedMerge(j) && (err != nil || token == "") {
+		return "blocked", ""
+	}
 	if err != nil || token == "" {
 		return "retry", ""
 	}

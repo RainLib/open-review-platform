@@ -1,0 +1,90 @@
+.ob-center .ob-layout {
+  display: grid;
+  grid-template-columns: minmax(230px, 29%) minmax(0, 1fr);
+  gap: 22px;
+  align-items: start;
+}
+.ob-center .ob-list {
+  display: grid;
+  gap: 6px;
+  padding: 10px;
+  max-height: 68vh;
+  overflow: auto;
+}
+.ob-center .ob-list button {
+  display: grid;
+  gap: 6px;
+  padding: 16px;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.ob-center .ob-list button:hover {
+  background: var(--wash);
+}
+.ob-center .ob-list [aria-pressed="true"] {
+  border-color: var(--ls-accent);
+  background: var(--sel);
+}
+.ob-center small {
+  display: block;
+  color: var(--sub);
+}
+.ob-center :is(h2, h3, .ob-line, .ob-buttons, label, a) {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+}
+.ob-center .ob-line {
+  justify-content: space-between;
+}
+.ob-center .ob-stats,
+.ob-center .ob-commands {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+  gap: 12px;
+}
+.ob-center .ob-stats {
+  padding: 16px;
+  background: var(--wash);
+  border-radius: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.ob-center input:not([type="checkbox"]) {
+  padding: 9px 12px;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  flex: 1 1 150px;
+  max-width: 100%;
+}
+.ob-center input[type="checkbox"] {
+  accent-color: var(--ls-accent);
+  width: 16px;
+  height: 16px;
+}
+.ob-center dialog {
+  margin: auto;
+  width: min(445px, 90vw);
+  border: 1px solid var(--line);
+  padding: 24px;
+  border-radius: 18px;
+  background: var(--paper);
+  color: var(--ink);
+}
+.ob-center dialog::backdrop {
+  background: rgb(20 13 47 / 42%);
+}
+.ob-center [role="alert"] {
+  color: var(--ls-danger, var(--ink));
+}
+@media (max-width: 850px) {
+  .ob-center .ob-layout {
+    grid-template-columns: 1fr;
+  }
+  .ob-center .ob-list {
+    max-height: 235px;
+  }
+}

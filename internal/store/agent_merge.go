@@ -125,6 +125,7 @@ func mergeEvidenceTx(ctx context.Context, tx pgx.Tx, taskID, attemptID, runID uu
 }
 
 type AgentMergeScope struct {
+	ManagedConnections []uuid.UUID
 	GitHubAPIBase      string
 	GitLabAPIBase      string
 	GitLabRepositories []string
@@ -133,7 +134,9 @@ type AgentMergeScope struct {
 // Match the writer that can act on this origin and, on GitLab, this project.
 // A GitHub-only process must leave GitLab's queue and leases untouched.
 const agentMergeScopeSQL = `((t.provider='github' AND t.api_base_url=$1 AND $1<>'')
- OR (t.provider='gitlab' AND t.api_base_url=$2 AND $2<>'' AND t.repository=ANY($3::text[])))`
+ OR (t.provider='gitlab' AND t.api_base_url=$2 AND $2<>'' AND t.repository=ANY($3::text[])))
+ AND CASE WHEN coalesce(cardinality($4::uuid[]),0)=0 THEN NOT EXISTS(SELECT FROM bot_connections b WHERE b.id=t.installation_id)
+ ELSE t.installation_id=ANY($4::uuid[]) AND EXISTS(SELECT FROM bot_connections b WHERE b.id=t.installation_id AND b.enabled AND b.tenant_id=t.tenant_id) END`
 
 func (s *PostgresStore) ClaimAgentMerge(ctx context.Context, worker string, scope AgentMergeScope) (*AgentWorkflowTarget, error) {
 	if strings.TrimSpace(worker) == "" || len(worker) > 200 || scope.GitHubAPIBase == "" && (scope.GitLabAPIBase == "" || len(scope.GitLabRepositories) == 0) {
@@ -155,13 +158,13 @@ func (s *PostgresStore) ClaimAgentMerge(ctx context.Context, worker string, scop
  WHERE agent_merge_ledger.task_id=EXCLUDED.task_id AND agent_merge_ledger.head_sha=EXCLUDED.head_sha
  AND agent_merge_ledger.review_run_id<>EXCLUDED.review_run_id AND agent_merge_ledger.worker_id IS NULL
  AND agent_merge_ledger.attempts=0 AND agent_merge_ledger.provider_sha=''
- AND (agent_merge_ledger.state='ready' OR (agent_merge_ledger.state='needs_attention' AND agent_merge_ledger.authorized_target IS NULL))`, scope.GitHubAPIBase, scope.GitLabAPIBase, scope.GitLabRepositories)
+ AND (agent_merge_ledger.state='ready' OR (agent_merge_ledger.state='needs_attention' AND agent_merge_ledger.authorized_target IS NULL))`, scope.GitHubAPIBase, scope.GitLabAPIBase, scope.GitLabRepositories, scope.ManagedConnections)
 	if err != nil {
 		return nil, err
 	}
 	_, err = tx.Exec(ctx, `UPDATE agent_merge_ledger l SET state='needs_attention',updated_at=now() FROM agent_tasks t
  WHERE t.id=l.task_id AND l.state IN ('ready','retry') AND ((l.worker_id IS NOT NULL AND l.locked_until<now()) OR (l.attempts>=5 AND l.worker_id IS NULL))
- AND `+agentMergeScopeSQL, scope.GitHubAPIBase, scope.GitLabAPIBase, scope.GitLabRepositories)
+ AND `+agentMergeScopeSQL, scope.GitHubAPIBase, scope.GitLabAPIBase, scope.GitLabRepositories, scope.ManagedConnections)
 	if err != nil {
 		return nil, err
 	}
@@ -171,7 +174,7 @@ func (s *PostgresStore) ClaimAgentMerge(ctx context.Context, worker string, scop
  JOIN agent_merge_previews x ON x.attempt_id=l.attempt_id AND x.review_run_id=l.review_run_id
  AND x.revoked_at IS NULL AND x.started_at IS NULL AND x.expires_at>now() AND x.approved_by IS NOT NULL
  WHERE l.state IN ('ready','retry') AND l.available_at<=now() AND (l.locked_until IS NULL OR l.locked_until<now()) AND `+agentMergeScopeSQL+`
- ORDER BY l.available_at,l.attempt_id FOR UPDATE OF l SKIP LOCKED LIMIT 1`, scope.GitHubAPIBase, scope.GitLabAPIBase, scope.GitLabRepositories).Scan(&taskID, &attemptID, &runID)
+ ORDER BY l.available_at,l.attempt_id FOR UPDATE OF l SKIP LOCKED LIMIT 1`, scope.GitHubAPIBase, scope.GitLabAPIBase, scope.GitLabRepositories, scope.ManagedConnections).Scan(&taskID, &attemptID, &runID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			if err = tx.Commit(ctx); err != nil {
 				return nil, err

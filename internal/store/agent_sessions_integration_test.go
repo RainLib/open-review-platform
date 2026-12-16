@@ -34,29 +34,8 @@ func sessionFixture(t *testing.T) (*PostgresStore, string, domain.AgentTask, dom
 	if _, err = s.SaveAgentTaskPolicy(ctx, "owner", slug, domain.AgentTaskPolicyInput{Provider: domain.ProviderGitHub, APIBaseURL: "https://api.github.com", Repository: "team/repo", Mode: "manual", DecisionBackend: "deterministic", Workflow: &workflow}); err != nil {
 		t.Fatal(err)
 	}
-	issue := domain.AgentTaskIssueSnapshot{Title: "Fix bounded retry status in the worker", Body: "Observed behavior: final failures disappear. Expected behavior: retain the final failure and retry exactly twice.\n## Acceptance criteria\n- Retry exactly twice\n- Show the final failure"}
-	input := domain.AgentTaskInput{Provider: domain.ProviderGitHub, APIBaseURL: "https://api.github.com", Repository: "team/repo", OriginKind: "issue", OriginNumber: 18, Intent: "implement"}
-	input.OriginRevision = domain.AgentIssueRevision(input.Provider, input.APIBaseURL, input.Repository, 18, issue.Title, issue.Body)
-	issue.Revision = input.OriginRevision
-	task, err := s.CreateAgentTask(ctx, "reviewer", slug, input)
-	if err != nil {
-		t.Fatal(err)
-	}
-	snapshot := domain.AgentTaskSourceSnapshot{BaseRef: "main", BaseSHA: strings.Repeat("a", 40), Issue: &issue}
-	sections, err := (agentplan.Planner{}).Generate(ctx, task, snapshot)
-	if err != nil {
-		t.Fatal(err)
-	}
-	snapshot.GeneratedPlan = &sections
-	if _, err = s.RecordAgentTaskSourceSnapshot(ctx, task.ID, snapshot); err != nil {
-		t.Fatal(err)
-	}
-	detail, err := s.GetAgentTask(ctx, "owner", slug, task.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	plan := detail.Plans[0]
-	n := domain.AnalysisNode{Name: "pool1", TenantID: tenant, InstallationID: installation, Repository: input.Repository, Profile: "fixed", PoolKey: "compatible", InstanceID: uuid.New(), Capacity: 2}
+	task, plan := sessionTask(t, s, slug, 18)
+	n := domain.AnalysisNode{Name: "pool1", TenantID: tenant, InstallationID: installation, Repository: task.Repository, Profile: "fixed", PoolKey: "compatible", InstanceID: uuid.New(), Capacity: 2}
 	must := func(e error) {
 		t.Helper()
 		if e != nil {
@@ -68,7 +47,7 @@ func sessionFixture(t *testing.T) (*PostgresStore, string, domain.AgentTask, dom
 		t.Fatal("duplicate runtime")
 	}
 	must(s.HeartbeatAnalysis(ctx, n, false))
-	return s, slug, detail.Task, plan, n, exec, must
+	return s, slug, task, plan, n, exec, must
 }
 func TestAgentSessions(t *testing.T) {
 	ctx := context.Background()
@@ -235,6 +214,9 @@ func TestSessionQuestionsAndTakeover(t *testing.T) {
 	d, err := s.GetAgentTask(ctx, "owner", slug, task.ID)
 	must(err)
 	q := d.Sessions[0].Question
+	if d.Task.Flow == nil || d.Task.Flow.Action != "clarify" || d.Task.Flow.Due == nil {
+		t.Fatalf("clarification did not take priority over approval: %+v", d.Task.Flow)
+	}
 	if q == nil || q.Text != "private clarification?" {
 		t.Fatal(q)
 	}
@@ -405,8 +387,30 @@ func TestSessionEmployeeTakeover(t *testing.T) {
 	s, slug, task, _, _, exec, must := sessionFixture(t)
 	in := domain.SessionAction{Action: "request_takeover", Revision: task.Revision, RequestID: uuid.New()}
 	act := func(actor string) error { _, err := s.ManageAgentSession(ctx, actor, slug, task.ID, in); return err }
-	must(act("reviewer"))
-	must(act("reviewer"))
+	queue := func(want string) {
+		t.Helper()
+		page, err := s.ListAgentTasksWaiting(ctx, "owner", slug, 10, uuid.Nil)
+		must(err)
+		if want == "" {
+			if len(page.Tasks) != 0 {
+				t.Fatalf("unexpected pending tasks: %d", len(page.Tasks))
+			}
+			return
+		}
+		if len(page.Tasks) != 1 || page.Tasks[0].ID != task.ID || page.Tasks[0].Flow == nil || page.Tasks[0].Flow.Action != want {
+			t.Fatalf("expected %q: %+v", want, page.Tasks)
+		}
+	}
+	if _, err := s.ListAgentTasksWaiting(ctx, "outsider", slug, 10, uuid.Nil); err == nil {
+		t.Fatal("non-member could read queue")
+	}
+	queue("approve")
+	request := PersonalCommand{Action: "request", Task: task.ID, Revision: in.Revision, Request: in.RequestID}
+	_, err := s.PersonalOrca(ctx, "reviewer", slug, request)
+	must(err)
+	_, err = s.PersonalOrca(ctx, "reviewer", slug, request)
+	must(err)
+	queue("handoff")
 	req, err := s.GetAgentTask(ctx, "owner", slug, task.ID)
 	must(err)
 	if req.HandoffRequest == nil || req.HandoffRequest.State != "requested" || req.Task.State != task.State {
@@ -430,6 +434,11 @@ func TestSessionEmployeeTakeover(t *testing.T) {
 	if req.Handoff == nil || req.Handoff.Actor != "reviewer" || req.HandoffRequest.State != "reconciling" || req.Task.State != "cancelled" {
 		t.Fatal("automation not revoked")
 	}
+	queue("reconcile")
+	early := PersonalCommand{Action: "bind", Task: task.ID, Revision: req.Task.Revision, Handoff: req.HandoffRequest.ID, Workspace: strings.Repeat("c", 64), Branch: "employee/fix", Head: strings.Repeat("b", 40)}
+	if _, err = s.PersonalOrca(ctx, "reviewer", slug, early); !errors.Is(err, ErrConflict) {
+		t.Fatal("premature bind", err)
+	}
 	in.Revision = req.Task.Revision
 	in.RequestID = uuid.New()
 	in.Action = "confirm_takeover"
@@ -440,9 +449,35 @@ func TestSessionEmployeeTakeover(t *testing.T) {
 	must(act("owner"))
 	req, err = s.GetAgentTask(ctx, "reviewer", slug, task.ID)
 	must(err)
-	if req.HandoffRequest.State != "ready" || req.HandoffRequest.Evidence != in.Text {
+	if req.HandoffRequest.State != "ready" || req.HandoffRequest.Evidence != in.Text || len(req.Receipts) != 3 {
 		t.Fatal("missing handoff receipt")
 	}
+	queue("")
+	bind := early
+	bind.Revision = req.Task.Revision
+	for _, actor := range []string{"owner", "foreign"} {
+		if _, err = s.PersonalOrca(ctx, actor, slug, bind); err == nil {
+			t.Fatal("bound other user's handoff")
+		}
+	}
+	_, err = s.PersonalOrca(ctx, "reviewer", slug, bind)
+	must(err)
+	_, err = s.PersonalOrca(ctx, "reviewer", slug, bind)
+	must(err)
+	bind.Action = "report"
+	if _, err = s.PersonalOrca(ctx, "reviewer", slug, bind); !errors.Is(err, ErrConflict) {
+		t.Fatal("unchanged", err)
+	}
+	bind.Head = strings.Repeat("d", 40)
+	bind.Branch = "employee/unrelated"
+	if _, err = s.PersonalOrca(ctx, "reviewer", slug, bind); !errors.Is(err, ErrConflict) {
+		t.Fatal("wrong branch", err)
+	}
+	bind.Branch = "employee/fix"
+	_, err = s.PersonalOrca(ctx, "reviewer", slug, bind)
+	must(err)
+	_, err = s.PersonalOrca(ctx, "reviewer", slug, PersonalCommand{Action: "list"})
+	must(err)
 }
 
 func TestAnalysisPermit(t *testing.T) {
@@ -519,5 +554,77 @@ func TestAnalysisPermitFences(t *testing.T) {
 				t.Fatal("stale preauthorization executed", e)
 			}
 		})
+	}
+}
+
+func sessionTask(t *testing.T, s *PostgresStore, slug string, number int) (domain.AgentTask, domain.AgentTaskPlan) {
+	t.Helper()
+	return sessionTaskForRepository(t, s, slug, "team/repo", number)
+}
+func sessionTaskForRepository(t *testing.T, s *PostgresStore, slug, repository string, number int) (domain.AgentTask, domain.AgentTaskPlan) {
+	t.Helper()
+	ctx := t.Context()
+	issue := domain.AgentTaskIssueSnapshot{Title: "Fix bounded retry status in the worker", Body: "Observed behavior: final failures disappear. Expected behavior: retain the final failure and retry exactly twice.\n## Acceptance criteria\n- Retry exactly twice\n- Show the final failure"}
+	input := domain.AgentTaskInput{Provider: domain.ProviderGitHub, APIBaseURL: "https://api.github.com", Repository: repository, OriginKind: "issue", OriginNumber: number, Intent: "implement"}
+	input.OriginRevision = domain.AgentIssueRevision(input.Provider, input.APIBaseURL, input.Repository, number, issue.Title, issue.Body)
+	issue.Revision = input.OriginRevision
+	task, err := s.CreateAgentTask(ctx, "reviewer", slug, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := domain.AgentTaskSourceSnapshot{BaseRef: "main", BaseSHA: strings.Repeat("a", 40), Issue: &issue}
+	sections, err := (agentplan.Planner{}).Generate(ctx, task, snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot.GeneratedPlan = &sections
+	if _, err = s.RecordAgentTaskSourceSnapshot(ctx, task.ID, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	detail, err := s.GetAgentTask(ctx, "owner", slug, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := detail.Plans[0]
+
+	return detail.Task, plan
+}
+
+func TestAnalysisConcurrentAdmission(t *testing.T) {
+	ctx := t.Context()
+	db, slug, task, plan, n, _, must := sessionFixture(t)
+	for i := 0; i < 3; i++ {
+		if i > 0 {
+			task, plan = sessionTask(t, db, slug, 18+i)
+		}
+		_, err := db.ManageAgentSession(ctx, "owner", slug, task.ID, domain.SessionAction{Action: "analysis", PlanID: plan.ID, RequestID: uuid.New()})
+		must(err)
+	}
+	n.Capacity = 32 // A caller cannot raise a two-slot registration.
+	type result struct {
+		job domain.AnalysisJob
+		err error
+	}
+	ch := make(chan result, 8)
+	for range cap(ch) {
+		go func() { j, e := db.ClaimAnalysis(ctx, n); ch <- result{j, e} }()
+	}
+	var jobs []domain.AnalysisJob
+	for range cap(ch) {
+		r := <-ch
+		if errors.Is(r.err, ErrNoQueuedAgentTask) {
+			continue
+		}
+		must(r.err)
+		jobs = append(jobs, r.job)
+	}
+	if len(jobs) != 2 || jobs[0].SessionID == jobs[1].SessionID {
+		t.Fatalf("expected two distinct active sessions, got %d", len(jobs))
+	}
+	must(db.FinishAnalysis(ctx, n, jobs[0], "failed", ""))
+	next, err := db.ClaimAnalysis(ctx, n)
+	must(err)
+	if next.TurnID == jobs[0].TurnID || next.TurnID == jobs[1].TurnID {
+		t.Fatal("duplicate claim")
 	}
 }

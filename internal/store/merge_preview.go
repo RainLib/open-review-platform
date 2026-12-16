@@ -31,7 +31,7 @@ func (s *PostgresStore) NextMergePreview(ctx context.Context, scope AgentMergeSc
  AND (x.id IS NULL OR (x.started_at IS NULL AND x.outcome<>'merged' AND (x.review_run_id<>a.review_run_id
  OR (x.checked_at<now()-interval '90 seconds' AND (x.approved_by IS NULL OR x.expires_at<=now() OR x.revoked_at IS NOT NULL)))))
  AND NOT EXISTS(SELECT FROM agent_merge_ledger l WHERE l.attempt_id=a.attempt_id AND (l.worker_id IS NOT NULL OR l.state='merged'))
- AND `+agentMergeScopeSQL+` ORDER BY x.checked_at NULLS FIRST,t.id LIMIT 1 FOR UPDATE OF t SKIP LOCKED`, scope.GitHubAPIBase, scope.GitLabAPIBase, scope.GitLabRepositories).Scan(&task, &attempt, &run, &revision)
+ AND `+agentMergeScopeSQL+` ORDER BY x.checked_at NULLS FIRST,t.id LIMIT 1 FOR UPDATE OF t SKIP LOCKED`, scope.GitHubAPIBase, scope.GitLabAPIBase, scope.GitLabRepositories, scope.ManagedConnections).Scan(&task, &attempt, &run, &revision)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNoQueuedAgentTask
 	}
@@ -173,7 +173,7 @@ func reconcileTargetTx(ctx context.Context, tx pgx.Tx, scope AgentMergeScope) (*
  JOIN provider_repository_inventory inv ON inv.installation_id=i.id AND inv.name=t.repository AND inv.external_id=x.authority->>'RepositoryID' AND NOT inv.archived
  WHERE x.started_at IS NOT NULL AND x.started_at>now()-interval '24 hours' AND x.checked_at<now()-interval '1 minute'
  AND x.authority=l.authorized_target AND x.outcome='eligible' AND l.state<>'merged' AND (l.worker_id IS NULL OR l.locked_until<now())
- AND `+agentMergeScopeSQL+` ORDER BY x.checked_at LIMIT 1 FOR UPDATE OF x SKIP LOCKED`, scope.GitHubAPIBase, scope.GitLabAPIBase, scope.GitLabRepositories).Scan(&preview, &task, &attempt, &a, &slug, &ref)
+ AND `+agentMergeScopeSQL+` ORDER BY x.checked_at LIMIT 1 FOR UPDATE OF x SKIP LOCKED`, scope.GitHubAPIBase, scope.GitLabAPIBase, scope.GitLabRepositories, scope.ManagedConnections).Scan(&preview, &task, &attempt, &a, &slug, &ref)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}

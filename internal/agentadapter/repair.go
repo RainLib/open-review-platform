@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/RainLib/open-review-platform/internal/domain"
+	"github.com/RainLib/open-review-platform/internal/skillset"
 )
 
 // Only a cleanly removed verifier's ordinary nonzero exit is repairable.
@@ -25,7 +26,7 @@ func (pipeline Pipeline) verifyAndRepair(ctx context.Context, workspace string, 
 	if submission.Limits.Workflow.Enabled && pipeline.OrcaDelivery == nil {
 		budget = submission.Limits.Workflow.MaxRepairCycles
 	}
-	pipeline.verificationCriteria = submission.Plan.AcceptanceCriteria
+	pipeline.verificationCriteria, _ = skillset.DeliveryCriteria(submission.Skills.Refs(), submission.Plan.AcceptanceCriteria)
 	verify := pipeline.runVerification
 	if pipeline.verifyCommand != nil {
 		verify = pipeline.verifyCommand
@@ -54,7 +55,7 @@ func (pipeline Pipeline) verifyAndRepair(ctx context.Context, workspace string, 
 				}
 			}
 		}
-		if verifyErr == nil && submission.Limits.Workflow.RequireCriterionEvidence && !domain.CriteriaVerified(submission.Plan.AcceptanceCriteria, result.Criteria) {
+		if verifyErr == nil && !domain.DeliveryVerified(submission.Skills.Refs(), submission.Limits.Workflow.RequireCriterionEvidence, submission.Plan.AcceptanceCriteria, result.Criteria) {
 			diagnostic, _ := json.Marshal(result.Criteria)
 			verifyErr = &verificationFailure{exit: 1, output: "Independent criterion report is missing passing evidence for the approved requirements: " + string(diagnostic)}
 		}

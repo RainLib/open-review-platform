@@ -16,6 +16,7 @@ import (
 
 	"github.com/RainLib/open-review-platform/internal/agentnode"
 	"github.com/RainLib/open-review-platform/internal/domain"
+	"github.com/RainLib/open-review-platform/internal/skillset"
 	"github.com/google/uuid"
 )
 
@@ -157,20 +158,9 @@ func readSources(root *os.Root, paths []string) (map[string]string, error) {
 // Reject the whole proposal before editing any file. A failed write aborts
 // the job and the disposable checkout is discarded by Pipeline.Execute.
 func applyProposal(ctx context.Context, root *os.Root, files map[string]string, operation, raw string) error {
-	var prop patchProposal
-	d := json.NewDecoder(strings.NewReader(raw))
-	d.DisallowUnknownFields()
-	if d.Decode(&prop) != nil || d.Decode(new(any)) != io.EOF || prop.Operation != operation || len(prop.Edits) == 0 || len(prop.Edits) > len(files) {
-		return invalidPatch
-	}
-	changes := map[string]string{}
-	for _, edit := range prop.Edits {
-		src, ok := files[edit.Path]
-		_, dup := changes[edit.Path]
-		if !ok || dup || edit.Before == "" || edit.Before == edit.After || strings.Count(src, edit.Before) != 1 || strings.ContainsRune(edit.After, 0) {
-			return invalidPatch
-		}
-		changes[edit.Path] = strings.Replace(src, edit.Before, edit.After, 1)
+	changes, err := checkProposal(files, operation, raw)
+	if err != nil {
+		return err
 	}
 	for path, content := range changes {
 		if err := ctx.Err(); err != nil {
@@ -226,9 +216,16 @@ func (p Pipeline) runSharedPatch(ctx context.Context, workspace string, s Submis
 	}
 	return propose(ctx, pool, root, files, s, p.repairFeedback)
 }
+func proposalInput(op string, files map[string]string, s Submission, diagnostics string) ([]byte, error) {
+	if !s.Skills.Valid() {
+		return nil, invalidPatch
+	}
+	criteria, _ := skillset.DeliveryCriteria(s.Skills.Refs(), s.Plan.AcceptanceCriteria)
+	return json.Marshal(map[string]any{"operation": op, "requirements": s.Plan.Summary + s.Skills.Prompt(), "criteria": criteria, "files": files, "diagnostics": diagnostics, "plan_sha256": s.Plan.SHA256})
+}
 func propose(ctx context.Context, pool *agentnode.Pool, root *os.Root, files map[string]string, s Submission, diagnostics string) error {
 	op := uuid.NewString()
-	payload, err := json.Marshal(map[string]any{"operation": op, "requirements": s.Plan.Summary, "criteria": s.Plan.AcceptanceCriteria, "files": files, "diagnostics": diagnostics, "plan_sha256": s.Plan.SHA256})
+	payload, err := proposalInput(op, files, s, diagnostics)
 	if err != nil || len(payload) > 128<<10 {
 		return invalidPatch
 	}
@@ -238,4 +235,41 @@ func propose(ctx context.Context, pool *agentnode.Pool, root *os.Root, files map
 		return fmt.Errorf("bounded patch generation %s", state)
 	}
 	return applyProposal(ctx, root, files, op, text)
+}
+
+func checkProposal(files map[string]string, operation, raw string) (map[string]string, error) {
+	var prop patchProposal
+	d := json.NewDecoder(strings.NewReader(raw))
+	d.DisallowUnknownFields()
+	if d.Decode(&prop) != nil || d.Decode(new(any)) != io.EOF || prop.Operation != operation || len(prop.Edits) == 0 || len(prop.Edits) > len(files) {
+		return nil, invalidPatch
+	}
+	changes := map[string]string{}
+	for _, edit := range prop.Edits {
+		src, ok := files[edit.Path]
+		_, dup := changes[edit.Path]
+		if !ok || dup || edit.Before == "" || edit.Before == edit.After || strings.Count(src, edit.Before) != 1 || strings.ContainsRune(edit.After, 0) {
+			return nil, invalidPatch
+		}
+		changes[edit.Path] = strings.Replace(src, edit.Before, edit.After, 1)
+	}
+
+	return changes, nil
+}
+
+// ProposalFiles is shared by the worker client and the local adapter.
+func ProposalFiles(paths []string) (map[string]string, error) {
+	root, e := os.OpenRoot(".")
+	if e != nil {
+		return nil, e
+	}
+	defer root.Close()
+	return readSources(root, paths)
+}
+func ValidProposal(files map[string]string, operation, text string) bool {
+	_, err := checkProposal(files, operation, text)
+	return err == nil
+}
+func ProposalSource(path string) bool {
+	return sourcePath(path) && filepath.IsLocal(path) && filepath.Clean(path) == path && !strings.ContainsAny(path, "*?[]:\\")
 }

@@ -119,6 +119,9 @@ func approvePreview(t *testing.T, db *store.PostgresStore, tenant string, task d
 	if e != nil || d.Automation == nil || d.Automation.Merge == nil || d.Automation.Merge.Outcome != "eligible" || d.Merge != nil {
 		t.Fatal("expected a read-only preview", d.Automation, d.Merge, e)
 	}
+	if d.Task.Flow == nil || d.Task.Flow.Action != "merge" {
+		t.Fatalf("missing approval in task queue: %+v", d.Task.Flow)
+	}
 	g := d.Automation.Merge
 	cmd := domain.SessionAction{Action: "approve_merge", PermitID: g.ID, Digest: g.Digest, RequestID: uuid.New(), Revision: d.Task.Revision}
 	if _, e = db.ManageAgentSession(ctx, "reviewer", tenant, task.ID, cmd); !errors.Is(e, store.ErrForbidden) {
@@ -131,6 +134,10 @@ func approvePreview(t *testing.T, db *store.PostgresStore, tenant string, task d
 	}
 	if _, e = db.ManageAgentSession(ctx, "owner", tenant, task.ID, cmd); e != nil {
 		t.Fatal("approve", e)
+	}
+	d, e = db.GetAgentTask(ctx, "owner", tenant, task.ID)
+	if e != nil || d.Task.Flow == nil || d.Task.Flow.Action != "" {
+		t.Fatalf("already authorized action still pending: %+v %v", d.Task.Flow, e)
 	}
 }
 

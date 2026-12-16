@@ -244,6 +244,7 @@ func (s *PostgresStore) CreateWorkPlan(ctx context.Context, actor, slug string, 
 }
 
 func insertWorkPlanItems(ctx context.Context, tx pgx.Tx, tenant, planID uuid.UUID, nodes []domain.WorkPlanItemInput) error {
+	var boundary plannerBoundary
 	keys := make(map[string]uuid.UUID, len(nodes))
 	for position, node := range nodes {
 		repo, err := resolveWorkPlanRepoTx(ctx, tx, tenant, node, false)
@@ -251,6 +252,12 @@ func insertWorkPlanItems(ctx context.Context, tx pgx.Tx, tenant, planID uuid.UUI
 			return fmt.Errorf("item %s target: %w", node.Key, err)
 		}
 		id := uuid.New()
+		if err := boundary.check(ctx, tx, tenant, node.Repository, repo); err != nil {
+			return err
+		}
+		if err := checkPlannerEvidence(ctx, tx, tenant, node, repo); err != nil {
+			return fmt.Errorf("item %s plan evidence: %w", node.Key, err)
+		}
 		keys[node.Key] = id
 		raw, _ := json.Marshal(node)
 		_, err = tx.Exec(ctx, `INSERT INTO work_plan_items(id,plan_id,item_key,position,node,installation_id,provider,api_base_url,repository,provider_repository_id)
@@ -461,10 +468,17 @@ func (s *PostgresStore) ApproveWorkPlan(ctx context.Context, actor, slug string,
 	if draft.Aggregate != nil {
 		return d, fmt.Errorf("%w: shared multi-repository execution was retired", ErrInvalidWorkPlan)
 	}
+	var boundary plannerBoundary
 	for _, n := range draft.Items {
 		repo, err := resolveWorkPlanRepoTx(ctx, tx, tenant, n, true)
 		if err != nil {
 			return d, fmt.Errorf("item %s target: %w", n.Key, err)
+		}
+		if err := boundary.check(ctx, tx, tenant, n.Repository, repo); err != nil {
+			return d, err
+		}
+		if err := checkPlannerEvidence(ctx, tx, tenant, n, repo); err != nil {
+			return d, err
 		}
 		var same bool
 		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM work_plan_items WHERE plan_id=$1 AND item_key=$2 AND provider=$3 AND api_base_url=$4 AND installation_id=$5 AND repository=$6 AND provider_repository_id=$7)`,
@@ -476,6 +490,9 @@ func (s *PostgresStore) ApproveWorkPlan(ctx context.Context, actor, slug string,
 		}
 	}
 	if err = validateWorkPlanAggregateApproval(ctx, tx, tenant, planID, draft.ParentIssue); err != nil {
+		return d, err
+	}
+	if err = s.verifyParent(ctx, tx, planID); err != nil {
 		return d, err
 	}
 	if _, err = tx.Exec(ctx, `UPDATE work_plans SET state='approved',approved_by=$2,approved_at=now(),revision=revision+1,updated_at=now() WHERE id=$1`, planID, actor); err != nil {
@@ -514,10 +531,12 @@ func (s *PostgresStore) RetryWorkPlanItem(ctx context.Context, actor, slug strin
 		return ErrForbidden
 	}
 	var generation int
-	err = tx.QueryRow(ctx, `UPDATE work_plan_items i SET generation=i.generation+1,error_code='',
+	err = tx.QueryRow(ctx, `UPDATE work_plan_items i SET generation=i.generation+1,error_code='',consumer_seen_at=NULL,
 		issue_state=CASE WHEN i.issue_number IS NULL THEN 'queued' ELSE 'published' END
 		FROM work_plans p WHERE p.id=i.plan_id AND p.id=$1 AND p.tenant_id=$2 AND p.state='approved' AND NOT (p.draft ? 'aggregate') AND i.id=$3 AND i.admitted_at IS NULL
-			AND (i.issue_state='failed' OR (i.issue_state='published' AND i.error_code<>''))
+			AND (i.issue_state='failed' OR (i.issue_state='published' AND i.error_code<>'') OR
+ (i.issue_state='queued' AND EXISTS(SELECT FROM outbox_messages o WHERE o.aggregate_type='work_plan_item' AND o.aggregate_id=i.id
+ AND o.payload->>'generation'=i.generation::text AND o.published_at<now()-interval '2 minutes')))
 		RETURNING i.generation`, planID, tenant, itemID).Scan(&generation)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrConflict

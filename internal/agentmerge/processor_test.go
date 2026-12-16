@@ -48,8 +48,17 @@ func (fixtureResolver) Resolve(context.Context, domain.ReviewJob) (string, error
 	return "fixture", nil
 }
 
+type releaseResolver struct{}
+
+func (releaseResolver) Resolve(context.Context, domain.ReviewJob) (string, error) {
+	return "", errors.New("unexpected ordinary credentials")
+}
+func (releaseResolver) ResolveMerge(context.Context, domain.ReviewJob) (string, error) {
+	return "fixture", nil
+}
+
 func TestGitHubExactHeadMergeContract(t *testing.T) {
-	for _, scenario := range []string{"repo replaced", "missing required context", "ready", "merge", "robot no review policy", "robot zero approvals", "approval required approved", "codeowners required approved", "approval required null", "codeowners required null", "approval recover", "pending recover", "missing review policy", "missing review count", "missing codeowners policy", "reconcile", "ambiguous reconcile", "mismatched confirmation", "already merged wrong head", "changed head", "changed base", "dirty base", "invalid job sha", "invalid job ref", "wrong repo", "wrong branch", "missing marker", "unprotected", "unprotected draft", "not strict", "bypass", "ruleset", "requested changes", "other reviewer requested changes", "pending with requested changes", "human changes requested", "missing approval", "pending checks", "revoked", "redirect", "ambiguous merge", "missing merge sha", "foreign credential", "foreign origin", "disabled provider"} {
+	for _, scenario := range []string{"managed release", "missing release", "repo replaced", "missing required context", "ready", "merge", "robot no review policy", "robot zero approvals", "approval required approved", "codeowners required approved", "approval required null", "codeowners required null", "approval recover", "pending recover", "missing review policy", "missing review count", "missing codeowners policy", "reconcile", "ambiguous reconcile", "mismatched confirmation", "already merged wrong head", "changed head", "changed base", "dirty base", "invalid job sha", "invalid job ref", "wrong repo", "wrong branch", "missing marker", "unprotected", "unprotected draft", "not strict", "bypass", "ruleset", "requested changes", "other reviewer requested changes", "pending with requested changes", "human changes requested", "missing approval", "pending checks", "revoked", "redirect", "ambiguous merge", "missing merge sha", "foreign credential", "foreign origin", "disabled provider"} {
 		t.Run(scenario, func(t *testing.T) {
 			head, base, merged := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40)
 			branch := "agent/fixture"
@@ -231,6 +240,12 @@ func TestGitHubExactHeadMergeContract(t *testing.T) {
 				trusted = ""
 			}
 			p := Processor{Store: backend, Resolver: fixtureResolver{}, HTTPClient: server.Client(), WorkerID: "fixture", TrustedAPIBase: trusted}
+			if scenario == "managed release" || scenario == "missing release" {
+				backend.target.Job.CredentialRef = "bot:" + backend.target.Job.InstallationID.String()
+				if scenario == "managed release" {
+					p.Resolver = releaseResolver{}
+				}
+			}
 			if worked, err := p.RunOnce(context.Background()); !worked || err != nil {
 				t.Fatalf("run: %v %v", worked, err)
 			}
@@ -238,7 +253,7 @@ func TestGitHubExactHeadMergeContract(t *testing.T) {
 			switch scenario {
 			case "ready":
 				want, wantWrites = "ready", 1
-			case "merge", "robot no review policy", "robot zero approvals", "approval required approved", "codeowners required approved":
+			case "managed release", "merge", "robot no review policy", "robot zero approvals", "approval required approved", "codeowners required approved":
 				want, wantWrites = "merged", 1
 			case "reconcile":
 				want = "merged"

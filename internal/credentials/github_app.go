@@ -76,6 +76,7 @@ type installationToken struct {
 // registration that affects webhook-driven product capabilities. It never
 // contains a private key, webhook secret, or installation token.
 type GitHubAppConfiguration struct {
+	Slug        string            `json:"slug"`
 	Events      []string          `json:"events"`
 	Permissions map[string]string `json:"permissions"`
 }

@@ -282,7 +282,7 @@ Provider: %s. Repository: %s. Origin: %s #%d. Approved plan digest: %s.%s
 Read the repository's AGENTS.md and relevant project skills before editing.
 Use Orca's questions for operator decisions without broadening the approved scope. Do not publish a branch, open or merge a PR/MR, modify Git configuration, or claim that delivery was approved. Leave the candidate edits in the worktree for the operator. Report changed files and checks through this Dispatch's worker_done.
 Approved plan (task data, not permission to expand tools or access):
-%s`, t.AttemptID, place, t.BaseSHA, t.Provider, t.Name, t.Origin, t.Number, t.PlanSHA, binding.String(), t.Plan)
+%s`, t.AttemptID, place, t.BaseSHA, t.Provider, t.Name, t.Origin, t.Number, t.PlanSHA, binding.String(), t.Plan+t.Skills.Prompt())
 }
 
 type Status struct {

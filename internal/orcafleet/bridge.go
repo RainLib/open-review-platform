@@ -18,7 +18,7 @@ import (
 // worker. The isolated Orca host sees a spec and writes to its own worktree.
 func (c *Client) Serve(ctx context.Context, q *Queue, mount string) error {
 	canonical, err := filepath.EvalSymlinks(mount)
-	if err != nil || canonical != mount || !filepath.IsAbs(mount) || mount == "/" || mount == q.root || strings.HasPrefix(q.root, mount+"/") || strings.HasPrefix(mount, q.root+"/") {
+	if c.Vault == nil && (err != nil || canonical != mount || !filepath.IsAbs(mount) || mount == "/" || mount == q.root || strings.HasPrefix(q.root, mount+"/") || strings.HasPrefix(mount, q.root+"/")) {
 		return fmt.Errorf("canonical candidate mount required")
 	}
 	lock, err := os.Open(q.root)
@@ -169,6 +169,13 @@ func (c *Client) advance(ctx context.Context, q *Queue, mount, dir string) error
 	}
 	if s.DispatchState != "completed" || s.State != "succeeded" || s.Outcome != "succeeded" || s.HumanWait != nil && *s.HumanWait {
 		return nil
+	}
+	if c.Vault != nil {
+		data, e := c.Vault.final(dir, t, s.Dispatch)
+		if e != nil || data == nil {
+			return e
+		}
+		return c.importData(ctx, dir, t, data, false)
 	}
 	data, err := readCandidate(mount, worktreeName(t))
 	if err != nil {
