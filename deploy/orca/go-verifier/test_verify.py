@@ -259,8 +259,13 @@ class TestOfflineSources(unittest.TestCase):
             host = verify.offline_env(dict(Os="linux", Architecture="arm64"))
         self.assertFalse(FEATURE_OVERRIDES.keys() & host.keys())
 
+        # The Go tool running this test may have a different target from the pinned image.
+        goos, goarch = verify.output("go", "env", "GOHOSTOS", "GOHOSTARCH",
+                                     cwd=self.repo, env=host).decode().splitlines()
+        image = dict(FEATURE_OVERRIDES, GOOS="darwin" if goos == "linux" else "linux",
+                     GOARCH="amd64" if goarch == "arm64" else "arm64",
+                     GOFLAGS="-tags=arm64.v8.1", CGO_ENABLED="1")
         # Apply only literal ENV assignments, never the Dockerfile's shell commands.
-        image = FEATURE_OVERRIDES.copy()
         dockerfile = (verify.ROOT / "Dockerfile").read_text().replace("\\\n", "")
         runs = []
         for line in dockerfile.splitlines():
@@ -268,22 +273,32 @@ class TestOfflineSources(unittest.TestCase):
                 image.update(item.split("=", 1) for item in shlex.split(line[4:]))
             elif line.startswith("RUN "):
                 runs.append(image.copy())
-        self.assertTrue(runs)
-        for stage, env in [*enumerate(runs, 1), ("runtime", image)]:
-            with self.subTest(stage=stage):
-                self.assertEqual({key: env.get(key) for key in FEATURE_OVERRIDES},
-                                 dict.fromkeys(FEATURE_OVERRIDES, ""))
-        self.assertEqual(image["GOFLAGS"], "-mod=vendor -buildvcs=false")
+        self.assertGreaterEqual(len(runs), 2)
 
         package = self.repo / "cmd/demo"
         for name, tag in (("cpu", "arm64.v8.1"), ("experiment", "goexperiment.arenas")):
             (package / f"{name}.go").write_text(f"//go:build {tag}\n\npackage main\n")
             (package / f"no_{name}.go").write_text(f"//go:build !{tag}\n\npackage main\n")
-        image_features = {key: image[key] for key in FEATURE_OVERRIDES}
-        for env in (host, {**host, **image_features}):
+
+        def check_files(env):
             files = verify.output("go", "list", "-f", "{{.GoFiles}}", "./cmd/demo",
                                   cwd=self.repo, env=env)
             self.assertEqual(files.strip(), b"[main.go no_cpu.go no_experiment.go]")
+
+        check_files(host)
+        check_files({**host, **{key: image[key] for key in FEATURE_OVERRIDES}})
+        for stage, env in [*enumerate(runs, 1), ("runtime", image)]:
+            with self.subTest(stage=stage):
+                flags = "" if stage == 1 else "-mod=vendor -buildvcs=false"
+                expected = dict.fromkeys(FEATURE_OVERRIDES, "")
+                expected.update(GOOS="", GOARCH="", GOFLAGS=flags, CGO_ENABLED="0")
+                settings = {key: env.get(key) for key in expected}
+                self.assertEqual(settings, expected)
+                local = {**host, **settings}
+                actual = verify.output("go", "env", "GOOS", "GOARCH", "GOFLAGS", "CGO_ENABLED",
+                                       cwd=self.repo, env=local)
+                self.assertEqual(actual.decode().splitlines(), [goos, goarch, flags, "0"])
+                check_files(local)
 
     def test_build_prepares_both_modules_for_pinned_toolchain(self):
         name = "example.org/target"
