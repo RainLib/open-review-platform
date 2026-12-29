@@ -51,8 +51,8 @@ func (h Harness) run(exe string, args ...string) ([]byte, error) {
 	err := c.Run()
 	// A supervisor timeout is not a command result, including for an oracle
 	// that expects the candidate command to return a non-zero exit status.
-	if ctx.Err() != nil && h.ctx.Err() == nil {
-		panic("verification command timed out")
+	if errors.Is(err, exec.ErrWaitDelay) || (ctx.Err() != nil && h.ctx.Err() == nil) {
+		panic("verification command or output pipe timed out")
 	}
 	return b.Bytes(), err
 }
@@ -144,9 +144,17 @@ func (h Harness) testPackage(job goverify.Task, pkg string) Outcome {
 	if err != nil || json.Unmarshal(desc, &active) != nil || active.ImportPath == "" {
 		return bad("go list failed")
 	}
-	for name := range tests {
-		if !slices.Contains(active.TestGoFiles, name) && !slices.Contains(active.XTestGoFiles, name) {
-			return bad("inactive regression test file")
+	for _, file := range job.Files {
+		if "./"+filepath.Dir(file) != pkg {
+			continue
+		}
+		name := filepath.Base(file)
+		if _, ok := tests[name]; ok {
+			if !slices.Contains(active.TestGoFiles, name) && !slices.Contains(active.XTestGoFiles, name) {
+				return bad("inactive regression test file")
+			}
+		} else if !slices.Contains(active.GoFiles, name) && !slices.Contains(active.CgoFiles, name) {
+			return bad("inactive implementation file")
 		}
 	}
 	if pkg != job.Package {

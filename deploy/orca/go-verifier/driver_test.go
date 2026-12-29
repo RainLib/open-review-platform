@@ -72,6 +72,10 @@ func TestRegressionEvidence(t *testing.T) {
 	if !slices.Equal(testNames(filepath.Join(dir, task.Files[1])), []string{"TestNew"}) {
 		t.Fatal("regression not found")
 	}
+	writeFile(task.Files[0], "//go:build excluded\n\npackage main\n\nfunc main() {}\n")
+	if got := h.tests(task); got.Pass || got.Note != "inactive implementation file" {
+		t.Fatalf("excluded implementation: %+v", got)
+	}
 	writeFile(task.Files[0], "package main\nfunc main( ) {}\n")
 	if got := h.tests(task); got.Pass || got.Note != "gofmt failed" {
 		t.Fatalf("wanted format failure: %+v", got)
@@ -178,6 +182,17 @@ func TestApprovedModuleOverlay(t *testing.T) {
 	if string(get(filepath.Join(target, "vendor/modules.txt"))) != "new" {
 		t.Fatal("missing vendor")
 	}
+}
+
+func TestInheritedOutputPipeIsAnInfrastructureError(t *testing.T) {
+	h := Harness{Dir: t.TempDir(), ctx: t.Context()}
+	defer func() {
+		if recover() != "verification command or output pipe timed out" {
+			t.Fatal("unclosed descendant output must abort the verification")
+		}
+	}()
+	// The shell exits successfully but the child holds the pipe past WaitDelay.
+	_, _ = h.run("sh", "-c", "sleep 4 &")
 }
 
 func TestSharedVerificationBudget(t *testing.T) {

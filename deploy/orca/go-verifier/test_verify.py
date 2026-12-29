@@ -181,20 +181,37 @@ class TestOfflineSources(unittest.TestCase):
         self.assertIn("example.org/old", source.read_text())
         self.assertEqual((self.root / "only/go.mod").read_bytes(), updated)
 
+    def test_replaced_generator_keeps_build_constraint(self):
+        base = self.root / "base"
+        verify.export_base(self.repo, self.base, base)
+        folder = base / "internal/demo"
+        folder.mkdir(parents=True)
+        (folder / "library.go").write_text("package demo\n")
+        name = "internal/demo/generate.go"
+        header = b"//go:build ignore\n\n/* package misleading */\npackage main\n"
+        src = header + b'import _ "example.org/obsolete"\nfunc main() {}\n'
+        self.assertEqual(verify.package_header(src), header)
+        (base / name).write_bytes(src)
+        updated = (base / "go.mod").read_bytes() + b"// reviewed\n"
+        verify.prepare_modules(base, self.root / "generator", {"go.mod": updated}, [], [name + "="], [name])
+        self.assertEqual((base / name).read_bytes(), src)
+        with self.assertRaisesRegex(SystemExit, "Invalid dependency import"):
+            verify.prepare_modules(base, self.root / "bad", {"go.mod": updated}, [], [name + "=../bad"], [name])
+
     def test_replaced_file_keeps_its_only_retained_import(self):
         # Build a local file proxy and cache so this exercises actual offline vendoring.
         proxy = self.root / "proxy"
-        version = proxy / "example.org/keep/@v"
+        version = proxy / "example.com/demo/cmd/internal/keep/@v"
         version.mkdir(parents=True)
-        module = "module example.org/keep\n\ngo 1.23.0\n"
+        module = "module example.com/demo/cmd/internal/keep\n\ngo 1.23.0\n"
         (version / "v1.0.0.mod").write_text(module)
         (version / "v1.0.0.info").write_text('{"Version":"v1.0.0","Time":"2025-02-01T00:00:00Z"}')
         with zipfile.ZipFile(version / "v1.0.0.zip", "w") as archive:
-            archive.writestr("example.org/keep@v1.0.0/go.mod", module)
-            archive.writestr("example.org/keep@v1.0.0/keep.go", "package keep\n")
+            archive.writestr("example.com/demo/cmd/internal/keep@v1.0.0/go.mod", module)
+            archive.writestr("example.com/demo/cmd/internal/keep@v1.0.0/keep.go", "package keep\n")
         base = self.root / "base"
         verify.export_base(self.repo, self.base, base)
-        updated = (base / "go.mod").read_bytes() + b"require example.org/keep v1.0.0\n"
+        updated = (base / "go.mod").read_bytes() + b"require example.com/demo/cmd/internal/keep v1.0.0\n"
         (base / "go.mod").write_bytes(updated)
         # A real package may already use the name once reserved for the import seed.
         existing = base / "orcaverifierimports"
@@ -203,13 +220,13 @@ class TestOfflineSources(unittest.TestCase):
         with patch.dict(os.environ, GOMODCACHE=str(self.root / "cache"), GOFLAGS="", GOENV="off",
                         GOTOOLCHAIN="local", GOPROXY=proxy.as_uri(), GOSUMDB="off", GOWORK="off",
                         GONOPROXY="none", GOVCS="*:off"):
-            subprocess.run(["go", "mod", "download", "example.org/keep"], cwd=base, check=True)
+            subprocess.run(["go", "mod", "download", "example.com/demo/cmd/internal/keep"], cwd=base, check=True)
             (base / "go.mod").write_bytes(updated + b"require example.org/old v1.0.0\n")
             (base / self.files[0]).write_text(
-                'package main\nimport _ "example.org/old"\nimport _ "example.org/keep"\nfunc main() {}\n')
-            verify.prepare_modules(base, self.root / "mixed", {"go.mod": updated}, [],
-                                   [self.files[0] + "=example.org/keep"], self.files)
-        self.assertTrue((self.root / "mixed/vendor/example.org/keep/keep.go").is_file())
+                'package main\nimport _ "example.org/old"\nimport _ "example.com/demo/cmd/internal/keep"\nfunc main() {}\n')
+            verify.prepare_modules(base, self.root / "mixed", {"go.mod": updated}, ["fmt"],
+                                   [self.files[0] + "=example.com/demo/cmd/internal/keep"], self.files)
+        self.assertTrue((self.root / "mixed/vendor/example.com/demo/cmd/internal/keep/keep.go").is_file())
         self.assertFalse((self.root / "mixed/vendor/example.org/old").exists())
 
     def test_unexpected_files_and_empty_import_scope(self):

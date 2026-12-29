@@ -87,6 +87,29 @@ def offline_env():
                 GOSUMDB="off", GONOPROXY="none", GOTOOLCHAIN="local", GOVCS="*:off")
 
 
+def import_lines(imports):
+    require(len(imports) <= 128 and all(
+        re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._~-]*(/[A-Za-z0-9][A-Za-z0-9._~-]*)*", p)
+        for p in imports), "Invalid dependency import")
+    return "".join('import _ "' + p + '"\n' for p in sorted(set(imports)))
+
+
+def package_header(source):
+    # Preserve the original build constraints, comments, package and file suffix.
+    # Consume only leading Go whitespace/comments, never matches inside comments.
+    trivia = re.compile(rb"[ \t\r\n]+|//[^\n]*|/\*.*?\*/", re.DOTALL)
+    pos = 3 if source.startswith(b"\xef\xbb\xbf") else 0
+    while match := trivia.match(source, pos):
+        pos = match.end()
+    require(source.startswith(b"package", pos), "Expected a Go package clause")
+    pos += len(b"package")
+    while match := trivia.match(source, pos):
+        pos = match.end()
+    name = re.compile(rb"[^ \t\r\n;/]+").match(source, pos)
+    require(name and name.group().decode("utf-8").isidentifier(), "Invalid Go package name")
+    return source[:name.end()] + b"\n"
+
+
 def vendor(dest, imports=()):
     env = offline_env()
     module = json.loads(output("go", "mod", "edit", "-json", env=env, cwd=dest))
@@ -97,12 +120,8 @@ def vendor(dest, imports=()):
     if imports:
         # Only the operator supplies import paths. Force the offline resolver
         # to include packages not yet imported by the frozen source.
-        require(len(imports) <= 128 and all(
-            re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._~-]*(/[A-Za-z0-9][A-Za-z0-9._~-]*)*", p)
-            for p in imports), "Invalid dependency import")
         seed = Path(tempfile.mkdtemp(prefix="orcaverifierimports", dir=dest))
-        (seed / "deps.go").write_text("package seed\n" + "".join(
-            'import _ "' + p + '"\n' for p in sorted(set(imports))))
+        (seed / "deps.go").write_text("package seed\n" + import_lines(imports))
         subprocess.run(["go", "list", "-mod=readonly", "-deps", "./" + seed.name],
                        cwd=dest, env=env, check=True, stdout=subprocess.DEVNULL)
     subprocess.run(["go", "mod", "vendor"], cwd=dest, env=env, check=True)
@@ -140,30 +159,28 @@ def prepare_modules(base, dest, snapshots, imports, replaced=(), files=()):
         # An old source file may still import a package removed by the new
         # graph. Omit only its old imports from dependency discovery. The
         # control and the compilation checkout both keep the original tree.
-        approved_imports = list(imports)
+        import_count = len(imports)
         seen = set()
         for spec in replaced:
             name, sep, packages = spec.partition("=")
             require(sep, "Declare all retained and new external imports as FILE=IMPORT,... or FILE=")
-            if packages:
-                approved_imports.extend(packages.split(","))
+            approved = packages.split(",") if packages else []
+            import_count += len(approved)
+            require(import_count <= 128, "Too many dependency imports")
             path = Path(name)
             require(name in files and name not in seen and not path.is_absolute() and ".." not in path.parts
                     and path.suffix == ".go" and (root / path).is_file(),
                     "Expected a changed Go file from the base")
             seen.add(name)
-            # Keep the package discoverable even if its only file is replaced.
-            # Ask Go for the declaration without resolving obsolete imports.
-            package = json.loads(output("go", "list", "-find", "-e", "-mod=readonly", "-json=Name",
-                                        "./" + name, cwd=root, env=offline_env())).get("Name")
-            require(package, "Missing package declaration in changed Go file")
-            (root / path).write_text("package " + package + "\n")
+            # Resolve relative to the original importer, including Go internal visibility.
+            source = root / path
+            source.write_bytes(package_header(source.read_bytes()) + import_lines(approved).encode())
         before = module_bytes(root)
         for n, data in snapshots.items():
             require(before.get(n) != data, "Declared module file did not change")
             (root / n).write_bytes(data)
             (dest / n).write_bytes(data)
-        module = vendor(root, approved_imports)
+        module = vendor(root, imports)
         prior = json.loads(output("go", "mod", "edit", "-json", cwd=base,
                                   env=dict(os.environ, GOENV="off", GOFLAGS="", GOWORK="off", GOTOOLCHAIN="local")))
         require(module["Module"] == prior["Module"], "Cannot change the module identity")
