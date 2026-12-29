@@ -196,6 +196,10 @@ class TestOfflineSources(unittest.TestCase):
         verify.export_base(self.repo, self.base, base)
         updated = (base / "go.mod").read_bytes() + b"require example.org/keep v1.0.0\n"
         (base / "go.mod").write_bytes(updated)
+        # A real package may already use the name once reserved for the import seed.
+        existing = base / "orcaverifierimports"
+        existing.mkdir()
+        (existing / "existing.go").write_text("package existing\n")
         with patch.dict(os.environ, GOMODCACHE=str(self.root / "cache"), GOFLAGS="", GOENV="off",
                         GOTOOLCHAIN="local", GOPROXY=proxy.as_uri(), GOSUMDB="off", GOWORK="off",
                         GONOPROXY="none", GOVCS="*:off"):

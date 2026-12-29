@@ -100,11 +100,10 @@ def vendor(dest, imports=()):
         require(len(imports) <= 128 and all(
             re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._~-]*(/[A-Za-z0-9][A-Za-z0-9._~-]*)*", p)
             for p in imports), "Invalid dependency import")
-        seed = dest / "orcaverifierimports"
-        seed.mkdir()
+        seed = Path(tempfile.mkdtemp(prefix="orcaverifierimports", dir=dest))
         (seed / "deps.go").write_text("package seed\n" + "".join(
             'import _ "' + p + '"\n' for p in sorted(set(imports))))
-        subprocess.run(["go", "list", "-mod=readonly", "-deps", "./orcaverifierimports"],
+        subprocess.run(["go", "list", "-mod=readonly", "-deps", "./" + seed.name],
                        cwd=dest, env=env, check=True, stdout=subprocess.DEVNULL)
     subprocess.run(["go", "mod", "vendor"], cwd=dest, env=env, check=True)
     return module
