@@ -193,6 +193,28 @@ func (p Processor) runClaimed(ctx context.Context, job *domain.ReviewJob) (worke
 	if err != nil {
 		return true, err
 	}
+	if job.Provider == domain.ProviderGitLab && job.BaseSHA == "" && run.State == domain.RunAdmitted {
+		reader, canRead := p.Publisher.(interface {
+			ResolveGitLabBase(context.Context, domain.ReviewJob) (string, error)
+		})
+		binder, canBind := p.Store.(interface {
+			BindGitLabReviewBase(context.Context, domain.ReviewJob, uuid.UUID, string, string) error
+		})
+		if canRead && canBind {
+			base, resolveErr := reader.ResolveGitLabBase(executionCtx, *job)
+			if resolveErr != nil {
+				return p.handleProcessingError(ctx, *job, resolveErr)
+			}
+			if bindErr := binder.BindGitLabReviewBase(executionCtx, *job, run.ID, p.WorkerID, base); bindErr != nil {
+				// Never fail or publish on behalf of a newer claim.
+				if errors.Is(bindErr, store.ErrJobClaimLost) {
+					return true, nil
+				}
+				return p.handleProcessingError(ctx, *job, bindErr)
+			}
+			job.BaseSHA, run.BaseSHA = base, base
+		}
+	}
 	if validator, ok := p.Publisher.(interface{ ValidateReviewRevision(domain.ReviewJob) error }); ok {
 		if revisionErr := validator.ValidateReviewRevision(*job); revisionErr != nil {
 			if run.State.Terminal() {
