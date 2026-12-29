@@ -214,6 +214,14 @@ func TestOnlyExistingFailuresCountAsBaselineEvidence(t *testing.T) {
 	if got := h.baselineTests(job); !got.Pass {
 		t.Fatalf("candidate-only files were counted as failing tests: %+v", got)
 	}
+	// An existing parent directory need not contain a package for this build.
+	extra := filepath.Join(h.Dir, "internal/new")
+	must(os.MkdirAll(filepath.Join(extra, "sub"), 0700))
+	save(filepath.Join(extra, "sub/sub.go"), []byte("package sub\n"), 0600)
+	save(filepath.Join(extra, "other.go"), []byte("//go:build ignore\n\npackage other\n"), 0600)
+	if got := h.baselineTests(job); !got.Pass {
+		t.Fatalf("directory without buildable files counted as a failure: %+v", got)
+	}
 	save(filepath.Join(dir, "existing_test.go"), []byte("package main\nimport \"testing\"\nfunc TestOld(t *testing.T) { t.Fail() }\n"), 0600)
 	if got := h.baselineTests(job); got.Pass || got.Note != "baseline regression test failed" {
 		t.Fatal(got)

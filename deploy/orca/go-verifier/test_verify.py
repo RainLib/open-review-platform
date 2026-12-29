@@ -147,6 +147,13 @@ class TestOfflineSources(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "reviewed module change"):
             verify.prepare_modules(base, self.root / "code", {}, [], [self.files[0]], self.files)
 
+    def test_underscore_import_component(self):
+        name = "example.org/lib/_generated"
+        self.assertEqual(verify.import_lines([name]), 'import _ "' + name + '"\n')
+        for invalid in ("../lib", "./_generated", "/_generated", "example.org/../lib", "example.org//lib"):
+            with self.assertRaisesRegex(SystemExit, "Invalid dependency import"):
+                verify.import_lines([invalid])
+
     def test_infrastructure_failure_cannot_be_a_failing_baseline(self):
         task = {"criterion": ["check"]}
         failed = b'OPENREVIEW_CRITERION_RESULT {"criterion":"check","status":"failed"}\n'

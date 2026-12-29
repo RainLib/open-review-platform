@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
+	gobuild "go/build"
 	"go/parser"
 	"go/token"
 	"io"
@@ -227,11 +228,20 @@ func (h Harness) testPackage(job goverify.Task, pkg string) Outcome {
 // a regression here. The operator's behavioral checks run independently.
 func (h Harness) baselineTests(job goverify.Task) Outcome {
 	for _, pkg := range job.Packages() {
-		if _, err := os.Stat(filepath.Join(h.Dir, pkg)); os.IsNotExist(err) {
+		// The frozen tree may only have subdirectories, docs or sources for
+		// another platform. Only skip absent packages, not malformed sources.
+		dir := filepath.Join(h.Dir, pkg)
+		if _, err := os.Stat(dir); os.IsNotExist(err) {
 			continue
 		} else {
 			must(err)
 		}
+		_, listErr := gobuild.Default.ImportDir(dir, 0)
+		var noGo *gobuild.NoGoError
+		if errors.As(listErr, &noGo) {
+			continue
+		}
+		must(listErr)
 		out, err := h.run("go", "test", "-json", "-count=1", "-timeout=80s", pkg)
 		if err == nil {
 			continue

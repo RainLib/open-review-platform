@@ -89,7 +89,7 @@ def offline_env():
 
 def import_lines(imports):
     require(len(imports) <= 128 and all(
-        re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._~-]*(/[A-Za-z0-9][A-Za-z0-9._~-]*)*", p)
+        re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._~-]*(/[A-Za-z0-9_][A-Za-z0-9._~-]*)*", p)
         for p in imports), "Invalid dependency import")
     return "".join('import _ "' + p + '"\n' for p in sorted(set(imports)))
 
