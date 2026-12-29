@@ -8,9 +8,12 @@ bundle=${1:-"$stage/candidate"}
 if [ "$#" = 0 ]; then bash scripts/orca-release.sh "$bundle"; fi
 python3 scripts/orca-activate.py "$stage/service" --bundle "$bundle"
 python3 scripts/orca-bundle-smoke.py "$stage/service/current"
+python3 "$stage/service/current/go-verifier/verify.py" --help >/dev/null
+for f in Dockerfile task.go driver.go oracle.go; do test -s "$stage/service/current/go-verifier/$f"; done
 python3 scripts/orca-activate.py "$stage/person" --personal --bundle "$bundle"
 test -x "$stage/person/current/bin/openreview-orca"
 test ! -e "$stage/person/current/bin/control-api"
+test ! -e "$stage/person/current/go-verifier"
 first=$(readlink "$stage/person/current")
 cp -R "$stage/person/$first" "$stage/slim"
 python3 scripts/orca-activate.py "$stage/client" --personal --bundle "$stage/slim"

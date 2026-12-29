@@ -16,6 +16,9 @@ cp -R docs/runbooks "$out/"
 cp -R deploy/orca/task-inbox/{src,orca-plugin.json,tsconfig.json} "$out/inbox/"
 cp deploy/orca/{fleet.example.json,routes.example.json} "$out/"
 cp scripts/orca-node-sample.py "$out/bin/"
+# Package only the fixed Go verifier. Tasks, oracles and catalogs belong to operators.
+mkdir "$out/go-verifier"
+cp deploy/orca/go-verifier/{Dockerfile,driver.go,oracle.go,verify.py} internal/goverify/task.go "$out/go-verifier/"
 cp scripts/orca-{activate,bundle-smoke}.py "$out/"
 # Standalone dependencies must match the host where Next is built.
 test "${TARGET_OS:-$(go env GOOS)}" = "$(go env GOOS)"

@@ -1,6 +1,7 @@
 package agentadapter
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -13,11 +14,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/RainLib/open-review-platform/internal/domain"
+	"github.com/RainLib/open-review-platform/internal/goverify"
+	"github.com/RainLib/open-review-platform/internal/skillset"
 	"github.com/RainLib/open-review-platform/internal/workspacedeps"
 )
 
@@ -33,6 +37,7 @@ type VerificationProfile struct {
 	CriterionReportRequired bool                     `json:"criterion_report_required,omitempty"`
 	TimeoutSeconds          int                      `json:"timeout_seconds"`
 	WorkspaceDependencies   []workspacedeps.Snapshot `json:"workspace_dependencies,omitempty"`
+	GoTask                  *goverify.Task           `json:"go_task,omitempty"`
 }
 
 type verificationProfileFile struct {
@@ -73,6 +78,12 @@ func loadVerificationProfile(path string, submission Submission) (*VerificationP
 	for i := range entries {
 		entry := &entries[i]
 		if entry.Provider == submission.Task.Provider && entry.APIBaseURL == submission.Task.APIBaseURL && entry.Repository == submission.Task.Repository {
+			if task := entry.GoTask; task != nil {
+				criteria, _ := skillset.DeliveryCriteria(submission.Skills.Refs(), submission.Plan.AcceptanceCriteria)
+				if task.Base != submission.Task.SourceBaseSHA || !slices.Equal(criteria, task.Criterion) {
+					return nil, fmt.Errorf("Go verifier does not match the frozen base and delivery criteria")
+				}
+			}
 			return entry, nil
 		}
 	}
@@ -130,6 +141,14 @@ func (profile VerificationProfile) valid() error {
 	for _, arg := range profile.Argv {
 		if arg == "" || len(arg) > 512 || strings.ContainsRune(arg, 0) || strings.ContainsAny(arg, "\n\r") {
 			return fmt.Errorf("verification argv contains an invalid argument")
+		}
+	}
+	if task := profile.GoTask; task != nil {
+		if err := task.Validate(); err != nil {
+			return err
+		}
+		if task.Repository != profile.Repository || len(profile.WorkspaceDependencies) != 0 || !profile.CriterionReportRequired || !slices.Equal(profile.Argv, []string{"/verify-go"}) {
+			return fmt.Errorf("invalid Go verification binding")
 		}
 	}
 	return workspacedeps.Validate(profile.WorkspaceDependencies)
@@ -207,7 +226,14 @@ func (pipeline Pipeline) runVerification(ctx context.Context, workspace string, 
 	defer cancel()
 	command := exec.CommandContext(verificationCtx, pipeline.DockerSandbox.DockerBinary, args...)
 	command.Env = dockerClientEnvironment()
-	if len(pipeline.verificationCriteria) > 0 {
+	if profile.GoTask != nil {
+		// The image compares this approved contract with its baked-in copy.
+		input, err := json.Marshal(profile.GoTask)
+		if err != nil {
+			return VerificationEvidence{}, err
+		}
+		command.Stdin = bytes.NewReader(input)
+	} else if len(pipeline.verificationCriteria) > 0 {
 		input, _ := json.Marshal(map[string]any{"acceptance_criteria": pipeline.verificationCriteria})
 		command.Stdin = strings.NewReader(string(input) + "\n")
 	}
