@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"runtime"
@@ -15,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/RainLib/open-review-platform/internal/godeps"
 	"github.com/RainLib/open-review-platform/internal/orcaexec"
 	"github.com/RainLib/open-review-platform/internal/orcaplanner"
 	"github.com/RainLib/open-review-platform/internal/workspacedeps"
@@ -32,10 +34,12 @@ func main() {
 
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: openreview-orca desktop|personal|collect|receive|restore|fleet|check|register|nodes|metrics|drain|pause|resume|serve|verifier|intake|plan|follow|start|status|recover|import|snapshot-dependency [options]")
+		return fmt.Errorf("usage: openreview-orca desktop|personal|collect|receive|restore|fleet|check|register|nodes|metrics|drain|pause|resume|serve|verifier|intake|plan|follow|start|status|recover|import|snapshot-dependency|go-deps [options]")
 	}
 	action := args[0]
 	switch action {
+	case "go-deps":
+		return goDeps(args[1:], os.Stdout)
 	case "desktop":
 		result, err := desktop(ctx, args[1:], os.Stdin)
 		if err != nil {
@@ -206,4 +210,27 @@ func run(ctx context.Context, args []string) error {
 		}
 		return out.Encode(map[string]string{"state": "candidate_imported"})
 	}
+}
+
+func goDeps(args []string, out io.Writer) error {
+	flags := flag.NewFlagSet("go-deps", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	base := flags.String("base", "", "Original go.mod file")
+	candidate := flags.String("candidate", "", "Proposed go.mod file")
+	if err := flags.Parse(args); err != nil || flags.NArg() != 0 || *base == "" || *candidate == "" {
+		return errors.New("usage: openreview-orca go-deps -base old.mod -candidate new.mod")
+	}
+	before, err := os.ReadFile(*base)
+	if err != nil {
+		return fmt.Errorf("read base: %w", err)
+	}
+	after, err := os.ReadFile(*candidate)
+	if err != nil {
+		return fmt.Errorf("read candidate: %w", err)
+	}
+	changes, err := godeps.Diff(before, after)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(out).Encode(changes)
 }
