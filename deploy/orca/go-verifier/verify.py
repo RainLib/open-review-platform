@@ -73,18 +73,145 @@ def export_base(repo, base, dest):
                 f.write(data)
         proc.stdin.close()
         require(proc.wait() == 0, "Base export failed")
-    env = dict(os.environ, GOENV="off", GOFLAGS="", GOWORK="off", GOPROXY="off",
-               GOSUMDB="off", GONOPROXY="none", GOTOOLCHAIN="local", GOVCS="*:off")
+    manifests = module_bytes(dest)
+    vendor(dest)
+    require(module_bytes(dest) == manifests, "Vendoring changed the frozen base")
+
+
+def module_bytes(root):
+    return {n: (root / n).read_bytes() for n in ("go.mod", "go.sum") if (root / n).is_file()}
+
+
+def offline_env():
+    return dict(os.environ, GOENV="off", GOFLAGS="", GOWORK="off", GOPROXY="off",
+                GOSUMDB="off", GONOPROXY="none", GOTOOLCHAIN="local", GOVCS="*:off")
+
+
+def import_lines(imports):
+    require(len(imports) <= 128 and all(
+        re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._~-]*(/[A-Za-z0-9_][A-Za-z0-9._~-]*)*", p)
+        for p in imports), "Invalid dependency import")
+    return "".join('import _ "' + p + '"\n' for p in sorted(set(imports)))
+
+
+def package_header(source):
+    # Preserve the original build constraints, comments, package and file suffix.
+    # Consume only leading Go whitespace/comments, never matches inside comments.
+    trivia = re.compile(rb"[ \t\r\n]+|//[^\n]*|/\*.*?\*/", re.DOTALL)
+    pos = 3 if source.startswith(b"\xef\xbb\xbf") else 0
+    while match := trivia.match(source, pos):
+        pos = match.end()
+    require(source.startswith(b"package", pos), "Expected a Go package clause")
+    pos += len(b"package")
+    while match := trivia.match(source, pos):
+        pos = match.end()
+    name = re.compile(rb"[^ \t\r\n;/]+").match(source, pos)
+    require(name and name.group().decode("utf-8").isidentifier(), "Invalid Go package name")
+    return source[:name.end()] + b"\n"
+
+
+def vendor(dest, imports=(), scoped_imports=()):
+    env = offline_env()
     module = json.loads(output("go", "mod", "edit", "-json", env=env, cwd=dest))
     require(all(r["New"].get("Version") for r in module.get("Replace") or []),
             "Local module replacements are outside the frozen source")
+    # Verify the operator's local cache before copying dependency sources.
+    subprocess.run(["go", "mod", "verify"], cwd=dest, env=env, check=True, stdout=subprocess.DEVNULL)
+    # Keep new importers within their approved package's visibility scope.
+    for parent, packages in [(dest, imports), *scoped_imports]:
+        if not packages:
+            continue
+        parent.mkdir(parents=True, exist_ok=True)
+        seed = Path(tempfile.mkdtemp(prefix="orcaverifierimports", dir=parent))
+        (seed / "deps.go").write_text("package seed\n" + import_lines(packages))
+        subprocess.run(["go", "list", "-mod=readonly", "-deps", "./" + seed.relative_to(dest).as_posix()],
+                       cwd=dest, env=env, check=True, stdout=subprocess.DEVNULL)
     subprocess.run(["go", "mod", "vendor"], cwd=dest, env=env, check=True)
+    return module
+
+
+def bind_modules(task, directory, imports):
+    names = {"go.mod", "go.sum"}.intersection(task["files"])
+    require(bool(directory) == bool(names) and (names or not imports),
+            "Provide --module-dir only for declared go.mod or go.sum changes")
+    if not names:
+        return {}
+    require(not directory.is_symlink() and directory.is_dir()
+            and {p.name for p in directory.iterdir()} == names,
+            "Expected only the changed module files")
+    snapshots = {}
+    for name in sorted(names):
+        src = directory / name
+        require(not src.is_symlink() and src.is_file() and src.stat().st_size <= 512 << 10,
+                "Invalid module file")
+        snapshots[name] = src.read_bytes()
+    task["module_files"] = {k: hashlib.sha256(v).hexdigest() for k, v in snapshots.items()}
+    return snapshots
+
+
+def prepare_modules(base, dest, snapshots, imports, replaced=(), files=()):
+    dest.mkdir()
+    (dest / ".keep").touch()
+    if not snapshots:
+        require(not replaced, "Replacing imports requires a reviewed module change")
+        return
+    with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
+        root = Path(temp) / "source"
+        shutil.copytree(base, root, ignore=shutil.ignore_patterns("vendor"))
+        # An old source file may still import a package removed by the new
+        # graph. Omit only its old imports from dependency discovery. The
+        # control and the compilation checkout both keep the original tree.
+        scoped_imports = []
+        import_count = len(imports)
+        seen = set()
+        for spec in replaced:
+            name, sep, packages = spec.partition("=")
+            require(sep, "Declare all retained and new external imports as FILE=IMPORT,... or FILE=")
+            approved = packages.split(",") if packages else []
+            import_count += len(approved)
+            require(import_count <= 128, "Too many dependency imports")
+            path = Path(name)
+            require(name in files and name not in seen and not path.is_absolute() and ".." not in path.parts
+                    and path.suffix == ".go" and path.as_posix() == name,
+                    "Expected a declared changed Go file")
+            seen.add(name)
+            # Resolve relative to the original importer, including Go internal visibility.
+            source = root / path
+            if source.is_file():
+                source.write_bytes(package_header(source.read_bytes()))
+            else:
+                require(not source.exists() and approved, "New Go files require explicit imports")
+            # Seed separately even if a build constraint excludes the original file.
+            if approved:
+                scoped_imports.append((source.parent, approved))
+        before = module_bytes(root)
+        for n, data in snapshots.items():
+            require(before.get(n) != data, "Declared module file did not change")
+            (root / n).write_bytes(data)
+            (dest / n).write_bytes(data)
+        module = vendor(root, imports, scoped_imports)
+        prior = json.loads(output("go", "mod", "edit", "-json", cwd=base,
+                                  env=dict(os.environ, GOENV="off", GOFLAGS="", GOWORK="off", GOTOOLCHAIN="local")))
+        require(module["Module"] == prior["Module"], "Cannot change the module identity")
+        require(module_bytes(root) == {**before, **snapshots}, "Incomplete module snapshot")
+        tree = root / "vendor"
+        tree.mkdir(exist_ok=True)
+        shutil.move(tree, dest / "vendor")
+
+
+def read_task(path):
+    task = json.loads(path.read_bytes())
+    require(set(task) - {"additional_packages"} == {"repository", "base", "package", "files", "criterion"},
+            "Invalid task keys")
+    if task.get("additional_packages") in (None, []):
+        task.pop("additional_packages", None)  # Same encoding as Go's omitempty.
+    return task
 
 
 def build(args, stage):
     require(not args.out.exists(), "Use a new private output directory")
-    task = json.loads(args.task.read_bytes())
-    require(set(task) == {"repository", "base", "package", "files", "criterion"}, "Invalid task keys")
+    task = read_task(args.task)
+    snapshots = bind_modules(task, args.module_dir, args.imports)
     require(bool(args.oracle) == (len(task["criterion"]) > 1),
             "Provide a trusted oracle for the behavioral criteria only")
     require(re.fullmatch(IMAGE, args.toolchain_id), "Pin the local toolchain ID")
@@ -101,6 +228,8 @@ def build(args, stage):
     context = stage / "build"
     context.mkdir()
     export_base(args.repo, task["base"], context / "base")
+    prepare_modules(context / "base", context / "modules", snapshots, args.imports,
+                    args.replace_imports_from, task["files"])
     schema = ROOT / "task.go"
     if not schema.exists():
         schema = ROOT.parents[2] / "internal/goverify/task.go"
@@ -125,6 +254,7 @@ def build(args, stage):
     binding = dict(verification_profile_sha256=digest(args.cli, profile), image_id=image,
                    allowed_paths=task["files"], max_changed_files=len(task["files"]),
                    toolchain_id=args.toolchain_id, base=task["base"],
+                   module_files=task.get("module_files", {}), packages=[task["package"], *task.get("additional_packages", [])],
                    oracle_sha256=hashlib.sha256((context / "oracle.go").read_bytes()).hexdigest())
     (args.out / "binding.json").write_bytes(encoded(binding) + b"\n")
     print(json.dumps(binding, indent=2))
@@ -148,12 +278,27 @@ def checkout(repo, task, head, folder, baseline):
         require(row.startswith(b"100644 blob "), "Missing or irregular Go source")
         target = folder / name
         target.parent.mkdir(parents=True, exist_ok=True)
-        for parent in (target.parent, target.parent.parent):
+        # Only nested package directories need traversal. Preserve the writable
+        # mount and private stage even when the file is a root manifest.
+        for parent in target.parents:
+            if parent == folder:
+                break
             parent.chmod(0o755)
         data = git(repo, "cat-file", "blob", head + ":" + name)
         require(len(data) <= 512 << 10, "Oversized Go file")
         target.write_bytes(data)
         target.chmod(0o644)
+
+
+def completed_results(proc, task):
+    require(proc.returncode in (0, 1), "Verification did not complete")
+    prefix = b"OPENREVIEW_CRITERION_RESULT "
+    results = [json.loads(line[len(prefix):]) for line in proc.stdout.splitlines() if line.startswith(prefix)]
+    require([r["criterion"] for r in results] == task["criterion"], "Missing or stale criterion evidence")
+    require(all(r["status"] in ("passed", "failed") for r in results)
+            and (proc.returncode == 1) == any(r["status"] == "failed" for r in results),
+            "Inconsistent verification status")
+    return results
 
 
 def replay(args, stage):
@@ -174,6 +319,8 @@ def replay(args, stage):
            "--pids-limit=256", "--memory=4g", "--cpus=2", "--tmpfs=/tmp:rw,nosuid,size=268435456",
            "-e", "HOME=/tmp", "--mount", "type=bind,src=" + str(folder) + ",dst=/work",
            "--workdir=/work", "--entrypoint=/verify-go", "-i", image]
+    if baseline:
+        cmd.append("--baseline")
     cid = stage / "container.id"
     cmd[2:2] = ["--cidfile", str(cid)]
     try:
@@ -183,9 +330,7 @@ def replay(args, stage):
         if cid.is_file() and re.fullmatch("[a-f0-9]{64}", cid.read_text().strip()):
             subprocess.run(["docker", "rm", "--force", cid.read_text().strip()],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
-    prefix = b"OPENREVIEW_CRITERION_RESULT "
-    results = [json.loads(line[len(prefix):]) for line in proc.stdout.splitlines() if line.startswith(prefix)]
-    require([r["criterion"] for r in results] == task["criterion"], "Missing or stale criterion evidence")
+    results = completed_results(proc, task)
     print(json.dumps(dict(head=head, base=task["base"], image=image, profile_sha256=checksum,
                           exit_code=proc.returncode, stdout_sha256=hashlib.sha256(proc.stdout).hexdigest(),
                           results=results), ensure_ascii=False, indent=2))
@@ -205,6 +350,11 @@ def main():
     create = commands.add_parser("build")
     create.add_argument("--task", type=Path, required=True)
     create.add_argument("--oracle", type=Path, help="Reviewed Go checker from the operator")
+    create.add_argument("--module-dir", type=Path, help="Private directory of reviewed changed manifests")
+    create.add_argument("--import", dest="imports", action="append", default=[],
+                        help="Additional approved third-party import to vendor offline (repeatable)")
+    create.add_argument("--replace-imports-from", action="append", default=[], metavar="FILE=IMPORT,...",
+                        help="Declare external imports for a changed or new file (FILE= clears old imports)")
     create.add_argument("--provider", choices=["github", "gitlab"], required=True)
     create.add_argument("--api-base-url", required=True)
     create.add_argument("--toolchain", required=True)

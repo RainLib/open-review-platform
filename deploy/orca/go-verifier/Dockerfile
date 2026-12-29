@@ -11,6 +11,8 @@ ARG PACKAGE
 RUN set -eu; cd /opt/base; chmod -R a+rX .; export GOCACHE=/opt/cache; \
     go build -trimpath -o /opt/control "$PACKAGE"; \
     go test -c -o /dev/null "$PACKAGE"; chmod -R a+rX /opt/cache
+COPY modules /opt/modules
+RUN chmod -R a+rX /opt/modules
 COPY task.json /opt/task.json
 RUN chmod 0444 /opt/task.json && chmod 0555 /verify-go /opt/control
 ENTRYPOINT ["/verify-go"]

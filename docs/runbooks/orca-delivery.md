@@ -55,7 +55,7 @@ go build -o bin/openreview-orca ./cmd/openreview-orca
 bin/openreview-orca verifier -profiles "$AGENT_ADAPTER_VERIFICATION_PROFILES_HOST_PATH"
 ```
 
-单包 Go 编码任务可按 [离线 Go 验证手册](orca-go-verifier.md) 固定基线、文件、行为用例和编译测试条件，构建验证镜像并回放同一提交。
+单包、多包及模块依赖变更的 Go 编码任务可按 [离线 Go 验证手册](orca-go-verifier.md) 固定基线、依赖快照、文件、行为用例和编译测试条件，构建验证镜像并回放同一提交。
 
 ## 2. 路由与服务
 

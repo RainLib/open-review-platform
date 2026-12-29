@@ -93,3 +93,45 @@ func TestGoVerificationRequiresExactValidatedPatch(t *testing.T) {
 		}
 	}
 }
+
+func TestGoMultiPackageProfile(t *testing.T) {
+	makeProfile := func() VerificationProfile {
+		p := goProfile()
+		p.GoTask.AdditionalPackages = []string{"./internal/parse", "./pkg/sub/model"}
+		p.GoTask.Files = append(p.GoTask.Files, "go.mod", "go.sum", "internal/parse/parse.go", "internal/parse/parse_test.go", "pkg/sub/model/convert_test.go")
+		p.GoTask.ModuleFiles = map[string]string{"go.mod": strings.Repeat("b", 64), "go.sum": strings.Repeat("c", 64)}
+		return p
+	}
+	digest := func(p VerificationProfile) (string, error) {
+		return VerificationDigest(writeVerificationCatalog(t, []VerificationProfile{p}))
+	}
+	p := makeProfile()
+	before, err := digest(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.GoTask.ModuleFiles["go.sum"] = strings.Repeat("d", 64)
+	if after, err := digest(p); err != nil || before == after {
+		t.Fatalf("snapshot absent from profile: %v", err)
+	}
+	for name, alter := range map[string]func(*goverify.Task){
+		"test missing":     func(x *goverify.Task) { x.Files = x.Files[:len(x.Files)-1] },
+		"extra package":    func(x *goverify.Task) { x.AdditionalPackages = append(x.AdditionalPackages, "./pkg/sub/model") },
+		"wildcard":         func(x *goverify.Task) { x.AdditionalPackages[0] = "./internal/..." },
+		"duplicate main":   func(x *goverify.Task) { x.AdditionalPackages[0] = x.Package },
+		"traversal":        func(x *goverify.Task) { x.Files[4] = "internal/parse/../parse/parse.go" },
+		"unlisted package": func(x *goverify.Task) { x.Files[4] = "internal/other/parse.go" },
+		"unchecked sum":    func(x *goverify.Task) { delete(x.ModuleFiles, "go.sum") },
+		"unsupported file": func(x *goverify.Task) { x.ModuleFiles["go.work"] = strings.Repeat("a", 64) },
+		"short digest":     func(x *goverify.Task) { x.ModuleFiles["go.mod"] = "123" },
+		"unlisted module":  func(x *goverify.Task) { x.Files = append(x.Files[:2], x.Files[3:]...) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := makeProfile()
+			alter(p.GoTask)
+			if _, err := digest(p); err == nil {
+				t.Fatal("accepted a different scope")
+			}
+		})
+	}
+}
