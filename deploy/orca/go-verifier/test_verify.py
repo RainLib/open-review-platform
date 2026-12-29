@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 import os
 import stat
@@ -145,6 +146,29 @@ class TestOfflineSources(unittest.TestCase):
             verify.prepare_modules(base, self.root / "other", delta, [], replacement, [])
         with self.assertRaisesRegex(SystemExit, "reviewed module change"):
             verify.prepare_modules(base, self.root / "code", {}, [], [self.files[0]], self.files)
+
+    def test_optional_packages_match_go_omitempty(self):
+        job = dict(self.task, package="./cmd/demo", repository="team/demo", criterion=["Check tool"])
+        file = self.root / "task.json"
+        for packages in (None, [], ["./internal/helper"]):
+            file.write_text(json.dumps(dict(job, additional_packages=packages)))
+            expected = dict(job, additional_packages=packages) if packages else job
+            self.assertEqual(verify.read_task(file), expected)
+
+    def test_imported_single_file_package_remains_visible(self):
+        base = self.root / "base"
+        verify.export_base(self.repo, self.base, base)
+        (base / self.files[0]).write_text(
+            'package main\nimport _ "example.com/demo/internal/helper"\nfunc main() {}\n')
+        name = "internal/helper/helper.go"
+        source = base / name
+        source.parent.mkdir(parents=True)
+        source.write_text('package helper\nimport _ "example.org/old"\n')
+        updated = (base / "go.mod").read_bytes()
+        (base / "go.mod").write_bytes(updated + b"require example.org/old v1.0.0\n")
+        verify.prepare_modules(base, self.root / "only", {"go.mod": updated}, [], [name + "="], [name])
+        self.assertIn("example.org/old", source.read_text())
+        self.assertEqual((self.root / "only/go.mod").read_bytes(), updated)
 
     def test_replaced_file_keeps_its_only_retained_import(self):
         # Build a local file proxy and cache so this exercises actual offline vendoring.

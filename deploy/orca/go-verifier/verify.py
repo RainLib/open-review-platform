@@ -82,9 +82,13 @@ def module_bytes(root):
     return {n: (root / n).read_bytes() for n in ("go.mod", "go.sum") if (root / n).is_file()}
 
 
+def offline_env():
+    return dict(os.environ, GOENV="off", GOFLAGS="", GOWORK="off", GOPROXY="off",
+                GOSUMDB="off", GONOPROXY="none", GOTOOLCHAIN="local", GOVCS="*:off")
+
+
 def vendor(dest, imports=()):
-    env = dict(os.environ, GOENV="off", GOFLAGS="", GOWORK="off", GOPROXY="off",
-               GOSUMDB="off", GONOPROXY="none", GOTOOLCHAIN="local", GOVCS="*:off")
+    env = offline_env()
     module = json.loads(output("go", "mod", "edit", "-json", env=env, cwd=dest))
     require(all(r["New"].get("Version") for r in module.get("Replace") or []),
             "Local module replacements are outside the frozen source")
@@ -138,16 +142,23 @@ def prepare_modules(base, dest, snapshots, imports, replaced=(), files=()):
         # graph. Omit only its old imports from dependency discovery. The
         # control and the compilation checkout both keep the original tree.
         approved_imports = list(imports)
+        seen = set()
         for spec in replaced:
             name, sep, packages = spec.partition("=")
             require(sep, "Declare all retained and new external imports as FILE=IMPORT,... or FILE=")
             if packages:
                 approved_imports.extend(packages.split(","))
             path = Path(name)
-            require(name in files and not path.is_absolute() and ".." not in path.parts
+            require(name in files and name not in seen and not path.is_absolute() and ".." not in path.parts
                     and path.suffix == ".go" and (root / path).is_file(),
                     "Expected a changed Go file from the base")
-            (root / path).unlink()
+            seen.add(name)
+            # Keep the package discoverable even if its only file is replaced.
+            # Ask Go for the declaration without resolving obsolete imports.
+            package = json.loads(output("go", "list", "-find", "-e", "-mod=readonly", "-json=Name",
+                                        "./" + name, cwd=root, env=offline_env())).get("Name")
+            require(package, "Missing package declaration in changed Go file")
+            (root / path).write_text("package " + package + "\n")
         before = module_bytes(root)
         for n, data in snapshots.items():
             require(before.get(n) != data, "Declared module file did not change")
@@ -163,13 +174,18 @@ def prepare_modules(base, dest, snapshots, imports, replaced=(), files=()):
         shutil.move(tree, dest / "vendor")
 
 
-def build(args, stage):
-    require(not args.out.exists(), "Use a new private output directory")
-    task = json.loads(args.task.read_bytes())
+def read_task(path):
+    task = json.loads(path.read_bytes())
     require(set(task) - {"additional_packages"} == {"repository", "base", "package", "files", "criterion"},
             "Invalid task keys")
-    if task.get("additional_packages") == []:
-        del task["additional_packages"]  # Same encoding as Go's omitempty.
+    if task.get("additional_packages") in (None, []):
+        task.pop("additional_packages", None)  # Same encoding as Go's omitempty.
+    return task
+
+
+def build(args, stage):
+    require(not args.out.exists(), "Use a new private output directory")
+    task = read_task(args.task)
     snapshots = bind_modules(task, args.module_dir, args.imports)
     require(bool(args.oracle) == (len(task["criterion"]) > 1),
             "Provide a trusted oracle for the behavioral criteria only")
