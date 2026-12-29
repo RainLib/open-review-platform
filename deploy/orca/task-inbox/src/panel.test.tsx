@@ -222,6 +222,7 @@ test('keeps an issue-only match distinct from a bound branch and hides raw ident
     'inbox.personal': () => ({subject:'dev', tasks:[{id,link,label:'team/api #7',state:'awaiting_acceptance',command:'personal show'}]}),
   } }) })
   try {
+    assert.ok(screen.find({text:'Issue #7'}))
     assert.ok(screen.find({text:'同一 Issue · 分支不同'}))
     assert.equal(screen.find({text:'当前工作树已关联'}),null)
     assert.equal(screen.find({text:'任务分支 · '+link.branch}),null)

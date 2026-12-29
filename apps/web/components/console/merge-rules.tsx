@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { GitBranch, Plus, ShieldCheck, Trash2, FlaskConical, GitMerge } from "lucide-react";
 import type { AgentTask, AutomationGate, MergeLevel, MergeRules } from "@/lib/control-api";
-import { initialRules, previewPaths, validateRules } from "@/lib/merge-rules";
+import { initialRules, mergeModeLabel, previewPaths, validateRules } from "@/lib/merge-rules";
 import { useUiLanguage } from "./ui-language-context";
 import s from "./merge-rules.module.css";
 
@@ -250,25 +250,7 @@ export function MergeAssessment({ task, gate }: { task: AgentTask; gate?: Automa
   if (!r) return null;
   const d = gate?.risk;
   const reason = d ? reasons[d.reason]?.[zh ? 0 : 1] : undefined;
-  const mode = gate?.rule_grant
-    ? zh
-      ? "规则授权"
-      : "Rule grant"
-    : gate?.rule_paused
-      ? zh
-        ? "自动合并已暂停"
-        : "Automatic merging paused"
-      : gate?.approved_by
-        ? zh
-          ? "人工授权"
-          : "Manual grant"
-        : r.automatic
-          ? zh
-            ? "已配置自动合并"
-            : "Automation configured"
-          : zh
-            ? "逐次批准"
-            : "Manual approval";
+  const mode = mergeModeLabel(r.automatic, gate, zh);
   return (
     <div className={s.box}>
       <div className={s.title}>

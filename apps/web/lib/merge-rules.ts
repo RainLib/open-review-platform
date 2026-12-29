@@ -1,4 +1,22 @@
-import type { MergeLevel, MergeRules } from "./control-api";
+import type { AutomationGate, MergeLevel, MergeRules } from "./control-api";
+
+// Approval records outlive their authority. Show the server's current decision
+// even when the same observation still includes the old grant for auditing.
+export function mergeModeLabel(
+  automatic: boolean,
+  gate: Pick<AutomationGate, "outcome" | "rule_grant" | "rule_paused"> | undefined,
+  zh: boolean,
+) {
+  if (gate?.rule_paused) return zh ? "自动合并已暂停" : "Automatic merging paused";
+  if (gate?.outcome === "approved") {
+    if (gate.rule_grant) return zh ? "规则授权" : "Rule grant";
+    return zh ? "人工授权" : "Manual grant";
+  }
+  if (gate?.outcome === "revoked" || gate?.outcome === "expired")
+    return zh ? "当前无有效授权" : "No active authorization";
+  if (automatic) return zh ? "已配置自动合并" : "Automation configured";
+  return zh ? "逐次批准" : "Manual approval";
+}
 
 export function initialRules(): MergeRules {
   return {
