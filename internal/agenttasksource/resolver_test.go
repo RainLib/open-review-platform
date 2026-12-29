@@ -357,3 +357,46 @@ func TestVerifiedFeedbackInstructionRejectsChangedCommand(t *testing.T) {
 		}
 	}
 }
+
+func TestIssuePolicyFreezesConfiguredBranchOnBothProviders(t *testing.T) {
+	const head = "0123456789abcdef0123456789abcdef01234567"
+	for _, provider := range []domain.Provider{domain.ProviderGitHub, domain.ProviderGitLab} {
+		for _, ref := range []string{"release/next", "renamed", "missing"} {
+			t.Run(string(provider)+"/"+ref, func(t *testing.T) {
+				server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+					switch req.URL.Path {
+					case "/repos/team/repo", "/projects/team/repo":
+						_, _ = w.Write([]byte(`{"default_branch":"main"}`))
+					case "/repos/team/repo/branches/release/next", "/projects/team/repo/repository/branches/release/next":
+						if ref == "missing" {
+							w.WriteHeader(http.StatusNotFound)
+							return
+						}
+						_, _ = w.Write([]byte(`{"name":"` + ref + `","commit":{"id":"` + head + `","sha":"` + head + `"}}`))
+					default:
+						t.Errorf("unexpected fallback to %s", req.URL.Path)
+						w.WriteHeader(http.StatusNotFound)
+					}
+				}))
+				defer server.Close()
+				r := Resolver{HTTPClient: server.Client()}
+				task := domain.AgentTask{Repository: "team/repo", Provider: provider, APIBaseURL: server.URL, OriginKind: "issue", Workflow: domain.AgentWorkflowPolicy{
+					Enabled: true, AutoMergeLowRisk: true, RequireCriterionEvidence: true, MaxTaskAttempts: 1, RequiredChecks: []string{"unit"},
+					MergeRules: &domain.AgentMergeRules{TargetBranch: "release/next", Automatic: true, MaxFiles: 2, MaxLines: 100, Paths: []domain.MergePathRule{{Path: "docs/", Level: "low"}}},
+				}}
+				resolve := r.github
+				if provider == domain.ProviderGitLab {
+					resolve = r.gitLab
+				}
+				snapshot, err := resolve(t.Context(), task, "fixture")
+				if ref != "release/next" {
+					if err == nil {
+						t.Fatal("unexpected fallback", snapshot)
+					}
+				} else if err != nil || snapshot.BaseRef != ref || snapshot.BaseSHA != head {
+					t.Fatal(snapshot, err)
+				}
+			})
+		}
+	}
+}

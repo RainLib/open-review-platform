@@ -1447,7 +1447,17 @@ export type ProviderIssueAnalysisData = {
   detail?: string;
 };
 
+export type MergeLevel = "low" | "medium" | "high";
+export type MergeRules = {
+  target_branch: string;
+  max_files: number;
+  max_lines: number;
+  paths: { path: string; level: MergeLevel }[];
+  automatic: boolean;
+  promote_drafts: boolean;
+};
 export type AgentWorkflowPolicy = {
+  merge_rules?: MergeRules;
   auto_merge_low_risk?: boolean;
  require_criterion_evidence?: boolean;
   enabled: boolean;
@@ -1687,6 +1697,9 @@ export type AgentSession = {
 };
 
 export type AutomationGate = {
+  rule_grant?: boolean;
+  rule_paused?: boolean;
+  risk?: { level: MergeLevel; reason: string; branch: string; files: number; lines: number };
   id: string;
   outcome: string;
   digest: string;

@@ -100,7 +100,7 @@ try {
       await p.getByText("我的 Orca 设备",{exact:true}).click();
       await p.getByLabel("设备名称").fill("Waiting for first pulse");
       await p.getByRole("button",{name:"生成配对码"}).click();
-      const pending = await p.locator("details code").innerText();
+      const pending = await p.locator("#orca-devices [role=status] code").innerText();
       const redeemed = await fetch(api+"/v1/tenants/xingye/orca-devices",{
         method:"POST", headers:{"Content-Type":"application/json"},
         body:JSON.stringify({action:"redeem",code:pending}),
@@ -109,7 +109,7 @@ try {
       await redeemed.body.cancel();
       await p.getByRole("button",{name:"刷新设备"}).click();
       await p.locator("details").getByText("等待客户端确认",{exact:true}).first().waitFor();
-      assert.equal(await p.locator("details code").count(),0);
+      assert.equal(await p.locator("#orca-devices [role=status] code").count(),0);
       assert.equal(await p.locator("details").getByText("在线",{exact:true}).count(),0);
       if(process.env.ORCA_SHOTS) await p.screenshot({path:process.env.ORCA_SHOTS+"/devices-confirming.png"});
       await p.getByRole("button",{name:"撤销设备"}).first().click();
@@ -122,12 +122,12 @@ try {
       const device = (action,input) => spawnSync(process.env.ORCA_TEST_CLI,["desktop",action],{
         input, timeout:12000,env:{HOME:process.env.ORCA_DEVICE_HOME,PATH:process.env.PATH},
       }).status;
-      const code=await p.locator("details code").innerText();
+      const code=await p.locator("#orca-devices [role=status] code").innerText();
       assert.equal(device("pair",JSON.stringify({api,workspace:"xingye",code})),0);
       assert.equal(device("pulse"),0);
       await p.getByRole("button",{name:"刷新设备"}).click();
       await p.locator("details").getByText("在线",{exact:true}).first().waitFor();
-      assert.equal(await p.locator("details code").count(),0);
+      assert.equal(await p.locator("#orca-devices [role=status] code").count(),0);
       if(process.env.ORCA_SHOTS) await p.screenshot({path:process.env.ORCA_SHOTS+"/devices-online.png"});
       await p.setViewportSize({width:390,height:844});
       assert.equal(await p.evaluate(()=>document.documentElement.scrollWidth-innerWidth),0);
@@ -135,7 +135,7 @@ try {
       await p.getByRole("button",{name:"撤销设备"}).first().click();
       await p.getByRole("button",{name:"确认撤销"}).click();
       await p.getByText("已撤销",{exact:true}).nth(1).waitFor();
-      assert.equal(await p.locator("details code").count(),0);
+      assert.equal(await p.locator("#orca-devices [role=status] code").count(),0);
       assert.equal(device("pulse"),1);
       await p.setViewportSize({width:1440,height:980});
       if(process.env.ORCA_SHOTS) await p.screenshot({path:process.env.ORCA_SHOTS+"/devices.png"});
@@ -388,6 +388,56 @@ try {
       await view.getByText("已验收归档",{exact:true}).waitFor();
       console.log("Personal Issue 19 -> current PR 3 -> same SHA Review and CI -> archive passed");
       }
+    }
+    if (!process.env.ORCA_TEST_RETURN) {
+      await p.setViewportSize({width:1440,height:1000});
+      await p.goto(origin+"/xingye/agent-work?devices=1#orca-devices");
+      await p.getByLabel("设备名称").waitFor();
+      const policyPage = async () => {
+        await p.goto(origin + "/xingye/agent-work?view=policy");
+        await p.waitForLoadState("networkidle");
+        const picker = p.locator("#agent-policy-selection");
+        const choice = picker.locator("option").filter({hasText:"GitHub · team/repo"});
+        await picker.selectOption(await choice.getAttribute("value"));
+        await p.getByLabel(/必需的独立 CI 检查/).waitFor();
+      };
+      await policyPage();
+      await p.getByLabel(/必需的独立 CI 检查/).fill("CI / tests");
+      await p.getByLabel("风险分级与低风险合并").check();
+      await p.getByLabel("为该仓库设置路径风险和目标分支").check();
+      const target=p.getByLabel("目标分支",{exact:true});
+      await target.fill("main");
+      await p.getByRole("button",{name:"添加路径"}).click();
+      await p.getByLabel("路径 2",{exact:true}).fill("docs/private/");
+      await p.getByLabel("风险等级 2").selectOption("high");
+      const sample=p.getByLabel("试算文件路径");
+      await sample.fill("docs/guide.md");
+      await p.locator("span[data-level]").filter({hasText:"低风险"}).first().waitFor();
+      await sample.fill("docs/private/notes.md");
+      await p.locator("span[data-level]").filter({hasText:"高风险"}).first().waitFor();
+      await p.getByLabel("低风险自动合并",{exact:true}).check();
+      const promote=p.getByLabel(/允许平台创建的 Draft/);
+      assert.equal(await promote.isChecked(),false);
+      await promote.check();
+      for(const width of [1440,390]) {
+        await p.setViewportSize({width,height:1050});
+        assert.equal(await p.evaluate(()=> document.documentElement.scrollWidth-innerWidth),0);
+        if(process.env.ORCA_SHOTS)await target.locator("xpath=ancestor::fieldset[1]").screenshot({path:process.env.ORCA_SHOTS+"/merge-"+width+".png"});
+      }
+      p.once("dialog",dialog=>dialog.accept());
+      const put=p.waitForResponse(r=>r.request().method()==="PUT" && r.url().endsWith("/agent-task-policies"));
+      await p.getByRole("button",{name:"保存仓库策略"}).click();
+      const response=await put;
+      assert.equal(response.ok(),true,await response.text());
+      const saved=(await response.json()).workflow.merge_rules;
+      assert.equal(saved.target_branch,"main");
+      assert.equal(saved.automatic && saved.promote_drafts,true);
+      assert.equal(saved.paths[1].level,"high");
+      await policyPage();
+      await promote.waitFor();
+      assert.equal(await promote.isChecked(),true);
+      assert.equal(await p.getByLabel("风险等级 2").inputValue(),"high");
+      console.log("Risk preview, independent confirmations and policy persistence passed");
     }
     console.log(
       "Browser -> Next -> Go -> PostgreSQL, desktop and mobile passed",

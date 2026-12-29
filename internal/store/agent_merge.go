@@ -17,7 +17,7 @@ var errMergeRequiresHuman = fmt.Errorf("risk review requires human acceptance: %
 
 // mergeEvidenceTx reloads all authority and evidence under the same transaction.
 // No provider observation or same-SHA review from a different PR is authority.
-func mergeEvidenceTx(ctx context.Context, tx pgx.Tx, taskID, attemptID, runID uuid.UUID) (*AgentWorkflowTarget, error) {
+func mergeEvidenceTx(ctx context.Context, tx pgx.Tx, taskID, attemptID, runID uuid.UUID, risk **domain.MergeRiskDecision) (*AgentWorkflowTarget, error) {
 	t := &AgentWorkflowTarget{RequireDraftOwnership: true}
 	var err error
 	t.Task, err = scanAgentTask(tx.QueryRow(ctx, `SELECT `+agentTaskColumns+` FROM agent_tasks WHERE id=$1 FOR UPDATE`, taskID))
@@ -76,9 +76,10 @@ func mergeEvidenceTx(ctx context.Context, tx pgx.Tx, taskID, attemptID, runID uu
 	var jobID uuid.UUID
 	var baseSHA, headRef, reviewBase string
 	var plan domain.ReviewExecutionPlan
+	var findings int
 	var observation domain.ProviderCheckObservation
 	err = tx.QueryRow(ctx, `SELECT j.id,j.base_sha,j.head_ref,j.base_ref,ep.mode,ep.selected_paths,ep.deferred_files,ep.static_impact_signals,ep.file_scopes,
- o.head_sha,o.state,o.checks,o.truncated,o.observed_at
+ o.head_sha,o.state,o.checks,o.truncated,o.observed_at,g.finding_count
  `+agentReviewJoins+`
  JOIN review_merge_gate_decisions g ON g.run_id=r.id
  JOIN review_execution_plans ep ON ep.run_id=r.id
@@ -87,7 +88,7 @@ func mergeEvidenceTx(ctx context.Context, tx pgx.Tx, taskID, attemptID, runID uu
  AND r.id=(SELECT r2.id FROM review_requests q2 JOIN review_runs r2 ON r2.request_id=q2.id
  WHERE q2.tenant_id=request.tenant_id AND q2.installation_id=request.installation_id AND q2.provider=request.provider
  AND q2.api_base_url=request.api_base_url AND q2.repository=request.repository AND q2.review_number=request.review_number
- ORDER BY r2.created_at DESC,r2.id DESC LIMIT 1)`, append(agentReviewArgs(t.Task, t.Attempt.PullRequestNumber, a.HeadSHA, baseRef), runID)...).Scan(&jobID, &baseSHA, &headRef, &reviewBase, &plan.Mode, &plan.SelectedPaths, &plan.DeferredFiles, &plan.StaticImpactSignals, &plan.FileScopes, &observation.HeadSHA, &observation.State, &observation.Checks, &observation.Truncated, &observation.ObservedAt)
+ ORDER BY r2.created_at DESC,r2.id DESC LIMIT 1)`, append(agentReviewArgs(t.Task, t.Attempt.PullRequestNumber, a.HeadSHA, baseRef), runID)...).Scan(&jobID, &baseSHA, &headRef, &reviewBase, &plan.Mode, &plan.SelectedPaths, &plan.DeferredFiles, &plan.StaticImpactSignals, &plan.FileScopes, &observation.HeadSHA, &observation.State, &observation.Checks, &observation.Truncated, &observation.ObservedAt, &findings)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrConflict
 	}
@@ -117,7 +118,15 @@ func mergeEvidenceTx(ctx context.Context, tx pgx.Tx, taskID, attemptID, runID uu
 	if !domain.CriteriaVerified(a.Criteria, proof) || !domain.CriteriaVerified(criteria, proof) {
 		return nil, ErrConflict
 	}
-	if !domain.AgentMergeRiskEligible(classification, criteria, proof, plan) {
+	if rules := t.Task.Workflow.MergeRules; rules != nil {
+		d := rules.Assess(reviewBase, classification, criteria, proof, plan, findings)
+		if risk != nil {
+			*risk = &d
+		}
+		if d.Level != "low" || current.MergeRules == nil || current.MergeRules.Assess(reviewBase, classification, criteria, proof, plan, findings).Level != "low" {
+			return nil, errMergeRequiresHuman
+		}
+	} else if current.MergeRules != nil || !domain.AgentMergeRiskEligible(classification, criteria, proof, plan) {
 		return nil, errMergeRequiresHuman
 	}
 	t.Job = domain.ReviewJob{ID: jobID, TenantID: t.Task.TenantID, TenantSlug: slug, InstallationID: t.Task.InstallationID, InstallationExternalID: ext, CredentialRef: credential, Provider: t.Task.Provider, APIBaseURL: t.Task.APIBaseURL, Repository: t.Task.Repository, ReviewNumber: t.Attempt.PullRequestNumber, HeadRef: headRef, BaseRef: reviewBase, BaseSHA: baseSHA, HeadSHA: a.HeadSHA}
@@ -147,6 +156,9 @@ func (s *PostgresStore) ClaimAgentMerge(ctx context.Context, worker string, scop
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
+	if err = grantNextRuleTx(ctx, tx, scope); err != nil {
+		return nil, err
+	}
 	_, err = tx.Exec(ctx, `INSERT INTO agent_merge_ledger(attempt_id,task_id,review_run_id,head_sha)
  SELECT a.attempt_id,a.task_id,a.review_run_id,a.head_sha FROM agent_task_acceptances a JOIN agent_tasks t ON t.id=a.task_id
  JOIN agent_merge_previews x ON x.attempt_id=a.attempt_id AND x.review_run_id=a.review_run_id
@@ -353,7 +365,7 @@ func (s *PostgresStore) FinishAgentMerge(ctx context.Context, worker string, tar
 		}
 		if sent {
 			if state == "ready" && target.MergeAction == "draft" {
-				_, err = tx.Exec(ctx, `UPDATE agent_merge_previews SET outcome='ready',checked_at=now()-interval '2 minutes',started_at=NULL,approved_by=NULL,approval_id=NULL,expires_at=NULL WHERE id=$1`, target.PreviewID)
+				_, err = tx.Exec(ctx, `UPDATE agent_merge_previews SET outcome='ready',checked_at=now()-interval '2 minutes',started_at=NULL,approved_by=NULL,approval_id=NULL,expires_at=NULL,rule_grant=false WHERE id=$1`, target.PreviewID)
 				if err != nil {
 					return err
 				}

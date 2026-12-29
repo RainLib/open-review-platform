@@ -24,6 +24,7 @@ test('selects an issue, shows all its matches, opens only the chosen one, and fe
   } })
   const screen = await mount(panel, { host })
   try {
+    await screen.select({ type: 'Tabs' }, 'issues')
     assert.ok(screen.find({ text: '#7 Validate API' }))
     assert.ok(screen.find({ text: '没有分配给你的开放 Issue。' }))
     assert.equal(screen.find({ text: 'unrelated · local · codex · running' }), null)
@@ -35,9 +36,11 @@ test('selects an issue, shows all its matches, opens only the chosen one, and fe
     await screen.press({ text: '打开 review' })
     assert.ok(screen.find({ text: '该环境没有打开的 Orca 桌面窗口，工作树未打开。' }))
     assert.equal(screen.find({ text: '打开 code' }), null)
+    await screen.select({ type: 'Tabs' }, 'settings')
     await screen.press({ text: '查看环境总览' })
     assert.ok(screen.find({ text: 'unrelated · local · codex · running' }))
     await screen.press({ text: '收起环境总览' })
+    await screen.select({ type: 'Tabs' }, 'issues')
     await screen.press({ text: '刷新' })
     assert.deepEqual(calls, ['refresh', { issue: 'issue-a' }, { choice: 'choice-review' }, { snapshot: 'snapshot' }, 'refresh'])
     assert.deepEqual(screen.errors, [])
@@ -57,6 +60,7 @@ test('shows the waiting cloud session on demand and keeps intervention in the or
     'inbox.open': () => ({ status: 'accepted' })
   } }) })
   try {
+    await screen.select({ type: 'Tabs' }, 'issues')
     await screen.press({ text: '查看关联工作树' })
     assert.equal(screen.find({ text: '等待人工' }), null)
     await screen.press({ text: '查看 code 会话' })
@@ -75,6 +79,7 @@ test('distinguishes a complete empty lookup, truncated results, failed access an
   } })
   const screen = await mount(panel, { host })
   try {
+    await screen.select({ type: 'Tabs' }, 'issues')
     await screen.press({ text: '查看关联工作树' })
     assert.ok(screen.find({ text: '所选环境没有关联此 Issue 的 Git 工作树。' }))
     result = { status: 'ready', truncated: true, worktrees: [] }
@@ -100,7 +105,8 @@ test('ignores late lookup results after an environment edit, even when the user 
     'inbox.dismiss': (input) => { dismissals.push(input); return null }
   } }) })
   try {
-    await screen.toggle({ type: 'Collapsible', text: '连接设置' })
+    await screen.select({ type: 'Tabs' }, 'issues')
+    await screen.toggle({ testId: 'hosts' })
     const lookup = screen.press({ text: '查看关联工作树' })
     await called
     const edit = screen.type({ type: 'Input', label: 'Orca 环境 ID 或名称' }, 'Pilot', { replace: true })
@@ -126,6 +132,7 @@ test('a late open receipt cannot replace the result for a newly selected issue',
     'inbox.open': async () => { started(); await pending; return { status: 'requested' } }
   } }) })
   try {
+    await screen.select({ type: 'Tabs' }, 'issues')
     await screen.press(screen.findAll({ text: '查看关联工作树' })[0])
     const opening = screen.press({ text: '打开 review' })
     await called
@@ -151,7 +158,10 @@ test('paired task controls require a second action and display a bounded diff', 
  }
  }})})
  try{
- assert.ok(screen.find({text:'lab · engineer · 在线'}))
+ assert.ok(screen.find({text:'lab'}))
+ assert.ok(screen.find({text:'在线'}))
+ assert.ok(screen.find({text:'执行中'}))
+ assert.ok(screen.find({testId:'commands-' + id}))
  assert.ok(screen.find({text:'当前工作树已关联'}))
  await screen.press({text:'查看本地差异'})
  assert.ok(screen.find({text:'main.go · 1 / 1'}))
@@ -195,4 +205,74 @@ test('limits queue focus to repository, branch and issue hints on a paired devic
     assert.deepEqual(requests.at(-1), { offset: 0, search: '', focus: { repository, branch, issues: [] } })
     assert.deepEqual(screen.errors, [])
   } finally { await screen.unmount() }
+})
+
+test('keeps an issue-only match distinct from a bound branch and hides raw identifiers until expanded', async () => {
+  const id = '25555555-1111-4111-8111-111111111111'
+  const repository = 'github.com/team/api'
+  const issue = 'https://github.com/team/api/issues/7'
+  const link = { id, repository, issue, key:'d'.repeat(64), branch:'review/'+id, worker:false, active:'', ready:false, bound:false, supported:false }
+  const screen = await mount(panel, { host: mockHost({ requests: {
+    'inbox.refresh': () => sample,
+    'desktop.action': () => ({
+      profiles:[{id, workspace:'lab', subject:'dev', label:'Mac', api:'https://example.invalid'}],
+      active:id, online:true, jobs:[], auto:false, update:'',
+      current: {repository, branch:'other', name:'api', key:'local', issues:[issue]},
+    }),
+    'inbox.personal': () => ({subject:'dev', tasks:[{id,link,label:'team/api #7',state:'awaiting_acceptance',command:'personal show'}]}),
+  } }) })
+  try {
+    assert.ok(screen.find({text:'同一 Issue · 分支不同'}))
+    assert.equal(screen.find({text:'当前工作树已关联'}),null)
+    assert.equal(screen.find({text:'任务分支 · '+link.branch}),null)
+    await screen.toggle({testId:'commands-'+id})
+    assert.ok(screen.find({text:'任务分支 · '+link.branch}))
+    assert.deepEqual(screen.errors,[])
+  } finally { await screen.unmount() }
+})
+
+test('groups Issue actions with the matching title and filters within the loaded page', async () => {
+  const screen = await mount(panel, {host:mockHost({requests:{
+    'inbox.refresh':()=>sample,
+    'inbox.lookup':()=>matches,
+    'inbox.dismiss':()=>null,
+  }})})
+  try {
+    await screen.select({type:'Tabs'},'issues')
+    await screen.type({label:'筛选本页 Issue'},'missing',{replace:true})
+    assert.equal(screen.find({text:'查看关联工作树'}),null)
+    await screen.type({label:'筛选本页 Issue'},'team/api',{replace:true})
+    assert.ok(screen.find({text:'#7 Validate API'}))
+    assert.ok(screen.find({text:'打开 Issue ↗'}))
+    await screen.press({text:'查看关联工作树'})
+    assert.ok(screen.find({text:'打开 code'}))
+    assert.deepEqual(screen.errors,[])
+  } finally {await screen.unmount()}
+})
+
+test('switches saved accounts without exposing the previous personal queue and supports pairing', async () => {
+  const profiles = ['first','second'].map(id=>({id, label:id+' Mac', workspace:'lab',subject:id,api:'https://example.invalid'}))
+  let active = 'first'
+  const screen=await mount(panel,{host:mockHost({requests:{
+    'desktop.action':req=>{
+      if(req.action==='switch')active=String(req.id)
+      return {profiles,active,online:true,jobs:[],auto:false,update:''}
+    },
+    'inbox.refresh':()=>sample, 'inbox.dismiss':()=>null,
+    'inbox.personal':()=>({subject:active,tasks:[{id:active,label:'team/demo #4',title:active+' work',state:'executing',command:'personal show'}]}),
+  }})})
+  try {
+    assert.ok(screen.find({text:'first work'}))
+    await screen.press({text:'切换账号'})
+    assert.ok(screen.find({text:'second Mac'}))
+    await screen.press({text:'切换至此账号'})
+    assert.equal(active,'second')
+    await screen.toggle({testId:'add-account'})
+    await screen.press({text:'沿用当前工作区地址'})
+    assert.equal(screen.valueOf({label:'工作区标识'}),'lab')
+    await screen.select({type:'Tabs'},'tasks')
+    assert.equal(screen.find({text:'first work'}),null)
+    assert.ok(screen.find({text:'second work'}))
+    assert.deepEqual(screen.errors,[])
+  }finally{await screen.unmount()}
 })

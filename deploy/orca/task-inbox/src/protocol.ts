@@ -8,6 +8,7 @@ export type InboxOptions = {
 }
 
 export type PersonalIssue = {
+  updated?: number
   key: string
   url: string
   title: string
@@ -49,7 +50,11 @@ export type SessionResult =
 
 export type PersonalQueue = {
   subject: string
-  tasks: { id: string; link?:TaskLink; label: string; state: string; command: string; handback?: string; claim?: { id: string; revision: number; key:string } }[]
+  tasks: {
+    id: string; link?: TaskLink; label: string; state: string; command: string; handback?: string
+    title?: string; target?: string; risk?: string; updated?: number; delivery?: { label: string; url: string }
+    claim?: { id: string; revision: number; key: string }
+  }[]
 }
 
 declare module 'orca' {

@@ -1,7 +1,7 @@
 "use client";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useState } from "react";
+import { useContext, useState } from "react";
 import {
   Bot,
   Building2,
@@ -41,6 +41,7 @@ import {
   useCopy,
   useRefresh,
   useAdmin,
+  OrcaRole,
 } from "./shared";
 import { Identity, Routing, Callback } from "./messages";
 import { Bots } from "./bots";
@@ -670,6 +671,7 @@ function Policy({
     [saved, setSaved] = useState(false);
   const p = data.policies.find((p) => p.id === id) || data.policies[0];
   const installed = p && agentInstallationForPolicy(p, data.installations);
+  const owner = useContext(OrcaRole) === "owner";
   const live =
     useAdmin() && (data.source === "live" || data.source === "partial");
   return (
@@ -677,7 +679,7 @@ function Policy({
       <section className="oq-panel oq-stack">
         <h3>
           <Workflow />
-          {tr("分发规则", "Routing rules")}
+          {tr("仓库准入、风险与合并", "Admission, risk and merging")}
         </h3>
         {!live && (
           <Notice>
@@ -700,6 +702,7 @@ function Policy({
           </Link>
         ) : (
           <PolicyForm
+            owner={owner}
             org={org}
             disabled={!live}
             installations={data.installations}

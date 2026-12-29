@@ -73,7 +73,20 @@ export function activateWith(orca: OrcaWorkerApi, run: RunCLI): void {
       const claim = ask && exactText(page.tenant,36) ? {id:t.id,revision:t.revision,key:createHash('sha256').update([page.subject,page.tenant,t.id,t.revision].join('\0')).digest('hex')} : null
       const handback = !syncing && ready && t.sync_available === true && t.receipt === 'report' && !t.decision && !t.cloud_requested_at && t.mirror === 'matched' && typeof t.head_sha === 'string' && /^[0-9a-f]{40}$/.test(t.head_sha) ? 'openreview-orca personal handback ' + t.id + ' --confirm ' + t.head_sha : undefined
       const link=taskLink(page,t)
+      const updated = Date.parse(label(t.updated_at, 40))
+      const title = label(t.title)
+      const target = label(t.target_branch)
+      const risk = label(t.merge_risk)
+      const number = t.delivery_number
+      const lab = t.provider === 'gitlab'
+      // Derive the link from the verified repository identity. Never accept
+      // a destination embedded in an Issue description or a task title.
+      const delivery = link && (lab || t.provider === 'github') && typeof number === 'number' && Number.isSafeInteger(number) && number > 0
+        ? {label: (lab ? 'MR !' : 'PR #') + number, url: 'https://' + link.repository + (lab ? '/-/merge_requests/' : '/pull/') + number}
+        : undefined
       return { ...(link?{link}:{}), ...(handback?{handback}:{}), ...(claim?{claim}:{}), id: t.id, label: label(t.repository) + ' #' + t.origin_number, state,
+        ...(title ? {title} : {}), ...(target ? {target} : {}), ...(delivery ? {delivery} : {}),
+        ...(Number.isFinite(updated) ? {updated} : {}), ...(['low','medium','high'].includes(risk) ? {risk} : {}),
         command: t.worker_available && !syncing ? 'openreview-orca personal watch ' + t.id + ' --repo --worker' : 'openreview-orca personal ' + action + ' ' + t.id + (ask ? ' ' + t.revision : '') }
     }) }
   })

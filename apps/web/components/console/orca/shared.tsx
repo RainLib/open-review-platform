@@ -35,10 +35,12 @@ export function Tag({ children, tone = "green" }: { children: React.ReactNode; t
   return <span className={"oq-tag " + tone}>{children}</span>;
 }
 export function Person({ name }: { name?: string }) {
+  const tr=useCopy();
+  const display = name && /^[a-zA-Z0-9_+/=-]{30,}$/.test(name) ? tr("工作区成员","Workspace member") : name;
   return name ? (
-    <span className="oq-person">
-      <b>{name.slice(0, 1).toUpperCase()}</b>
-      <span>{name}</span>
+    <span className="oq-person" title={name}>
+      <b>{display?.slice(0, 1).toUpperCase()}</b>
+      <span>{display}</span>
     </span>
   ) : (
     <>—</>
@@ -46,7 +48,7 @@ export function Person({ name }: { name?: string }) {
 }
 export function taskName(t: AgentTask) {
   return (
-    t.flow?.title ||
+    t.flow?.title?.replace(/^Implement the verified request: */,"") ||
     (t.origin_kind === "issue" ? "Issue" : t.origin_kind === "campaign" ? "Campaign" : "PR/MR") +
       " #" +
       t.origin_number

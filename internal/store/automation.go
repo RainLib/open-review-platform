@@ -70,19 +70,19 @@ func (s *PostgresStore) loadAutomation(ctx context.Context, d *domain.AgentTaskD
 	if d.Acceptance != nil && d.Task.Workflow.AutoMergeLowRisk {
 		var g domain.AutomationGate
 		err = tx.QueryRow(ctx, `SELECT x.id,x.checked_at,coalesce(x.approved_by,''),x.expires_at,coalesce(x.authority->>'HeadSHA',a.head_sha),
- coalesce(x.authority->>'BaseSHA',''),coalesce(x.result_sha,''),
+ coalesce(x.authority->>'BaseSHA',''),coalesce(x.result_sha,''),x.risk,x.rule_grant,x.rule_paused,
  CASE WHEN x.outcome='merged' THEN 'merged'
  WHEN x.started_at IS NOT NULL THEN 'reconcile'
  WHEN x.revoked_at IS NOT NULL THEN 'revoked'
  WHEN EXISTS(SELECT FROM agent_merge_ledger l WHERE l.attempt_id=x.attempt_id AND l.state='needs_attention') THEN 'policy_hold'
- WHEN x.approved_by IS NOT NULL AND NOT EXISTS(SELECT FROM memberships m WHERE m.tenant_id=t.tenant_id AND m.subject=x.approved_by AND m.active AND m.role IN ('owner','admin')) THEN 'revoked'
+ WHEN x.approved_by IS NOT NULL AND NOT EXISTS(SELECT FROM memberships m WHERE m.tenant_id=t.tenant_id AND m.subject=x.approved_by AND m.active AND m.role IN ('owner','admin') AND (NOT x.rule_grant OR m.role='owner')) THEN 'revoked'
  WHEN x.review_run_id IS DISTINCT FROM a.review_run_id OR a.state<>'awaiting_acceptance' OR a.decision<>'' OR a.provider_head_sha<>a.head_sha
  OR a.provider_observed_at<=now()-interval '2 minutes' OR p.revision IS DISTINCT FROM x.policy_revision OR p.mode IS DISTINCT FROM 'manual'
  OR x.expires_at<=now() OR (x.approved_by IS NULL AND x.checked_at<=now()-interval '2 minutes') THEN 'expired'
  WHEN x.approved_by IS NOT NULL THEN 'approved' ELSE x.outcome END
  FROM agent_merge_previews x JOIN agent_task_acceptances a ON a.attempt_id=x.attempt_id AND a.task_id=x.task_id
  JOIN agent_tasks t ON t.id=x.task_id LEFT JOIN agent_task_policies p ON p.tenant_id=t.tenant_id AND p.api_base_url=t.api_base_url AND p.provider=t.provider AND p.repository=t.repository
- WHERE x.task_id=$1`, d.Task.ID).Scan(&g.ID, &g.ObservedAt, &g.ApprovedBy, &g.ExpiresAt, &g.Digest, &g.BaseSHA, &g.ResultSHA, &g.Outcome)
+ WHERE x.task_id=$1`, d.Task.ID).Scan(&g.ID, &g.ObservedAt, &g.ApprovedBy, &g.ExpiresAt, &g.Digest, &g.BaseSHA, &g.ResultSHA, &g.Risk, &g.RuleGrant, &g.RulePaused, &g.Outcome)
 		if err == nil {
 			status.Merge = &g
 		} else if !errors.Is(err, pgx.ErrNoRows) {

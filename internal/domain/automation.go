@@ -14,14 +14,17 @@ type AutomationStatus struct {
 }
 
 type AutomationGate struct {
-	ID         uuid.UUID  `json:"id"`
-	Outcome    string     `json:"outcome"`
-	Digest     string     `json:"digest"`
-	BaseSHA    string     `json:"base_sha,omitempty"`
-	ResultSHA  string     `json:"result_sha,omitempty"`
-	ObservedAt *time.Time `json:"observed_at,omitempty"`
-	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
-	ApprovedBy string     `json:"approved_by,omitempty"`
+	Risk       *MergeRiskDecision `json:"risk,omitempty"`
+	RuleGrant  bool               `json:"rule_grant,omitempty"`
+	RulePaused bool               `json:"rule_paused,omitempty"`
+	ID         uuid.UUID          `json:"id"`
+	Outcome    string             `json:"outcome"`
+	Digest     string             `json:"digest"`
+	BaseSHA    string             `json:"base_sha,omitempty"`
+	ResultSHA  string             `json:"result_sha,omitempty"`
+	ObservedAt *time.Time         `json:"observed_at,omitempty"`
+	ExpiresAt  *time.Time         `json:"expires_at,omitempty"`
+	ApprovedBy string             `json:"approved_by,omitempty"`
 }
 
 func LowRiskAdmission(c AgentTaskClassification) bool {

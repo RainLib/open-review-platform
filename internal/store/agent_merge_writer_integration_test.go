@@ -35,7 +35,18 @@ func (mergeFixtureCredential) Resolve(_ context.Context, job domain.ReviewJob) (
 }
 
 func TestGovernedGitHubMergeWriterWithPostgres(t *testing.T) {
-	store.WithGovernedGitHubMerge(t, func(db *store.PostgresStore, tenant string, task domain.AgentTask, review domain.InboundEvent) {
+	t.Run("manual", func(t *testing.T) { testGitHubMergeWriter(t, false) })
+	t.Run("rules", func(t *testing.T) { testGitHubMergeWriter(t, true) })
+}
+
+func testGitHubMergeWriter(t *testing.T, automatic bool) {
+	fixture := store.WithGovernedGitHubMerge
+	if automatic {
+		fixture = func(t *testing.T, check func(*store.PostgresStore, string, domain.AgentTask, domain.InboundEvent)) {
+			store.WithRuleMerge(t, domain.ProviderGitHub, check)
+		}
+	}
+	fixture(t, func(db *store.PostgresStore, tenant string, task domain.AgentTask, review domain.InboundEvent) {
 		ctx := t.Context()
 		for _, unrelated := range []store.AgentMergeScope{
 			{GitHubAPIBase: "https://another.github.example/api/v3"},
@@ -93,7 +104,17 @@ func TestGovernedGitHubMergeWriterWithPostgres(t *testing.T) {
 		})
 		worker := agentmerge.Processor{Store: db, Resolver: mergeFixtureCredential{}, WorkerID: "isolated-merge",
 			TrustedAPIBase: "https://api.github.com", HTTPClient: &http.Client{Transport: transport}}
-		approvePreview(t, db, tenant, task, worker, func() int { return mutations })
+		if automatic {
+			if worked, e := worker.PreviewOnce(t.Context()); e != nil || !worked || mutations != 0 {
+				t.Fatalf("auto preview mutated or failed: %v", e)
+			}
+			view, e := db.GetAgentTask(t.Context(), "owner", tenant, task.ID)
+			if e != nil || view.Automation == nil || view.Automation.Merge == nil || view.Automation.Merge.Risk == nil || view.Automation.Merge.Risk.Level != "low" || view.Automation.Merge.ApprovedBy != "" {
+				t.Fatalf("read-only risk preview: %+v %v", view.Automation, e)
+			}
+		} else {
+			approvePreview(t, db, tenant, task, worker, func() int { return mutations })
+		}
 		worked, err := worker.RunOnce(ctx)
 		if err != nil || !worked || mutations != 1 {
 			t.Fatalf("governed provider merge: worked=%v mutations=%d err=%v", worked, mutations, err)
@@ -102,6 +123,9 @@ func TestGovernedGitHubMergeWriterWithPostgres(t *testing.T) {
 		if err != nil || view.Merge == nil || view.Acceptance == nil || view.Merge.State != "merged" || view.Merge.ProviderSHA != providerCommit ||
 			view.Merge.HeadSHA != review.HeadSHA || view.Acceptance.State != "accepted" || view.Acceptance.DecidedBy != "agent:low-risk-merge" {
 			t.Fatalf("missing provider result or requirement acceptance: %+v %+v %v", view.Merge, view.Acceptance, err)
+		}
+		if automatic && !view.Automation.Merge.RuleGrant {
+			t.Fatal("missing rule attribution")
 		}
 		checkMergeMetrics(t, db, tenant, task, providerCommit)
 		if worked, err := worker.RunOnce(ctx); err != nil || worked || mutations != 1 {
@@ -143,7 +167,18 @@ func approvePreview(t *testing.T, db *store.PostgresStore, tenant string, task d
 }
 
 func TestGovernedGitLabMergeWriterWithPostgres(t *testing.T) {
-	store.WithGovernedGitLabMerge(t, func(db *store.PostgresStore, tenant string, task domain.AgentTask, r domain.InboundEvent) {
+	t.Run("manual", func(t *testing.T) { testGitLabMergeWriter(t, false) })
+	t.Run("rules", func(t *testing.T) { testGitLabMergeWriter(t, true) })
+}
+
+func testGitLabMergeWriter(t *testing.T, automatic bool) {
+	fixture := store.WithGovernedGitLabMerge
+	if automatic {
+		fixture = func(t *testing.T, check func(*store.PostgresStore, string, domain.AgentTask, domain.InboundEvent)) {
+			store.WithRuleMerge(t, domain.ProviderGitLab, check)
+		}
+	}
+	fixture(t, func(db *store.PostgresStore, tenant string, task domain.AgentTask, r domain.InboundEvent) {
 		writes := 0
 		marker := fmt.Sprintf("<!-- open-review-agent:%x -->", sha256.Sum256([]byte(r.HeadRef)))
 		transport := mergeFixtureTransport(func(req *http.Request) (*http.Response, error) {
@@ -187,13 +222,26 @@ func TestGovernedGitLabMergeWriterWithPostgres(t *testing.T) {
 			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
 		})
 		worker := agentmerge.Processor{Store: db, WorkerID: "lab", Resolver: mergeFixtureCredential{}, TrustedGitLabVersion: "fixture", TrustedGitLabAPIBase: task.APIBaseURL, TrustedGitLabProjectIDs: map[string]int64{task.Repository: 42}, HTTPClient: &http.Client{Transport: transport}}
-		approvePreview(t, db, tenant, task, worker, func() int { return writes })
+		if automatic {
+			if worked, e := worker.PreviewOnce(t.Context()); e != nil || !worked || writes != 0 {
+				t.Fatalf("auto preview mutated or failed: %v", e)
+			}
+			view, e := db.GetAgentTask(t.Context(), "owner", tenant, task.ID)
+			if e != nil || view.Automation == nil || view.Automation.Merge == nil || view.Automation.Merge.Risk == nil || view.Automation.Merge.Risk.Level != "low" || view.Automation.Merge.ApprovedBy != "" {
+				t.Fatalf("read-only risk preview: %+v %v", view.Automation, e)
+			}
+		} else {
+			approvePreview(t, db, tenant, task, worker, func() int { return writes })
+		}
 		if worked, e := worker.RunOnce(t.Context()); e != nil || !worked || writes != 1 {
 			t.Fatalf("merge %v %v %d", worked, e, writes)
 		}
 		d, e := db.GetAgentTask(t.Context(), "owner", tenant, task.ID)
 		if e != nil || d.Merge == nil || d.Merge.State != "merged" || d.Merge.ProviderSHA != r.HeadSHA || d.Acceptance.State != "accepted" {
 			t.Fatal("missing merge receipt", d.Merge, e)
+		}
+		if automatic && !d.Automation.Merge.RuleGrant {
+			t.Fatal("missing rule attribution")
 		}
 		checkMergeMetrics(t, db, tenant, task, r.HeadSHA)
 		if worked, e := worker.RunOnce(t.Context()); e != nil || worked || writes != 1 {

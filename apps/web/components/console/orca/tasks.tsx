@@ -47,6 +47,8 @@ import {
 } from "./shared";
 
 type Props = {
+  devicesOpen?: boolean;
+  publicAPI?: string;
   org: string;
   data: AgentTaskData;
   waiting: TaskQueue;
@@ -122,7 +124,7 @@ function Drawer({ children, open, close }: { children: React.ReactNode; open: bo
   );
 }
 
-export function Tasks({ org, data, waiting, view, explicit, delivery }: Props) {
+export function Tasks({ org, data, waiting, view, explicit, delivery, devicesOpen, publicAPI }: Props) {
   const tr = useCopy(),
     lang = useUiLanguage(),
     router = useRouter(),
@@ -259,7 +261,7 @@ export function Tasks({ org, data, waiting, view, explicit, delivery }: Props) {
           )}
         </div>
       </div>
-      <OrcaDevices key={org} org={org} />
+      <OrcaDevices key={org+String(devicesOpen)} org={org} initiallyOpen={devicesOpen} publicAPI={publicAPI} />
       {data.source !== "live" && (
         <Notice>
           {data.source === "demo"
@@ -546,7 +548,7 @@ function Inspector({
         <dt>{tr("执行节点", "Node")}</dt>
         <dd>
           <code>
-            {f?.node || attempt?.orca?.node || "—"} {attempt?.orca?.run_id}
+            {f?.node || attempt?.orca?.node || "—"}
           </code>
         </dd>
         {f?.due && (

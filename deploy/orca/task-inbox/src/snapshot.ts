@@ -95,7 +95,8 @@ function assignedIssue(provider: Provider, host: string, account: Account, value
     if (!match || match[1] !== String(number) || !positive(row.project_id)) return
     endpoint = 'projects/' + row.project_id + '/issues/' + number
   }
-  return { id: row.id, endpoint, url, number, title: label(row.title) }
+  const updated = Date.parse(label(row.updated_at, 40))
+  return { id: row.id, endpoint, url, number, title: label(row.title), updated }
 }
 
 export async function personal(run: RunCLI, provider: Provider, input: string, page = 1) {
@@ -122,7 +123,8 @@ export async function personal(run: RunCLI, provider: Provider, input: string, p
       const match = assignedIssue(provider, host, account, row)
       if (!match || !match.title || seen.has(match.url)) continue
       seen.add(match.url)
-      const item = { key: randomUUID(), url: match.url, number: match.number, title: match.title }
+      const item = { key: randomUUID(), url: match.url, number: match.number, title: match.title,
+        ...(Number.isFinite(match.updated) ? { updated: match.updated } : {}) }
       issues.set(item.key, { provider, host, account, id: match.id, endpoint: match.endpoint, item })
       source.issues.push(item)
     }
