@@ -265,6 +265,17 @@ def checkout(repo, task, head, folder, baseline):
         target.chmod(0o644)
 
 
+def completed_results(proc, task):
+    require(proc.returncode in (0, 1), "Verification did not complete")
+    prefix = b"OPENREVIEW_CRITERION_RESULT "
+    results = [json.loads(line[len(prefix):]) for line in proc.stdout.splitlines() if line.startswith(prefix)]
+    require([r["criterion"] for r in results] == task["criterion"], "Missing or stale criterion evidence")
+    require(all(r["status"] in ("passed", "failed") for r in results)
+            and (proc.returncode == 1) == any(r["status"] == "failed" for r in results),
+            "Inconsistent verification status")
+    return results
+
+
 def replay(args, stage):
     # Take one snapshot, then validate exactly those bytes using the same CLI as deployment.
     profile = stage / "profiles.json"
@@ -294,9 +305,7 @@ def replay(args, stage):
         if cid.is_file() and re.fullmatch("[a-f0-9]{64}", cid.read_text().strip()):
             subprocess.run(["docker", "rm", "--force", cid.read_text().strip()],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
-    prefix = b"OPENREVIEW_CRITERION_RESULT "
-    results = [json.loads(line[len(prefix):]) for line in proc.stdout.splitlines() if line.startswith(prefix)]
-    require([r["criterion"] for r in results] == task["criterion"], "Missing or stale criterion evidence")
+    results = completed_results(proc, task)
     print(json.dumps(dict(head=head, base=task["base"], image=image, profile_sha256=checksum,
                           exit_code=proc.returncode, stdout_sha256=hashlib.sha256(proc.stdout).hexdigest(),
                           results=results), ensure_ascii=False, indent=2))

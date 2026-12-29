@@ -49,6 +49,11 @@ func (h Harness) run(exe string, args ...string) ([]byte, error) {
 	var b bytes.Buffer
 	c.Stdout = limited{&b}
 	err := c.Run()
+	// A supervisor timeout is not a command result, including for an oracle
+	// that expects the candidate command to return a non-zero exit status.
+	if ctx.Err() != nil && h.ctx.Err() == nil {
+		panic("verification command timed out")
+	}
 	return b.Bytes(), err
 }
 
@@ -130,16 +135,11 @@ func (h Harness) testPackage(job goverify.Task, pkg string) Outcome {
 		}
 	}
 
-	if pkg != job.Package {
-		if _, e := h.run("go", "build", "-trimpath", "-o", os.DevNull, pkg); e != nil {
-			return bad("go build failed")
-		}
-	}
 	// A matching name in an excluded build-tag file is not execution evidence.
-	desc, err := h.run("go", "list", "-json=TestGoFiles,XTestGoFiles,ImportPath", pkg)
+	desc, err := h.run("go", "list", "-json=GoFiles,CgoFiles,TestGoFiles,XTestGoFiles,ImportPath", pkg)
 	var active struct {
-		TestGoFiles, XTestGoFiles []string
-		ImportPath                string
+		GoFiles, CgoFiles, TestGoFiles, XTestGoFiles []string
+		ImportPath                                   string
 	}
 	if err != nil || json.Unmarshal(desc, &active) != nil || active.ImportPath == "" {
 		return bad("go list failed")
@@ -147,6 +147,15 @@ func (h Harness) testPackage(job goverify.Task, pkg string) Outcome {
 	for name := range tests {
 		if !slices.Contains(active.TestGoFiles, name) && !slices.Contains(active.XTestGoFiles, name) {
 			return bad("inactive regression test file")
+		}
+	}
+	if pkg != job.Package {
+		args := []string{"build", "-trimpath", "-o", os.DevNull, pkg}
+		if len(active.GoFiles)+len(active.CgoFiles) == 0 {
+			args = []string{"test", "-c", "-trimpath", "-o", os.DevNull, pkg}
+		}
+		if _, e := h.run("go", args...); e != nil {
+			return bad("go build failed")
 		}
 	}
 	// go test reports internal and external tests under the same import path.
@@ -214,7 +223,13 @@ func installModules(ctx context.Context, job goverify.Task, checkout *os.Root, a
 	}
 	target := filepath.Join(dir, "vendor")
 	must(os.RemoveAll(target))
-	return exec.CommandContext(ctx, "cp", "-R", filepath.Join(approved, "vendor"), target).Run() == nil
+	copyTree(ctx, filepath.Join(approved, "vendor"), target)
+	return true
+}
+
+// A failed copy is a verifier error (exit 2), never a failing baseline.
+func copyTree(ctx context.Context, from, to string) {
+	must(exec.CommandContext(ctx, "cp", "-R", from, to).Run())
 }
 
 func build(ctx context.Context, job goverify.Task, baseline bool) []Outcome {
@@ -226,10 +241,8 @@ func build(ctx context.Context, job goverify.Task, baseline bool) []Outcome {
 	// The platform provides only a 256 MiB /tmp. Keep the writable cache in the ephemeral checkout.
 	dir := filepath.Join(scratch, "module")
 	cache := filepath.Join(scratch, "cache")
-	if exec.CommandContext(ctx, "cp", "-R", "/opt/base", dir).Run() != nil ||
-		exec.CommandContext(ctx, "cp", "-R", "/opt/cache", cache).Run() != nil {
-		return failed(job, "could not prepare approved source and cache")
-	}
+	copyTree(ctx, "/opt/base", dir)
+	copyTree(ctx, "/opt/cache", cache)
 	must(os.Setenv("GOCACHE", cache))
 	must(os.Setenv("GOTMPDIR", scratch))
 	must(os.Setenv("GOPATH", filepath.Join(scratch, "gopath")))
@@ -306,8 +319,18 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), verificationBudget)
 	defer cancel()
 	results := build(ctx, j, baseline)
+	if code := report(ctx, j, results, os.Stdout); code != 0 {
+		if ctx.Err() != nil {
+			fmt.Fprintln(os.Stderr, budgetExceeded)
+		}
+		os.Exit(code)
+	}
+}
+
+// Only a completed verification may emit criterion records and exit 0 or 1.
+func report(ctx context.Context, j goverify.Task, results []Outcome, writer io.Writer) int {
 	if ctx.Err() != nil {
-		results = failed(j, budgetExceeded)
+		return 2
 	}
 	check(len(results) == len(j.Criterion))
 	good := true
@@ -319,9 +342,11 @@ func main() {
 		}
 		out, e := json.Marshal(map[string]string{"criterion": j.Criterion[i], "status": state, "evidence": r.Note})
 		must(e)
-		fmt.Println("OPENREVIEW_CRITERION_RESULT " + string(out))
+		_, err := fmt.Fprintln(writer, "OPENREVIEW_CRITERION_RESULT "+string(out))
+		must(err)
 	}
 	if !good {
-		os.Exit(1)
+		return 1
 	}
+	return 0
 }

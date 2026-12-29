@@ -147,6 +147,17 @@ class TestOfflineSources(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "reviewed module change"):
             verify.prepare_modules(base, self.root / "code", {}, [], [self.files[0]], self.files)
 
+    def test_infrastructure_failure_cannot_be_a_failing_baseline(self):
+        task = {"criterion": ["check"]}
+        failed = b'OPENREVIEW_CRITERION_RESULT {"criterion":"check","status":"failed"}\n'
+        for code in (2, 125, -9):
+            with self.assertRaisesRegex(SystemExit, "did not complete"):
+                verify.completed_results(subprocess.CompletedProcess([], code, failed), task)
+        with self.assertRaisesRegex(SystemExit, "Inconsistent"):
+            verify.completed_results(subprocess.CompletedProcess([], 0, failed), task)
+        completed = subprocess.CompletedProcess([], 1, failed)
+        self.assertEqual(verify.completed_results(completed, task)[0]["status"], "failed")
+
     def test_optional_packages_match_go_omitempty(self):
         job = dict(self.task, package="./cmd/demo", repository="team/demo", criterion=["Check tool"])
         file = self.root / "task.json"

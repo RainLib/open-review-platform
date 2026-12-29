@@ -123,6 +123,13 @@ func TestChangedTestsBelongToTheirPackage(t *testing.T) {
 	if got := h.tests(job); got.Pass || !strings.Contains(got.Note, "inactive regression") {
 		t.Fatal(got)
 	}
+	if err := os.Remove(filepath.Join(dir, "internal/lib/lib.go")); err != nil {
+		t.Fatal(err)
+	}
+	write(job.Files[1], "package lib"+strings.Replace(header, "TestSame", "TestOnly", 1)+"{}\n")
+	if got := h.testPackage(job, "./internal/lib"); !got.Pass {
+		t.Fatalf("package with only tests: %+v", got)
+	}
 }
 
 func TestApprovedModuleOverlay(t *testing.T) {
@@ -184,4 +191,23 @@ func TestSharedVerificationBudget(t *testing.T) {
 	if got := h.tests(job); got.Pass || got.Note != budgetExceeded {
 		t.Fatalf("missing timeout evidence: %+v", got)
 	}
+	job.Criterion = []string{"behavior", "tests"}
+	results := []Outcome{{true, "done"}, {false, "incomplete"}}
+	var out strings.Builder
+	if rc := report(ctx, job, results, &out); rc != 2 || out.Len() != 0 || !results[0].Pass {
+		t.Fatalf("expired verification published a baseline: %d %s", rc, out.String())
+	}
+	if rc := report(t.Context(), job, results, &out); rc != 1 || strings.Count(out.String(), "OPENREVIEW_CRITERION_RESULT ") != 2 {
+		t.Fatalf("completed failing verification: %d %s", rc, out.String())
+	}
+}
+
+func TestMissingControlIsAnInfrastructureError(t *testing.T) {
+	root := t.TempDir()
+	defer func() {
+		if recover() == nil {
+			t.Fatal("missing control must abort verification before reporting criteria")
+		}
+	}()
+	copyTree(t.Context(), filepath.Join(root, "missing"), filepath.Join(root, "copy"))
 }
