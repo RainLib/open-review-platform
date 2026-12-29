@@ -173,6 +173,39 @@ test('paired task controls require a second action and display a bounded diff', 
  }finally{await screen.unmount()}
 })
 
+test('identifies listeners independently of the current page and confirms only the chosen task', async () => {
+  const paused: string[] = []
+  const jobs = ['team/api · Issue #7', 'team/ui · Issue #8', 'team/api · Issue #7'].map((label, i) => ({
+    id: '05555555-' + (1100 + i) + '-4111-8111-111111111111', label, state: '监听中', version: 4, conflicts: [],
+  }))
+  const screen = await mount(panel, { host: mockHost({ requests: {
+    'inbox.refresh': () => sample, 'inbox.dismiss': () => null,
+    'inbox.personal': () => ({ subject: 'member', tasks: [] }),
+    'desktop.action': req => {
+      if (req.action === 'pause' && req.id) paused.push(req.id)
+      return {
+        profiles: [{ id: 'local', label: 'Mac', api: 'https://example.invalid', workspace: 'lab', subject: 'member' }],
+        active: 'local', online: true, auto: false, update: '',
+        jobs: jobs.map(job => paused.includes(job.id) ? { ...job, state: '已暂停' } : job),
+      }
+    },
+  } }) })
+  try {
+    const target = '暂停监听 · team/ui · Issue #8'
+    assert.ok(screen.find({ text: '暂停监听 · team/api · Issue #7 · 任务 05555555-1100' }))
+    assert.ok(screen.find({ text: '暂停监听 · team/api · Issue #7 · 任务 05555555-1102' }))
+    await screen.press({ text: target })
+    await screen.press({ text: '取消' })
+    assert.deepEqual(paused, [])
+    await screen.press({ text: target })
+    await screen.press({ text: '确认' + target })
+    assert.deepEqual(paused, [jobs[1].id])
+    assert.ok(screen.find({ text: 'team/ui · Issue #8' }))
+    assert.equal(screen.find({ text: target }), null)
+    assert.deepEqual(screen.errors, [])
+  } finally { await screen.unmount() }
+})
+
 test('sends a JSON-compatible queue request even when there is no focused worktree', async () => {
   const requests: unknown[] = []
   const screen = await mount(panel, { host: mockHost({ requests: {

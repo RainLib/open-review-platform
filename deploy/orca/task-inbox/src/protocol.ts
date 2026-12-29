@@ -82,7 +82,7 @@ export type DesktopRequest = {
 export type DesktopView={
  active:string; profiles:{pending?:boolean;id:string;workspace:string;label:string;subject:string;api:string}[]
  current?:{head?:string;key:string;repository:string;branch:string;name:string; issues?:string[]}
- jobs:{id:string;state:string;version:number;conflicts:{path:string;digest:string}[]}[]
+ jobs:{id:string;label?:string;state:string;version:number;conflicts:{path:string;digest:string}[]}[]
  auto:boolean; update:string; message?:string; online:boolean
  preview?:{path:string;diff:string;index:number;count:number}
  review?:{path:string;digest:string;personal:string;remote:string;diff:string}

@@ -156,6 +156,14 @@ function button(title: string, input: DesktopRequest, warning?: string) {
     </Stack>
   )
 }
+function listenerName(job: DesktopView['jobs'][number], jobs: DesktopView['jobs']) {
+  const others = jobs.filter((j) => j.id !== job.id && j.label === job.label)
+  if (job.label && !others.length) return job.label
+  let length = 8
+  while (length < job.id.length && others.some((j) => j.id.startsWith(job.id.slice(0, length)))) length++
+  return (job.label ? job.label + ' · ' : '') + '任务 ' + job.id.slice(0, length)
+}
+
 export function DesktopPanel(accounts: () => void) {
   const v = read(view),
     active = v?.profiles.find((p) => p.id === v.active)
@@ -199,7 +207,11 @@ export function DesktopPanel(accounts: () => void) {
               {'同步版本 ' + j.version + ' · ' + j.conflicts.length + ' 个冲突'}
             </Text>
           </Row>
-          {button('暂停本机监听', { action: 'pause', id: j.id })}
+          {j.state.startsWith('已暂停') || j.state.startsWith('监听已停止') ? (
+            <Text size="sm">{listenerName(j, v.jobs)}</Text>
+          ) : (
+            button('暂停监听 · ' + listenerName(j, v.jobs), { action: 'pause', id: j.id }, '仅暂停此任务在本机的监听，保留两端文件。')
+          )}
         </Stack>
       ))}
     </Stack>

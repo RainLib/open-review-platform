@@ -1,4 +1,5 @@
 import { defineCheck } from 'orca/testing'
+import type { PersonalQueue } from './protocol'
 
 const id = '05555555-1111-4111-8111-111111111111'
 const repository = 'github.com/team/platform'
@@ -25,11 +26,11 @@ const link = {
   repository,
   branch,
 }
-const task = {
+const task: PersonalQueue['tasks'][number] = {
   id,
   label: 'team/platform #28',
   title: '为工作树补充任务关联信息',
-  target_branch: 'main',
+  target: 'main',
   state: 'executing',
   command: 'openreview-orca personal show ' + id,
   link,
@@ -41,14 +42,14 @@ export default defineCheck({
     requests: {
       'desktop.action': () => device,
       'inbox.refresh': sources,
-      'inbox.personal': () => ({
+      'inbox.personal': (): PersonalQueue => ({
         subject: 'engineer',
         tasks: [
           {
             id: 'b5555555-1111-4111-8111-111111111111',
             label: 'team/platform #29',
             title: '在验收页展示 CI 结果',
-            target_branch: 'main',
+            target: 'main',
             state: 'awaiting_approval',
             command: 'openreview-orca personal list',
           },
