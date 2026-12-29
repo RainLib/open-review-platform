@@ -16,6 +16,7 @@ import verify
 FEATURE_OVERRIDES = dict(GO386="softfloat", GOAMD64="v3", GOARM="6", GOARM64="v8.1",
                          GOMIPS="softfloat", GOMIPS64="softfloat", GOPPC64="power9",
                          GORISCV64="rva22u64", GOWASM="satconv", GOEXPERIMENT="arenas")
+IMAGE_ID = "sha256:" + "a" * 64
 
 
 class TestOfflineSources(unittest.TestCase):
@@ -300,36 +301,144 @@ class TestOfflineSources(unittest.TestCase):
                 self.assertEqual(actual.decode().splitlines(), [goos, goarch, flags, "0"])
                 check_files(local)
 
+    def test_native_cpu_selects_offline_files(self):
+        package = self.repo / "cmd/demo"
+        for arch, key, value, tag, enabled in (
+                ("arm", "GOARM", "6", "arm.7", False),
+                ("arm", "GOARM", "5,softfloat", "arm.6", False),
+                ("arm64", "GOARM64", "v8.1", "arm64.v8.1", True),
+                ("arm64", "GOARM64", "v9.0,crypto,lse", "arm64.v9.0", True),
+                ("amd64", "GOAMD64", "v3", "amd64.v3", True),
+                ("386", "GO386", "softfloat", "386.softfloat", True),
+                ("mipsle", "GOMIPS", "softfloat", "mipsle.softfloat", True),
+                ("mips64le", "GOMIPS64", "softfloat", "mips64le.softfloat", True),
+                ("ppc64le", "GOPPC64", "power9", "ppc64le.power9", True),
+                ("riscv64", "GORISCV64", "rva22u64", "riscv64.rva22u64", True)):
+            with self.subTest(arch=arch, value=value):
+                (package / "yes.go").write_text(f"//go:build {tag}\n\npackage main\n")
+                (package / "no.go").write_text(f"//go:build !{tag}\n\npackage main\n")
+                host = verify.offline_env(dict(Os="linux", Architecture=arch))
+                native = f"linux\n{arch}\n{value}\n".encode()
+                with patch.object(verify, "probe_toolchain", return_value=native):
+                    env = verify.align_cpu(host, IMAGE_ID, self.root)
+                self.assertNotIn(key, host)
+                self.assertEqual(verify.output("go", "env", "GOOS", "GOARCH", key, env=env), native)
+                files = verify.output("go", "list", "-mod=readonly", "-f", "{{.GoFiles}}", "./cmd/demo",
+                                      cwd=self.repo, env=env)
+                self.assertEqual(files.strip(), b"[main.go yes.go]" if enabled else b"[main.go no.go]")
+
+    def test_empty_wasm_features_and_targets_without_a_selector(self):
+        for system, arch, fields in (("js", "wasm", ["GOOS", "GOARCH", "GOWASM"]),
+                                     ("linux", "s390x", ["GOOS", "GOARCH"])):
+            with self.subTest(arch=arch):
+                host = verify.offline_env(dict(Os=system, Architecture=arch))
+                native = verify.output("go", "env", *fields, env=host)
+                with patch.object(verify, "probe_toolchain", return_value=native) as probe:
+                    self.assertEqual(verify.align_cpu(host, IMAGE_ID, self.root), host)
+                self.assertEqual(probe.call_args.args[-1], fields)
+
+    def test_probe_isolated_and_bounded(self):
+        with patch.object(verify, "output", return_value=b"linux\narm\n6\n") as probe:
+            verify.probe_toolchain(IMAGE_ID, self.root, ["GOOS", "GOARCH", "GOARM"])
+        cmd, options = probe.call_args
+        self.assertEqual(options, {"timeout": 30})
+        self.assertEqual(cmd[:2], ("docker", "run"))
+        self.assertEqual(cmd[-7:], ("--entrypoint", "go", IMAGE_ID, "env", "GOOS", "GOARCH", "GOARM"))
+        settings = dict.fromkeys(FEATURE_OVERRIDES, "")
+        settings.update(GOARCH="", GOOS="", GOFLAGS="", GOENV="off", GOTOOLCHAIN="local", GOPROXY="off",
+                        GOSUMDB="off", GOWORK="off", CGO_ENABLED="0", GOMAXPROCS="2", HOME="/tmp")
+        self.assertCountEqual(cmd[2:-7], [
+            "--pull=never", "--rm", "--cidfile", self.root / "probe.id", "--network=none", "--read-only",
+            "--cap-drop=ALL", "--user=10002:10002", "--security-opt=no-new-privileges:true",
+            "--pids-limit=64", "--memory=256m", "--cpus=1", "--tmpfs=/tmp:rw,nosuid,size=67108864",
+            "--workdir=/tmp", *(f"--env={k}={v}" for k, v in settings.items())])
+
+    def build_args(self, reviewed=None, name=None):
+        files = [*self.files, "go.mod", "go.sum"] if reviewed else self.files
+        task = dict(self.task, files=files, package="./cmd/demo", repository="team/demo", criterion=["Check tool"])
+        args = SimpleNamespace(repo=self.repo, task=self.root / "task.json", module_dir=reviewed,
+                               imports=[name] if name else [],
+                               replace_imports_from=[self.files[0] + "=" + name] if name else [],
+                               oracle=None, cli="unused", provider="github", api_base_url="https://api.github.com",
+                               toolchain="go:local", toolchain_id=IMAGE_ID, out=self.root / "out")
+        args.task.write_text(json.dumps(task))
+        return args
+
+    def test_probe_requires_pinned_image_and_valid_profile(self):
+        args = self.build_args()
+        pinned = dict(Id="sha256:" + "b" * 64, Os="linux", Architecture="arm")
+        with patch.object(verify, "image_info", return_value=pinned), \
+                patch.object(verify, "digest", side_effect=SystemExit("invalid profile")), \
+                patch.object(verify, "probe_toolchain") as probe:
+            with self.assertRaisesRegex(SystemExit, "Unexpected local toolchain"):
+                verify.build(args, self.root)
+            pinned["Id"] = IMAGE_ID
+            with self.assertRaisesRegex(SystemExit, "invalid profile"):
+                verify.build(args, self.root)
+            probe.assert_not_called()
+
+    def test_build_rejects_unconfirmed_cpu_before_export(self):
+        args = self.build_args()
+        pinned = dict(Id=IMAGE_ID, Os="linux", Architecture="arm")
+        invalid = (b"darwin\narm\n6\n", b"linux\namd64\nv1\n", b"linux\narm\n", b"linux\narm\n\n",
+                   b"linux\narm\n8\n", b"linux\narm\n6,invalid\n", b"linux\narm\n6\nPATH=/tmp\n",
+                   b"linux\narm\nGOFLAGS=-tags=x\n", b"linux\narm\n\xff\n", b"linux\narm\n6",
+                   subprocess.TimeoutExpired("docker", 30), subprocess.CalledProcessError(1, "docker"))
+        cases = [[failure] for failure in invalid]
+        # Valid image reply, different local default, then an ignored or unsupported override.
+        for failure in (b"linux\narm\n7\n", subprocess.CalledProcessError(1, "go")):
+            cases.append([b"linux\narm\n6\n", b"linux\narm\n7\n", failure])
+        for index, replies in enumerate(cases):
+            stage = self.root / str(index)
+            stage.mkdir()
+            with self.subTest(replies=replies), patch.object(verify, "image_info", return_value=pinned), \
+                    patch.object(verify, "digest") as digest, patch.object(verify, "export_base") as export, \
+                    patch.object(verify, "prepare_modules") as prepare, patch.object(verify, "output") as output:
+                output.side_effect = [b"linux/arm\n", *replies]
+                with self.assertRaises(SystemExit):
+                    verify.build(args, stage)
+                digest.assert_called_once()
+                export.assert_not_called()
+                prepare.assert_not_called()
+                self.assertEqual(output.call_count, 1 + len(replies))
+                if len(replies) > 1:
+                    self.assertEqual(output.call_args.kwargs["env"]["GOARM"], "6")
+
     def test_build_prepares_both_modules_for_pinned_toolchain(self):
+        self.check_module_build("amd64", "GOAMD64", "v1", "linux && amd64 && !cgo")
+
+    def test_build_uses_native_arm_for_both_modules(self):
+        self.check_module_build("arm", "GOARM", "6", "linux && arm && arm.6 && !arm.7 && !cgo")
+
+    def check_module_build(self, arch, key, value, constraint):
         name = "example.org/target"
-        proxy = self.file_proxy(name, "//go:build linux && amd64 && !cgo\n\npackage target\n")
+        proxy = self.file_proxy(name, f"//go:build {constraint}\n\npackage target\n")
         reviewed = self.root / "approved"
         reviewed.mkdir()
         (reviewed / "go.mod").write_bytes((self.repo / "go.mod").read_bytes() + f"require {name} v1.0.0\n".encode())
         host = dict(GOOS="darwin", GOARCH="arm64", CGO_ENABLED="1")
         with patch.dict(os.environ, self.env, clear=True, **host, GOPROXY=proxy.as_uri()):
             subprocess.run(["go", "mod", "download", name], cwd=reviewed, check=True)
-            task = dict(self.task, files=[*self.files, "go.mod", "go.sum"], package="./cmd/demo",
-                        repository="team/demo", criterion=["Check tool"])
-            args = SimpleNamespace(repo=self.repo, task=self.root / "task.json", module_dir=reviewed,
-                                   imports=[name], replace_imports_from=[self.files[0] + "=" + name],
-                                   oracle=None, cli="unused", provider="github", api_base_url="https://api.github.com",
-                                   toolchain="go:local", toolchain_id="sha256:" + "a" * 64, out=self.root / "out")
-            args.task.write_text(json.dumps(task))
-            pinned = dict(Id=args.toolchain_id, Os="linux", Architecture="amd64")
+            args = self.build_args(reviewed, name)
+            pinned = dict(Id=args.toolchain_id, Os="linux", Architecture=arch, Config={"Env": [key + "=invalid"]})
+            default = verify.output("go", "env", key, env=dict(self.env, GOARCH=arch)).decode().strip()
             run = subprocess.run
             commands = []
 
             def run_until_docker(cmd, **kwargs):
+                if cmd[:2] == ["docker", "run"]:
+                    digest.assert_called_once()
+                    self.assertEqual(cmd[-5:], [IMAGE_ID, "env", "GOOS", "GOARCH", key])
+                    return subprocess.CompletedProcess(cmd, 0, f"linux\n{arch}\n{value}\n".encode())
                 if cmd[0] == "docker":
                     raise RuntimeError("reached Docker build")
                 if cmd[0] == "go":
                     commands.append((cmd, kwargs["env"].copy()))
                 return run(cmd, **kwargs)
 
-            features = dict(FEATURE_OVERRIDES, GOEXPERIMENT="invalidexperiment")
-            with patch.dict(os.environ, features), \
-                    patch.object(verify, "image_info", return_value=pinned), patch.object(verify, "digest"), \
+            features = dict(FEATURE_OVERRIDES, GOARM="7", GOEXPERIMENT="invalidexperiment")
+            with patch.dict(os.environ, features, GOFLAGS="-tags=arm.7"), \
+                    patch.object(verify, "image_info", return_value=pinned), patch.object(verify, "digest") as digest, \
                     patch.object(subprocess, "run", side_effect=run_until_docker):
                 before = dict(os.environ)
                 with self.assertRaisesRegex(RuntimeError, "reached Docker build"):
@@ -339,10 +448,14 @@ class TestOfflineSources(unittest.TestCase):
             self.assertEqual(sum(cmd[1:3] == ["mod", "vendor"] for cmd, _ in commands), 2)
             self.assertEqual(sum(cmd[1] == "list" for cmd, _ in commands), 2)
             for cmd, env in commands:
-                self.assertFalse(features.keys() & env.keys(), cmd)
+                expected = {key: value} if default != value and cmd[1] != "tool" else {}
+                if cmd[1] == "env" and key not in env:
+                    expected = {}  # Initial local default check.
+                self.assertEqual({k: env[k] for k in features.keys() & env.keys()}, expected, cmd)
                 self.assertEqual(env["GOMODCACHE"], before["GOMODCACHE"])
                 self.assertEqual(env["PATH"], before["PATH"])
-                self.assertEqual((env["GOOS"], env["GOARCH"], env["CGO_ENABLED"]), ("linux", "amd64", "0"), cmd)
+                self.assertEqual(env["GOFLAGS"], "")
+                self.assertEqual((env["GOOS"], env["GOARCH"], env["CGO_ENABLED"]), ("linux", arch, "0"), cmd)
                 self.assertEqual(env["GOPROXY"], "off")
             self.assertTrue((self.root / "build/modules/vendor" / name / "keep.go").is_file())
             self.assertEqual(verify.module_bytes(self.root / "build/base"), verify.module_bytes(self.repo))

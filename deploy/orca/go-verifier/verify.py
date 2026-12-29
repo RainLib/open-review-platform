@@ -14,6 +14,24 @@ ROOT = Path(__file__).resolve().parent
 IMAGE = r"sha256:[a-f0-9]{64}"
 COMMIT = r"[a-f0-9]{40}"
 LABEL = "org.opencontainers.image.revision"
+CPU_KEYS = {
+    "386": "GO386", "amd64": "GOAMD64", "arm": "GOARM", "arm64": "GOARM64",
+    "mips": "GOMIPS", "mipsle": "GOMIPS", "mips64": "GOMIPS64", "mips64le": "GOMIPS64",
+    "ppc64": "GOPPC64", "ppc64le": "GOPPC64", "riscv64": "GORISCV64", "wasm": "GOWASM",
+    "loong64": None, "s390x": None,
+}
+CPU_VALUES = {
+    "GO386": r"sse2|softfloat",
+    "GOAMD64": r"v[1-4]",
+    "GOARM": r"[5-7](?:,(?:soft|hard)float)?",
+    "GOARM64": r"v(?:8\.[0-9]|9\.[0-5])(?:,lse(?:,crypto)?|,crypto(?:,lse)?)?",
+    "GOMIPS": r"(?:soft|hard)float",
+    "GOMIPS64": r"(?:soft|hard)float",
+    "GOPPC64": r"power(?:8|9|10)",
+    "GORISCV64": r"rva(?:20|22|23)u64",
+    "GOWASM": r"(?:satconv(?:,signext)?|signext(?:,satconv)?)?",
+}
+FEATURE_KEYS = (*CPU_VALUES, "GOEXPERIMENT")
 
 
 def require(condition, reason):
@@ -89,12 +107,62 @@ def offline_env(pinned):
     env = dict(os.environ, GOENV="off", GOFLAGS="", GOWORK="off", GOPROXY="off",
                GOSUMDB="off", GONOPROXY="none", GOTOOLCHAIN="local", GOVCS="*:off",
                GOOS=goos, GOARCH=goarch, CGO_ENABLED="0")
-    # Use toolchain defaults for CPU features and experiments, even during target validation.
-    for key in ("GO386", "GOAMD64", "GOARM", "GOARM64", "GOMIPS", "GOMIPS64",
-                "GOPPC64", "GORISCV64", "GOWASM", "GOEXPERIMENT"):
+    # Ignore host overrides even during target validation.
+    for key in FEATURE_KEYS:
         env.pop(key, None)
     targets = output("go", "tool", "dist", "list", env=env).decode().splitlines()
     require(f"{goos}/{goarch}" in targets, "Unsupported toolchain image Os/Architecture")
+    return env
+
+
+def probe_toolchain(image, stage, fields):
+    # Match the Dockerfile's first build step, including resets of inherited image ENV.
+    settings = ["HOME=/tmp", "GOENV=off", "GOTOOLCHAIN=local", "GOPROXY=off", "GOSUMDB=off",
+                "GOWORK=off", "CGO_ENABLED=0", "GOMAXPROCS=2", "GOOS=", "GOARCH=", "GOFLAGS="]
+    settings.extend(key + "=" for key in FEATURE_KEYS)
+    cid = stage / "probe.id"
+    cmd = ["docker", "run", "--pull=never", "--rm", "--cidfile", cid, "--network=none", "--read-only",
+           "--cap-drop=ALL", "--user=10002:10002", "--security-opt=no-new-privileges:true",
+           "--pids-limit=64", "--memory=256m", "--cpus=1", "--tmpfs=/tmp:rw,nosuid,size=67108864",
+           "--workdir=/tmp", *("--env=" + setting for setting in settings),
+           "--entrypoint", "go", image, "env", *fields]
+    try:
+        return output(*cmd, timeout=30)
+    except subprocess.TimeoutExpired:
+        # Killing the Docker client alone may leave the container running.
+        container = cid.read_text().strip() if cid.is_file() else ""
+        if re.fullmatch("[a-f0-9]{64}", container):
+            subprocess.run(["docker", "rm", "--force", container], timeout=15,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        raise
+
+
+def align_cpu(env, image, stage):
+    arch = env["GOARCH"]
+    require(arch in CPU_KEYS, "Unknown toolchain CPU selector")
+    key = CPU_KEYS[arch]
+    target = [env["GOOS"], arch]
+    fields = ["GOOS", "GOARCH"] + ([key] if key else [])
+
+    def cpu_value(raw):
+        # Positional output only. No environment names come from the image.
+        values = raw.decode("ascii").split("\n")
+        require(len(values) == len(fields) + 1 and values[-1] == "", "Invalid toolchain probe output")
+        require(values[:2] == target, "Native Go target differs from toolchain image")
+        if key:
+            require(re.fullmatch(CPU_VALUES[key], values[2]), f"Invalid toolchain {key}")
+            return values[2]
+
+    def local_value(settings):
+        return cpu_value(output("go", "env", *fields, cwd=stage, env=settings, timeout=15))
+
+    try:
+        native = cpu_value(probe_toolchain(image, stage, fields))
+        if key and local_value(env) != native:
+            env = {**env, key: native}
+            require(local_value(env) == native, f"Local Go cannot match toolchain {key}")
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError) as exc:
+        raise SystemExit(f"Cannot verify toolchain CPU settings for {arch}") from exc
     return env
 
 
@@ -235,6 +303,7 @@ def build(args, stage):
     # Use the platform validator before using any task fields in git or Docker.
     write_profile(stage / "validation.json", entry)
     digest(args.cli, stage / "validation.json")
+    env = align_cpu(env, args.toolchain_id, stage)
     context = stage / "build"
     context.mkdir()
     export_base(env, args.repo, task["base"], context / "base")
