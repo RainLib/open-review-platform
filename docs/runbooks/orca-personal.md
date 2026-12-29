@@ -1,6 +1,6 @@
 # 开发者用个人 Orca 终端接管云端任务
 
-使用插件 1.0.3 配对个人设备、打开工作树和查看差异，请先看 [P37–P42 个人客户端](orca-desktop.md)。
+使用插件 1.0.4 配对个人设备、打开工作树和查看差异，请先看 [P37–P42 个人客户端](orca-desktop.md)。
 
 需要自动发现仓库变更或参与正在执行的 Orca Worker 时，请使用 [P36 仓库同步与协同编辑](orca-repository-collaboration.md)。
 
@@ -44,7 +44,7 @@ sequenceDiagram
 
 ## 准备
 
-1. 控制库迁移至 `000167`，使用配套控制 API 和 CLI。从源码构建可执行文件，放入个人终端的 PATH。使用插件时，Orca 宿主也需要能找到该文件。
+1. 控制库迁移至 `000168`，使用配套控制 API 和 CLI。从源码构建可执行文件，放入个人终端的 PATH。使用插件时，Orca 宿主也需要能找到该文件。
 2. 在个人主目录建立 `~/.config/openreview/personal.json`，设为普通文件，权限 `0600`，父目录建议 `0700`。下面是占位示例，api 指向控制 API 根地址，workspace 使用工作区 slug。
 
 ```json
