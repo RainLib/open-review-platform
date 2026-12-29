@@ -55,6 +55,8 @@ go build -o bin/openreview-orca ./cmd/openreview-orca
 bin/openreview-orca verifier -profiles "$AGENT_ADAPTER_VERIFICATION_PROFILES_HOST_PATH"
 ```
 
+单包 Go 编码任务可按 [离线 Go 验证手册](orca-go-verifier.md) 固定基线、文件、行为用例和编译测试条件，构建验证镜像并回放同一提交。
+
 ## 2. 路由与服务
 
 下面是路由文件的字段示例，部署时替换所有示例值，保存为私有的 0600 文件。`worktree_root` 是 Orca 服务器上的父目录。`ORCA_CANDIDATE_MOUNT` 是桥接机上的只读映射路径。API 地址、仓库大小写、模型 ID 必须与实际登记值一致。GitLab 使用 `gitlab` 和带 `/api/v4` 的基址。当前原生关联要求 Git 远端与 API 指向同一代码平台域名，GitHub 公有云自动映射到 github.com。

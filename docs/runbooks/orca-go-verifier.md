@@ -1,0 +1,62 @@
+# Orca 单包 Go 编码验证
+
+适用于一个已批准的仓库、一个冻结的提交和一个 `./cmd/<名称>` 包。服务端发布包在 `go-verifier/` 中提供构建和复验工具。个人桌面包不携带构建工具。启用前仍须按 [Orca 交付手册](orca-delivery.md) 核对路由、审批和沙箱。
+
+## 准备验证任务
+
+运维人员在检出目录之外的私有目录准备 task.json。示例中的仓库、提交、文件和条件均须替换，路径按字节排序。验收条件必须与冻结计划及必选技能最终生成的条件逐项一致。
+
+```json
+{
+  "repository": "team/tools",
+  "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "package": "./cmd/report",
+  "files": ["cmd/report/main.go", "cmd/report/main_test.go"],
+  "criterion": ["编译成功，格式、go vet 和 Go 回归测试通过"]
+}
+```
+
+最后一条条件由内置检查提供。其他条件需要通过 `--oracle /private/checks/oracle.go` 提供已审核的独立行为测试，每项产生一个结果。检查器与驱动一起编译进固定镜像，只接受运维人员维护的代码。禁止使用提交者、Issue 或 Worker 提供的命令和检查器。下面的示例可以为最后一条之前的「空输入被拒绝」提供证据。
+
+```go
+package main
+
+import "os/exec"
+
+func (h Harness) oracle(scratch string) []Outcome {
+    out, err := h.run(h.Tool, "--input", "")
+    failure, ok := err.(*exec.ExitError)
+    rejected := ok && failure.ExitCode() == 2 && len(out) == 0
+    return []Outcome{{Pass: rejected, Note: "empty input must exit 2 without stdout"}}
+}
+```
+
+`h.Tool` 是候选程序，`/opt/control` 是基线程序。命令执行目录为离线模块，标准输出有大小限制，标准错误不进入平台证据。证据应简短且不含配置内容。默认模板仅处理常规 Go 源文件和测试文件，每份改动的测试文件至少要有一个真正运行并通过的顶层测试。只修改命令包文件，依赖变更、工作区依赖、多包、文件删除或重命名要另设验证方案。
+
+## 构建和回放
+
+在可信的 Linux 容器主机安装 Python 3、Git、Go、Docker 并预热 Go 依赖缓存。使用本地已审核的 Go 工具链镜像，须有 shell、cp 及项目测试需要的工具。将 `TOOLCHAIN` 设为本地标签，`TOOLCHAIN_ID` 设为事先确认的完整 `sha256:…`。显式设置 `BUNDLE`、`REPO`、`PRIVATE` 和 `HEAD_SHA`。候选提交应直接基于给定基线。
+
+```sh
+umask 077
+verify_go_task() {
+  python3 "$BUNDLE/go-verifier/verify.py" --repo "$REPO" --temp "$PRIVATE" "$@"
+}
+verify_go_task build --task "$PRIVATE/task.json" --out "$PRIVATE/new" \
+  --provider github --api-base-url https://api.github.com \
+  --toolchain "$TOOLCHAIN" --toolchain-id "$TOOLCHAIN_ID"
+verify_go_task baseline --profile "$PRIVATE/new/profiles.json"
+verify_go_task replay --profile "$PRIVATE/new/profiles.json" --head "$HEAD_SHA"
+"$BUNDLE/bin/openreview-orca" verifier -profiles "$PRIVATE/new/profiles.json"
+```
+
+从源码执行时，在子命令前增加 `--cli` 指向已编译的同版本 openreview-orca。构建只导出指定提交中的 go.mod、go.sum、cmd、internal、pkg，拒绝符号链接和本地模块替换，离线生成 vendor。构建阶段和验证阶段都禁用容器网络。验证以非 root 身份执行，只挂载一次性工作区，根文件系统只读。使用可信专用主机，检查器及被测代码在同一容器内运行。
+
+`baseline` 用于验证旧版能复现问题，外层成功时内层必须返回 1 并包含失败项。逐条检查失败原因，单纯缺少新测试文件不能证明业务缺陷。再检查 `replay` 的全部条件通过，并对照平台发布检查点的 `stdout_sha256`。两条命令均不写原仓库或发起派发。
+
+## 接入和恢复
+
+1. 核对新目录内 `binding.json` 和私有 `profiles.json`。确认 CLI 计算的规范摘要一致。镜像和任务限定了仓库、基线、路径及验收条件，变更时重新构建和核验。
+2. 排空节点并备份原有配置。将单条配置挂载到适配器，按 binding.json 设置 `AGENT_ADAPTER_SANDBOX_IMAGE_ID`、`AGENT_ADAPTER_ALLOWED_PATHS`（逗号分隔）、`AGENT_ADAPTER_MAX_CHANGED_FILES`。更新节点与适配器共同使用的路由摘要。重启受影响服务，核对注册、健康和容量。
+3. 适配器在派发前核对基线和条件，验证前核对实际变更路径。镜像再次核对固化任务。旧的无 go_task 配置保持原有输入格式。构建工具不会自动放宽准入、批准任务或执行合并。
+4. 回滚时停用新适配器，成组恢复先前的镜像、验证配置、路径限制和路由摘要，重新注册并检查原有回执。回滚到不认识 go_task 的平台版本前须先恢复兼容配置。

@@ -35,6 +35,10 @@ func (pipeline Pipeline) verifyAndRepair(ctx context.Context, workspace string, 
 		if err := ctx.Err(); err != nil {
 			return nil, nil, 0, "", err
 		}
+		// Check every attempt, including a patch produced by a repair cycle.
+		if task := profile.GoTask; task != nil && !equalAgentPaths(files, task.Files) {
+			return nil, nil, 0, "", fmt.Errorf("changed paths do not match the Go verification task")
+		}
 		result, verifyErr := verify(ctx, workspace, profile)
 		if err := pipeline.verifyGitState(ctx, workspace, gitConfig, submission.Task.BranchName, submission.Task.SourceBaseSHA); err != nil {
 			return nil, nil, 0, "", fmt.Errorf("verification changed trusted Git metadata: %w", err)
