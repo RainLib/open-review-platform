@@ -51,6 +51,22 @@ flowchart TB
 |编码身份|每个节点绑定独立环境、服务协调者、Run、只读仓库和固定模型。只向对应工作树提供已批准的范围、基线、计划、验收条件、上下文路径与上游提交引用。|
 |交付身份|受信适配器持有任务级凭据代理访问权与隔离验证器。Worker 不持有发布身份。人工签收、合并另行授权。|
 
+### 可选的本机开发验证
+
+生产部署仍要求独立的配对环境。本机验证允许同一台受信开发机上的 Orca Worker 操作本地工作树。它与交付端共享宿主机，只适合已审查的任务。桌面插件在线仅代表个人设备可用。
+
+在适配器、桥接服务和读取同一节点池的运维进程中分别设置下列环境变量。将示例仓库替换为已授权的 GitHub 仓库全名，大小写与路由保持一致。仓库选择由部署方控制。
+
+```sh
+export ENVIRONMENT=development
+export ORCA_LOCAL_VERIFICATION=true
+export ORCA_LOCAL_VERIFICATION_REPOSITORY=team/project
+```
+
+使用节点池格式，设置 `mode=fixed` 和 `max_placements=1`。仅保留 `orca-local-verify` 一个节点，`capacity` 和 `account_limit` 都为 1。路由指定 `environment=local`、`provider=github` 和 `api_base_url=https://api.github.com`。仍须绑定仓库安装、Run、协调者、工作树根目录、模型和验证器，按下文登记和审批。不要为此向个人插件提供发布权限或开启跨机同步。
+
+切换前先等待已有任务结束。撤销验证时移除本机绑定与上述验证开关，恢复独立配对节点并重新检查心跳。保留原交换目录和分发记录。
+
 ## P1 · 先观察选单
 
 在已验证安装上配置仓库策略。使用 `manual`、专用标签及 `auto_admission_enabled`。先配置影子记录，再开启自动准入。以下 SQL 使用 psql 的绑定变量。策略 ID、安装 ID 都取自本租户。配置前检查安装已覆盖目标仓库。

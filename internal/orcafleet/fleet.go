@@ -74,7 +74,10 @@ func newFleet(root string, f Fleet) (*Queue, error) {
 	names, envs, runs := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for _, n := range f.Nodes {
 		r := n.Route
-		if n.Region != "" && !nodeID.MatchString(n.Region) || !r.valid() || r.Environment == "local" || len(r.Environment) >= 128 || r.Repository != first.Repository || r.Installation != first.Installation || r.Agent != first.Agent || r.Model != first.Model || r.Verifier != first.Verifier ||
+		if r.Environment == "local" && !allowLocalVerification(f, n) {
+			return nil, errors.New("local Orca fleet requires an explicit single-node development verification binding")
+		}
+		if n.Region != "" && !nodeID.MatchString(n.Region) || !r.valid() || len(r.Environment) >= 128 || r.Repository != first.Repository || r.Installation != first.Installation || r.Agent != first.Agent || r.Model != first.Model || r.Verifier != first.Verifier ||
 			!nodeID.MatchString(n.Name) || !nodeID.MatchString(n.Account) || names[strings.ToLower(n.Name)] || runs[r.Run] || envs[r.Environment] || n.Capacity < 1 || n.Capacity > 1024 || n.AccountLimit < 1 || n.AccountLimit > 32768 || n.ReserveTokens <= 0 || n.ReserveTokens > n.DailyTokens || n.ReserveMicros <= 0 || n.ReserveMicros > n.DailyMicros || n.MaxThreads < 0 || n.MaxTests < 0 || n.MaxWaiting < 0 || n.MaxRPM < 0 || n.MaxCPU < 0 || n.MaxCPU > 100 || n.MinDiskMB < 0 || n.MinFreeMB < 0 {
 			return nil, errors.New("invalid or inconsistent Orca node binding")
 		}

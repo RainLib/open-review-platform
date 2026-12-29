@@ -162,3 +162,37 @@ test('paired task controls require a second action and display a bounded diff', 
  assert.deepEqual(screen.errors,[])
  }finally{await screen.unmount()}
 })
+
+test('sends a JSON-compatible queue request even when there is no focused worktree', async () => {
+  const requests: unknown[] = []
+  const screen = await mount(panel, { host: mockHost({ requests: {
+    'inbox.refresh': () => sample, 'inbox.dismiss': () => null,
+    'desktop.action': () => ({ profiles: [], active: '', jobs: [], auto: false, online: false, update: '' }),
+    'inbox.personal': input => { requests.push(input); return { subject: 'member', tasks: [] } },
+  } }) })
+  try {
+    await screen.press({ text: '同步平台待办' })
+    assert.deepEqual(requests.at(-1), { offset: 0, search: '' })
+    assert.ok(screen.find({ text: '本页暂无平台待办' }))
+  } finally { await screen.unmount() }
+})
+
+test('limits queue focus to repository, branch and issue hints on a paired device', async () => {
+  const requests: unknown[] = []
+  const repository = 'github.com/team/api'
+  const branch = 'feature'
+  const screen = await mount(panel, { host: mockHost({ requests: {
+    'inbox.refresh': () => sample, 'inbox.dismiss': () => null,
+    'desktop.action': () => ({
+      profiles: [{ id: 'local', label: 'Mac', api: 'https://example.invalid', workspace: 'lab', subject: 'member' }],
+      active: 'local', online: true, current: { repository, branch, key: 'context', name: 'local tree' },
+      jobs: [], auto: false, update: '',
+    }),
+    'inbox.personal': input => { requests.push(input); return { subject: 'member', tasks: [] } },
+  } }) })
+  try {
+    await screen.press({ text: '同步平台待办' })
+    assert.deepEqual(requests.at(-1), { offset: 0, search: '', focus: { repository, branch, issues: [] } })
+    assert.deepEqual(screen.errors, [])
+  } finally { await screen.unmount() }
+})

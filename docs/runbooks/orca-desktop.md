@@ -50,7 +50,7 @@ sequenceDiagram
 ## 首次准备
 
 1. 控制库依次迁移至 `000167_orca_snapshot_capacity.sql`。配套更新控制 API、Web 和 `openreview-orca`。插件宿主需要能从 PATH 或 `~/.local/bin` 找到此版本 CLI，工作树需有 Git 与对应基线对象。
-2. 查看[发布与回退](orca-delivery-center.md)。个人发行目录包含 `bin/openreview-orca` 和 `inbox/`。开发目录为 `deploy/orca/task-inbox/`。使用 Orca ≥ 1.4.278，在插件管理中从受信任的持久目录安装并启用 1.0.2。安装、信任确认和实际更新均不属于隔离验收。旧插件源已移动或删除时需要重新指定目录。仅替换平台服务不能让旧客户端取得新功能。
+2. 查看[发布与回退](orca-delivery-center.md)。个人发行目录包含 `bin/openreview-orca` 和 `inbox/`。开发目录为 `deploy/orca/task-inbox/`。使用 Orca ≥ 1.4.278，在插件管理中从受信任的持久目录安装并启用 1.0.3。安装、信任确认和实际更新均不属于隔离验收。旧插件源已移动或删除时需要重新指定目录。仅替换平台服务不能让旧客户端取得新功能。
 3. 该插件运行于 trusted-worker，拥有本机用户级能力。清单声明 `workspace:read` 和 `storage:own`。启用前审查来源、代码和授权变化。无需提供个人终端的远程控制权。已有 GitHub、GitLab、GitLab 自建实例指派查询仍沿用 gh、glab 的登录。
 
 原生指派与平台待办单独翻页。GitHub 与每个 GitLab 实例各取 30 条原始记录，过滤非指派及不匹配链接后可能不足 30 条。GitLab 主机可用英文逗号分隔最多 5 个 HTTPS 实例，例如 `forge.example.com:8443/site-a,forge.example.com:8443/site-b`。填写站点根路径，省略 `/api/v4`。同一主机和端口共用 glab 登录，实例路径决定 API 与 Issue 范围。切换账号后刷新再操作。
@@ -63,6 +63,8 @@ sequenceDiagram
 - 原 `personal.json` 保持独立。插件优先使用已选设备，无当前设备时可沿用原有个人登录。终端需要使用插件身份时，在对应命令前设置 `OPENREVIEW_DESKTOP=1`。用 `openreview-orca desktop profiles` 查看设备，用 `desktop pulse` 验证当前配对，用 `desktop switch UUID` 切换，用 `desktop forget UUID` 移除。
 
 ## P38 识别当前工作树
+
+插件 1.0.3 同时支持 Orca 1.4.326 的 `identity:` 选择器和旧版原始工作树 ID。若选择器、宿主、路径或分支不一致，插件会放弃当前焦点。此时点击「同步平台待办」仍能按账号查看队列，缺少工作树不会触发登录提示。
 
 面板可见时每 8 秒刷新上下文。Worker 从 workspace.readContext 读取焦点，再用本机运行时查询工作树，核对宿主、工作树地址、根目录和实际 Git 分支。按完整主机、实例路径与仓库路径匹配，识别 GitHub、GitLab 及自建实例。配对在线时，插件发送仓库、分支和同仓库最多 32 个 Issue 编号的 SHA-256 摘要供排序。平台在分页前依次优先显示匹配分支、关联 Issue 和同仓库任务。每页 50 条，可按仓库、编号或任务 ID 搜索。摘要只影响排序，搜索词会原样发往控制服务。找不到焦点时仍可查待办。SSH、远程环境、归档、裸仓以及身份不明确的工作树无法从这里开启写入。
 

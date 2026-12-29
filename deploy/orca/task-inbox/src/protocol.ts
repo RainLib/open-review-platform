@@ -56,7 +56,7 @@ declare module 'orca' {
   interface PluginRequests {
     'desktop.action': {input:DesktopRequest;output:DesktopView}
     'inbox.claim': { input: {id:string;revision:number;key:string};output: boolean }
-    'inbox.personal': { input: { offset: number; focus?:DesktopView["current"];search?:string }; output: PersonalQueue }
+    'inbox.personal': { input: { offset: number; focus?: Pick<NonNullable<DesktopView["current"]>, "repository" | "branch" | "issues">;search?:string }; output: PersonalQueue }
     'inbox.refresh': { input: InboxOptions; output: Inbox }
     'inbox.dismiss': { input: { snapshot: string }; output: null }
     'inbox.lookup': { input: { issue: string }; output: Lookup }
