@@ -27,12 +27,12 @@ func (s *Server) orcaOperations(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		in.Action = q.Get("section")
 		switch in.Action {
-		case "handoffs", "routes", "threads", "plans", "health", "events", "skills":
+		case "manifest", "delivery", "handoffs", "routes", "threads", "plans", "health", "events", "skills":
 		default:
 			w.WriteHeader(400)
 			return
 		}
-		for name, dst := range map[string]*uuid.UUID{"task": &in.Task, "plan": &in.Plan} {
+		for name, dst := range map[string]*uuid.UUID{"receipt": &in.Receipt, "task": &in.Task, "plan": &in.Plan, "incident": &in.ID} {
 			if q.Has(name) {
 				v, e := uuid.Parse(q.Get(name))
 				if e != nil || v == uuid.Nil {
@@ -88,6 +88,8 @@ func (s *Server) orcaOperations(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, data)
 	case errors.Is(err, store.ErrForbidden), errors.Is(err, store.ErrNotFound):
 		w.WriteHeader(403)
+	case errors.Is(err, store.ErrCheckpointBudget):
+		writeJSON(w, 422, map[string]string{"error": "plan_budget"})
 	case errors.Is(err, store.ErrOperationsInput):
 		w.WriteHeader(422)
 	case errors.Is(err, store.ErrConflict):

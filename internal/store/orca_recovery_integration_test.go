@@ -137,6 +137,13 @@ func TestProposalControl(t *testing.T) {
 		t.Fatal("wrong dispatch")
 	}
 	must(s.ClaimProposal(ctx, host.ID, a.ID, "ctx_valid"))
+	must(s.RecordProposalUsage(ctx, host.ID, a.ID, "fixture-model", 321))
+	if !errors.Is(s.RecordProposalUsage(ctx, host.ID, a.ID, "duplicate", 999), ErrConflict) {
+		t.Fatal("double metering")
+	}
+	if !strings.Contains(op(OperationsCommand{Action: "delivery"}), "fixture-model") {
+		t.Fatal("missing model")
+	}
 	must(s.BindProposal(ctx, host.ID, a.ID, "thread_x", ""))
 	must(s.BindProposal(ctx, host.ID, a.ID, "thread_x", "turn_x"))
 	other, p := sessionTask(t, s, slug, 35)
@@ -158,4 +165,43 @@ func TestProposalControl(t *testing.T) {
 	must(s.ProposalHeartbeat(ctx, host.ID, true))
 	host.ID = uuid.New()
 	must(s.RegisterProposals(ctx, host))
+}
+
+func TestPersonalFocusBeforePagination(t *testing.T) {
+	s, slug, task, _, _, exec, must := sessionFixture(t)
+	for i := 0; i < 50; i++ {
+		sessionTask(t, s, slug, 100+i)
+	}
+	exec("UPDATE agent_tasks SET state='received' WHERE tenant_id=$1", task.TenantID)
+	exec("UPDATE agent_tasks SET updated_at=now()-interval '1 day' WHERE id=$1", task.ID)
+	list := func(cmd PersonalCommand) []domain.AgentTask {
+		cmd.Action = "list"
+		raw, err := s.PersonalOrca(t.Context(), "reviewer", slug, cmd)
+		must(err)
+		var result struct{ Tasks []domain.AgentTask }
+		must(json.Unmarshal(raw.(json.RawMessage), &result))
+		return result.Tasks
+	}
+	page := list(PersonalCommand{})
+	if len(page) != 50 {
+		t.Fatal(len(page))
+	}
+	for _, row := range page {
+		if row.ID == task.ID {
+			t.Fatal("fixture task must be beyond first page")
+		}
+	}
+	for _, keys := range [][]string{
+		{deviceDigest("github.com/team/repo"), deviceDigest("review/" + task.ID.String())},
+		{deviceDigest("github.com/team/repo"), deviceDigest("feature"), deviceDigest("18")},
+	} {
+		page = list(PersonalCommand{Focus: keys})
+		if len(page) != 50 || page[0].ID != task.ID {
+			t.Fatal("focus after pagination")
+		}
+	}
+	page = list(PersonalCommand{Search: task.ID.String()})
+	if len(page) != 1 || page[0].ID != task.ID {
+		t.Fatal("search after pagination")
+	}
 }

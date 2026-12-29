@@ -9,15 +9,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/RainLib/open-review-platform/internal/skillset"
+	"github.com/RainLib/open-review-platform/internal/worktreesync"
 	"html"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
-	"path"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -997,14 +996,6 @@ func (pipeline Pipeline) validatePatch(ctx context.Context, workspace string, su
 	return files, int64(len(diff)), hex.EncodeToString(patchSHA256[:]), nil
 }
 
-var agentPatchSecretPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`AKIA[0-9A-Z]{16}`),
-	regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{30,}`),
-	regexp.MustCompile(`github_pat_[A-Za-z0-9_]{40,}`),
-	regexp.MustCompile(`glpat-[A-Za-z0-9_-]{20,}`),
-	regexp.MustCompile(`sk-[A-Za-z0-9_-]{20,}`),
-}
-
 // Only newly added lines can publish a new credential. Diff headers and
 // unchanged context must not make an otherwise safe patch impossible to fix.
 func agentPatchContainsSecret(diff string) bool {
@@ -1013,13 +1004,8 @@ func agentPatchContainsSecret(diff string) bool {
 			continue
 		}
 		added := strings.TrimPrefix(line, "+")
-		if strings.Contains(added, "-----BEGIN ") && strings.Contains(added, "PRIVATE KEY-----") {
+		if worktreesync.ContainsSecret(added) {
 			return true
-		}
-		for _, pattern := range agentPatchSecretPatterns {
-			if pattern.MatchString(added) {
-				return true
-			}
 		}
 	}
 	return false
@@ -1053,27 +1039,7 @@ func matchesPatchEvidence(diff, expectedSHA256 string, expectedBytes int64) bool
 }
 
 func (pipeline Pipeline) allowedPath(value string) bool {
-	if value == "" || strings.TrimSpace(value) != value || strings.ContainsAny(value, "\x00\r\n\\") || path.IsAbs(value) || path.Clean(value) != value {
-		return false
-	}
-	lower := strings.ToLower(value)
-	basename := path.Base(lower)
-	if lower == ".git" || strings.HasPrefix(lower, ".git/") || basename == ".gitignore" || basename == ".gitattributes" || basename == ".gitmodules" || basename == ".env" || strings.HasPrefix(basename, ".env.") || strings.HasSuffix(basename, ".pem") || strings.HasSuffix(basename, ".key") {
-		return false
-	}
-	for _, pattern := range pipeline.AllowedPaths {
-		pattern = strings.Trim(strings.TrimSpace(pattern), "/")
-		if pattern == value {
-			return true
-		}
-		if strings.HasSuffix(pattern, "/**") && strings.HasPrefix(value, strings.TrimSuffix(pattern, "**")) {
-			return true
-		}
-		if ok, _ := filepath.Match(pattern, value); ok {
-			return true
-		}
-	}
-	return false
+	return worktreesync.AllowedPath(pipeline.AllowedPaths, value)
 }
 
 type draftChange struct {

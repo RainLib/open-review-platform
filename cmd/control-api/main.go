@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"errors"
+	"github.com/RainLib/open-review-platform/internal/agentadapter"
+	"github.com/RainLib/open-review-platform/internal/worktreesync"
 	"log"
 	"log/slog"
 	stdhttp "net/http"
@@ -75,6 +78,20 @@ func main() {
 	if e != nil {
 		log.Fatal(e)
 	}
+	database.ConfigureHandbackLimits(func(ctx context.Context, scope domain.OrcaRouteScope) (worktreesync.Limits, error) {
+		if catalog == nil {
+			return worktreesync.DefaultLimits(), nil
+		}
+		route := catalog[scope]
+		if route == nil {
+			return worktreesync.Limits{}, errors.New("missing handback route")
+		}
+		client, e := agentadapter.NewClient(route.Endpoint, os.Getenv(route.SecretEnv), route.Endpoint, 3*time.Second, false)
+		if e != nil {
+			return worktreesync.Limits{}, e
+		}
+		return client.HandbackLimits(ctx, scope)
+	})
 	if catalog != nil {
 		secrets := map[string]string{}
 		for _, route := range catalog {

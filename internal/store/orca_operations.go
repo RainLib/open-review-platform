@@ -62,7 +62,9 @@ func (s *PostgresStore) OrcaOperations(ctx context.Context, actor, slug string, 
 		return nil, ErrOperationsInput
 	}
 	switch in.Action {
-	case "handoffs", "routes", "threads", "events", "plans", "skills", "health":
+	case "manifest":
+		return readManifest(ctx, tx, tenant, in)
+	case "delivery", "handoffs", "routes", "threads", "events", "plans", "skills", "health":
 		return readOperations(ctx, tx, tenant, in)
 	}
 	in.Reason = strings.TrimSpace(in.Reason)
@@ -72,9 +74,58 @@ func (s *PostgresStore) OrcaOperations(ctx context.Context, actor, slug string, 
 	var id uuid.UUID
 	var plan *uuid.UUID
 	switch in.Action {
-	case "handoff_reassign", "handoff_end", "handoff_return", "handoff_accept":
+	case "handoff_cloud", "handoff_reassign", "handoff_end", "handoff_return", "handoff_accept":
 		id = in.ID
 		err = resolveHandoff(ctx, tx, tenant, actor, in)
+		if errors.Is(err, ErrInvalidAgentTaskPlan) {
+			return nil, ErrConflict
+		}
+	case "review_recovery":
+		if in.Notify == nil {
+			return nil, ErrOperationsInput
+		}
+		if in.Revision == 0 {
+			err = tx.QueryRow(ctx, `INSERT INTO orca_review_recovery(tenant_id,enabled)VALUES($1,$2) ON CONFLICT DO NOTHING RETURNING tenant_id`, tenant, *in.Notify).Scan(&id)
+		} else {
+			err = tx.QueryRow(ctx, `UPDATE orca_review_recovery SET enabled=$3,revision=revision+1,since_at=now() WHERE tenant_id=$1 AND revision=$2 RETURNING tenant_id`, tenant, in.Revision, *in.Notify).Scan(&id)
+		}
+	case "record_revert":
+		if !validAgentHeadSHA(in.Fingerprint) || !validAgentHeadSHA(in.Subject) || in.Fingerprint == in.Subject {
+			return nil, ErrOperationsInput
+		}
+		err = tx.QueryRow(ctx, `INSERT INTO orca_merge_returns(attempt_id,provider_sha,revert_sha,actor)
+ SELECT l.attempt_id,l.provider_sha,$4,$5 FROM agent_merge_ledger l JOIN agent_tasks t ON t.id=l.task_id
+ WHERE t.tenant_id=$1 AND l.attempt_id=$2 AND l.provider_sha=$3 AND l.state='merged' RETURNING attempt_id`, tenant, in.ID, in.Fingerprint, in.Subject, actor).Scan(&id)
+	case "watch_review":
+		if in.Number < 1 || in.Number > 2147483647 || !validAgentHeadSHA(in.Fingerprint) || in.Subject == "" {
+			return nil, ErrOperationsInput
+		}
+		err = tx.QueryRow(ctx, `INSERT INTO orca_review_watches(installation_id,repository,review_number,head_sha)
+ SELECT i.id,v.name,$4,$5 FROM provider_installations i JOIN provider_repository_inventory v ON v.installation_id=i.id AND NOT v.archived
+ WHERE i.tenant_id=$1 AND i.id=$2 AND i.active AND i.verification_state='verified' AND v.name=$3
+ ON CONFLICT(installation_id,repository,review_number,head_sha) DO UPDATE SET id=excluded.id,created_at=now()
+ WHERE orca_review_watches.created_at<now()-interval '24 hours' RETURNING id`, tenant, in.ID, in.Subject, in.Number, in.Fingerprint).Scan(&id)
+	case "revoke_stage":
+		id = in.ID
+		err = tx.QueryRow(ctx, `UPDATE orca_stage_proofs s SET revoked_at=clock_timestamp(),revoked_by=$7,revoke_reason=$8
+ FROM work_plan_items i JOIN work_plans p ON p.id=i.plan_id
+ WHERE i.id=s.item_id AND p.tenant_id=$1 AND s.item_id=$2 AND s.source_id=$3
+ AND s.stage=$4 AND s.head_sha=$5 AND s.proof_id=$6 AND s.revoked_at IS NULL
+ RETURNING s.item_id`, tenant, in.ID, in.Receipt, in.Phase, in.Fingerprint, in.Candidate, actor, in.Reason).Scan(&id)
+	case "attest_stage":
+		id = in.ID
+		err = tx.QueryRow(ctx, `INSERT INTO orca_stage_proofs(item_id,source_id,head_sha,stage,evidence,actor)
+ SELECT item_id,source_id,head_sha,stage,$6,$7 FROM orca_stage_candidates c
+ WHERE tenant_id=$1 AND item_id=$2 AND source_id=$3 AND stage=$4 AND head_sha=$5
+ AND actor IS NULL AND proof_id IS NOT DISTINCT FROM $8::uuid
+ AND work_plan_item_ready(item_id) AND NOT EXISTS(SELECT FROM orca_dependency_releases r WHERE r.id=c.source_id AND r.actor=$7)
+ RETURNING item_id`, tenant, in.ID, in.Receipt, in.Phase, in.Fingerprint, in.Reason, actor, optionalID(in.Candidate)).Scan(&id)
+	case "release_dependency", "revoke_dependency":
+		id = in.ID
+		err = releaseDependency(ctx, tx, tenant, actor, in)
+	case "replay_review":
+		id = in.ID
+		err = replayReview(ctx, tx, tenant, in)
 	case "proposal_instance":
 		err = tx.QueryRow(ctx, `UPDATE orca_proposal_hosts SET revision=revision+1,paused=$4,operator_limit=$5
  WHERE tenant_id=$1 AND id=$2 AND revision=$3 AND $5 BETWEEN 0 AND capacity RETURNING id`, tenant, in.ID, in.Revision, in.Paused, in.Limit).Scan(&id)

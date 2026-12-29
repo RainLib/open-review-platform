@@ -35,7 +35,7 @@ func (c *Client) Serve(ctx context.Context, q *Queue, mount string) error {
 	if err := c.Register(ctx, q); err != nil {
 		return err
 	}
-	if err := q.heartbeat(); err != nil {
+	if err := c.heartbeat(ctx, q); err != nil {
 		return err
 	}
 	next := time.Now().Add(10 * time.Second)
@@ -44,7 +44,7 @@ func (c *Client) Serve(ctx context.Context, q *Queue, mount string) error {
 			if err := c.Preflight(ctx, q.route); err != nil {
 				return err
 			}
-			if err := q.heartbeat(); err != nil {
+			if err := c.heartbeat(ctx, q); err != nil {
 				return err
 			}
 			next = time.Now().Add(10 * time.Second)
@@ -164,10 +164,14 @@ func (c *Client) advance(ctx context.Context, q *Queue, mount, dir string) error
 	if s.State == "lost" || s.Outcome == "lost" {
 		return fmt.Errorf("Orca worker unavailable")
 	}
+	waitingForSync, expected, err := c.collaborate(ctx, q, mount, dir, t, s)
+	if err != nil {
+		return err
+	}
 	if waiting, e := c.coordinate(ctx, q, dir, t, s); waiting || e != nil {
 		return e
 	}
-	if s.DispatchState != "completed" || s.State != "succeeded" || s.Outcome != "succeeded" || s.HumanWait != nil && *s.HumanWait {
+	if waitingForSync || s.DispatchState != "completed" || s.State != "succeeded" || s.Outcome != "succeeded" || s.HumanWait != nil && *s.HumanWait {
 		return nil
 	}
 	if c.Vault != nil {
@@ -183,6 +187,9 @@ func (c *Client) advance(ctx context.Context, q *Queue, mount, dir string) error
 	}
 	if !q.enabled() {
 		return nil
+	}
+	if err = verifyCollaboration(ctx, mount, t, data, expected); err != nil {
+		return err
 	}
 	return c.importData(ctx, dir, t, data, true)
 }

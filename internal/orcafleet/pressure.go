@@ -37,3 +37,40 @@ func (s NodeStatus) score(preferred string) int {
 	}
 	return score
 }
+
+// Scale the dispatch set without starting hosts or overriding operator pauses.
+// Keep busy nodes eligible until their leases settle. Reserve capacity becomes
+// eligible on pressure or when every warm route is constrained by a hard pin.
+func (f Fleet) scale(nodes []NodeStatus) {
+	if f.WarmNodes == 0 {
+		return
+	}
+	slots := f.WarmNodes
+	for _, local := range []bool{true, false} {
+		for i := range nodes {
+			s := &nodes[i]
+			if (s.Region == f.PreferredRegion) != local || s.State != "ready" {
+				continue
+			}
+			active := s.Active
+			if s.Metrics != nil {
+				active = max(active, s.Metrics.Active)
+			}
+			if slots > 0 {
+				slots--
+				continue
+			}
+			s.Standby = active == 0
+		}
+	}
+}
+func (f Fleet) placementScore(s NodeStatus, preferred string) int {
+	score := s.score(preferred)
+	if f.PreferredRegion != "" && s.Region != f.PreferredRegion {
+		score += 1500
+	}
+	if s.Standby {
+		score += 7500
+	}
+	return score
+}

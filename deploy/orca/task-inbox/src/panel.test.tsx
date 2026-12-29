@@ -136,3 +136,29 @@ test('a late open receipt cannot replace the result for a newly selected issue',
     assert.equal(screen.find({ text: '已请求该环境的 Orca 窗口打开工作树，请在窗口中查看。' }), null)
   } finally { await screen.unmount() }
 })
+
+test('paired task controls require a second action and display a bounded diff', async () => {
+ const actions:string[]=[]
+ const id='05555555-1111-4111-8111-111111111111'
+ const link={id,key:'d'.repeat(64),repository:'github.com/team/api',branch:'review/'+id,worker:true,active:'',ready:false,bound:false,supported:true}
+ const screen=await mount(panel,{host:mockHost({requests:{
+ 'inbox.refresh':()=>sample,
+ 'inbox.personal':()=>({subject:'engineer',tasks:[{id,link,label:'team/api #7',state:'executing',command:'personal show'}]}),
+ 'desktop.action':req=>{
+ actions.push(req.action)
+ return {active:id,profiles:[{id,label:'Mac',api:'https://example.invalid',workspace:'lab',subject:'engineer'}],current:{key:'context',repository:link.repository,name:'api',branch:link.branch},jobs:[],auto:false,update:'',online:true,
+ ...(req.action==='diff'?{preview:{path:'main.go',count:1,index:0,diff:'- old\n+ new'}}:{})}
+ }
+ }})})
+ try{
+ assert.ok(screen.find({text:'lab · engineer · 在线'}))
+ assert.ok(screen.find({text:'当前工作树已关联'}))
+ await screen.press({text:'查看本地差异'})
+ assert.ok(screen.find({text:'main.go · 1 / 1'}))
+ await screen.press({text:'加入 Worker 协同'})
+ assert.deepEqual(actions,['status','diff','preflight'])
+ await screen.press({text:'确认加入 Worker 协同'})
+ assert.deepEqual(actions,['status','diff','preflight','start'])
+ assert.deepEqual(screen.errors,[])
+ }finally{await screen.unmount()}
+})

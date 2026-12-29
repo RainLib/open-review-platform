@@ -18,10 +18,14 @@ var errUnclaimed = errors.New("Orca placement withdrawn before launch")
 var nodeID = regexp.MustCompile("^[A-Za-z0-9_-]{1,64}$")
 
 type Fleet struct {
-	Mode  string `json:"mode"`
-	Nodes []Node `json:"nodes"`
+	MaxPlacements   int    `json:"max_placements,omitempty"`
+	WarmNodes       int    `json:"warm_nodes,omitempty"`
+	PreferredRegion string `json:"preferred_region,omitempty"`
+	Mode            string `json:"mode"`
+	Nodes           []Node `json:"nodes"`
 }
 type Node struct {
+	Region        string `json:"region,omitempty"`
 	Name          string `json:"name"`
 	Account       string `json:"account"`
 	Capacity      int    `json:"capacity"`
@@ -62,7 +66,7 @@ func (m Metrics) valid() bool {
 }
 
 func newFleet(root string, f Fleet) (*Queue, error) {
-	if len(f.Nodes) == 0 || len(f.Nodes) > 32 || f.Mode != "active" && f.Mode != "shadow" && f.Mode != "fixed" {
+	if f.MaxPlacements < 0 || f.MaxPlacements > len(f.Nodes) || f.WarmNodes < 0 || f.WarmNodes > len(f.Nodes) || f.PreferredRegion != "" && !nodeID.MatchString(f.PreferredRegion) || len(f.Nodes) == 0 || len(f.Nodes) > 32 || f.Mode != "active" && f.Mode != "shadow" && f.Mode != "fixed" {
 		return nil, errors.New("invalid Orca fleet")
 	}
 	first := f.Nodes[0].Route
@@ -70,7 +74,7 @@ func newFleet(root string, f Fleet) (*Queue, error) {
 	names, envs, runs := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for _, n := range f.Nodes {
 		r := n.Route
-		if !r.valid() || r.Environment == "local" || len(r.Environment) >= 128 || r.Repository != first.Repository || r.Installation != first.Installation || r.Agent != first.Agent || r.Model != first.Model || r.Verifier != first.Verifier ||
+		if n.Region != "" && !nodeID.MatchString(n.Region) || !r.valid() || r.Environment == "local" || len(r.Environment) >= 128 || r.Repository != first.Repository || r.Installation != first.Installation || r.Agent != first.Agent || r.Model != first.Model || r.Verifier != first.Verifier ||
 			!nodeID.MatchString(n.Name) || !nodeID.MatchString(n.Account) || names[strings.ToLower(n.Name)] || runs[r.Run] || envs[r.Environment] || n.Capacity < 1 || n.Capacity > 1024 || n.AccountLimit < 1 || n.AccountLimit > 32768 || n.ReserveTokens <= 0 || n.ReserveTokens > n.DailyTokens || n.ReserveMicros <= 0 || n.ReserveMicros > n.DailyMicros || n.MaxThreads < 0 || n.MaxTests < 0 || n.MaxWaiting < 0 || n.MaxRPM < 0 || n.MaxCPU < 0 || n.MaxCPU > 100 || n.MinDiskMB < 0 || n.MinFreeMB < 0 {
 			return nil, errors.New("invalid or inconsistent Orca node binding")
 		}
@@ -138,11 +142,16 @@ func (q *Queue) UpdateMetrics(file string) error {
 }
 
 type Placement struct {
+	Sequence                                                       int    `json:"sequence,omitempty"`
+	PreviousNode                                                   string `json:"previous_node,omitempty"`
 	Attempt, Node, Account, Recommended, Mode, RouteSHA, TicketSHA string
 	At, Deadline                                                   time.Time
 	Tokens, Micros                                                 int64
 }
 type NodeStatus struct {
+	SyncCapable                                              bool   `json:"worktree_sync"`
+	Region                                                   string `json:"region,omitempty"`
+	Standby                                                  bool   `json:"standby,omitempty"`
 	EffectiveCapacity                                        int
 	Pressure                                                 int
 	Run, Agent, Model                                        string
@@ -215,7 +224,7 @@ func (q *Queue) Snapshot() (Report, error) {
 	for _, n := range q.fleet.Nodes {
 		c, _ := q.NodeQueue(n.Name)
 		u := totals[n.Account]
-		s := NodeStatus{Name: n.Name, Account: n.Account, State: "ready", Active: nodes[n.Name], Capacity: n.Capacity, AccountActive: u.active, AccountLimit: n.AccountLimit, ReservedTokens: u.tokens, DailyTokens: n.DailyTokens, ReservedMicros: u.micros, DailyMicros: n.DailyMicros}
+		s := NodeStatus{Region: n.Region, Name: n.Name, Account: n.Account, State: "ready", Active: nodes[n.Name], Capacity: n.Capacity, AccountActive: u.active, AccountLimit: n.AccountLimit, ReservedTokens: u.tokens, DailyTokens: n.DailyTokens, ReservedMicros: u.micros, DailyMicros: n.DailyMicros}
 		s.Run, s.Agent, s.Model = n.Route.Run, n.Route.Agent, n.Route.Model
 		var registration, beat pulse
 		if readJSON(filepath.Join(c.root, "registered.json"), 1024, &registration) == nil && registration.RouteSHA == c.route.hash() {
@@ -223,6 +232,7 @@ func (q *Queue) Snapshot() (Report, error) {
 		}
 		if readJSON(filepath.Join(c.root, "bridge.json"), 1024, &beat) == nil && beat.RouteSHA == c.route.hash() {
 			s.HeartbeatAt = &beat.At
+			s.SyncCapable = beat.SyncCapable
 		}
 		m := readMetrics(filepath.Join(c.root, "metrics.json"))
 		s.Metrics = m
@@ -257,25 +267,58 @@ func (q *Queue) Snapshot() (Report, error) {
 		}
 		out.Nodes = append(out.Nodes, s)
 	}
+	q.fleet.scale(out.Nodes)
 	return out, nil
+}
+
+// Sequence numbers are one-based. Retain the original two filenames for
+// existing ledgers, including those without sequence metadata.
+func placementKey(id string, sequence int) string {
+	if sequence == 1 {
+		return id
+	}
+	if sequence == 2 {
+		return id + ".retry"
+	}
+	return fmt.Sprintf("%s.retry-%d", id, sequence)
+}
+
+func lastPlacementKey(dir, id string) string {
+	key := id
+	for i := 2; i <= 32; i++ {
+		next := placementKey(id, i)
+		if !exists(dir, next) {
+			break
+		}
+		key = next
+	}
+	return key
 }
 
 func validPlacement(p Placement, name string) bool {
 	id, e := uuid.Parse(p.Attempt)
-	return e == nil && id.String() == p.Attempt && (name == p.Attempt || name == p.Attempt+".retry") && nodeID.MatchString(p.Node) && nodeID.MatchString(p.Account) && p.Tokens > 0 && p.Micros > 0 && p.At.Before(p.Deadline) && profileHash.MatchString(p.RouteSHA) && profileHash.MatchString(p.TicketSHA)
+	return e == nil && id.String() == p.Attempt && ((p.Sequence == 0 && (name == p.Attempt || name == p.Attempt+".retry")) || (p.Sequence >= 1 && p.Sequence <= 32 && name == placementKey(p.Attempt, p.Sequence))) && nodeID.MatchString(p.Node) && nodeID.MatchString(p.Account) && p.Tokens > 0 && p.Micros > 0 && p.At.Before(p.Deadline) && profileHash.MatchString(p.RouteSHA) && profileHash.MatchString(p.TicketSHA)
 }
 
 func (q *Queue) choose(t Ticket, exclude *Queue) (Placement, error) {
+	skipped := map[string]bool{}
+	if exclude != nil {
+		skipped[exclude.node.Name] = true
+	}
+	return q.chooseUnused(t, skipped)
+}
+
+func (q *Queue) chooseUnused(t Ticket, skipped map[string]bool) (Placement, error) {
 	snap, err := q.Snapshot()
 	if err != nil {
 		return Placement{}, err
 	}
 	best := -1
 	for i, s := range snap.Nodes {
-		if t.RequiredNode != "" && s.Name != t.RequiredNode || s.State != "ready" || exclude != nil && s.Name == exclude.node.Name || t.Run != "" && t.Run != q.fleet.Nodes[i].Route.Run {
+		if t.Snapshot != nil && !s.SyncCapable || t.RequiredNode != "" && s.Name != t.RequiredNode || s.State != "ready" || skipped[s.Name] || t.Run != "" && t.Run != q.fleet.Nodes[i].Route.Run {
 			continue
 		}
-		if best < 0 || s.score(t.PreferredNode) < snap.Nodes[best].score(t.PreferredNode) {
+		if best < 0 || q.fleet.placementScore(s, t.PreferredNode) < q.fleet.placementScore(snap.Nodes[best], t.PreferredNode) {
 			best = i
 		}
 	}
@@ -284,7 +327,7 @@ func (q *Queue) choose(t Ticket, exclude *Queue) (Placement, error) {
 	}
 	recommended := snap.Nodes[best].Name
 	if q.fleet.Mode != "active" {
-		if t.RequiredNode != "" && snap.Nodes[0].Name != t.RequiredNode || snap.Nodes[0].State != "ready" || exclude != nil || t.Run != "" && t.Run != q.route.Run {
+		if t.Snapshot != nil && !snap.Nodes[0].SyncCapable || t.RequiredNode != "" && snap.Nodes[0].Name != t.RequiredNode || snap.Nodes[0].State != "ready" || len(skipped) > 0 || t.Run != "" && t.Run != q.route.Run {
 			return Placement{}, errors.New("fixed Orca node unavailable")
 		}
 		best = 0
@@ -303,18 +346,51 @@ func (q *Queue) reserve(t Ticket, previous *Queue) (*Queue, error) {
 	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
 		return nil, err
 	}
-	key := t.AttemptID
+	skipped := map[string]bool{}
+	sequence := 1
 	if previous != nil {
-		var first Placement
-		var marker string
-		if readJSON(filepath.Join(q.ledger(), key), 4096, &first) != nil || first.Node != previous.node.Name || readJSON(filepath.Join(previous.AttemptDir(key), claimFile), 128, &marker) != nil || marker != "withdrawn" {
-			return nil, errors.New("original launch not fenced")
+		if t.Run != "" || t.RequiredNode != "" || q.fleet.Mode != "active" {
+			return nil, errUnclaimed
 		}
-		key += ".retry"
+		limit := q.fleet.MaxPlacements
+		if limit == 0 {
+			limit = min(2, len(q.fleet.Nodes))
+		}
+		for ; sequence < limit; sequence++ {
+			name := placementKey(t.AttemptID, sequence)
+			var old Placement
+			if readJSON(filepath.Join(q.ledger(), name), 4096, &old) != nil || !validPlacement(old, name) || old.Attempt != t.AttemptID || skipped[old.Node] {
+				return nil, errors.New("invalid previous placement")
+			}
+			node, e := q.NodeQueue(old.Node)
+			if e != nil || old.RouteSHA != node.route.hash() {
+				return nil, errors.New("placement route changed")
+			}
+			frozen := t
+			frozen.RouteSHA = old.RouteSHA
+			var marker, settled string
+			dir := node.AttemptDir(t.AttemptID)
+			if frozen.hash() != old.TicketSHA || readJSON(filepath.Join(dir, claimFile), 128, &marker) != nil || marker != "withdrawn" || readJSON(filepath.Join(dir, "settled.json"), 128, &settled) != nil || settled != "withdrawn" {
+				return nil, errors.New("original launch not fenced")
+			}
+			skipped[old.Node] = true
+			if old.Node == previous.node.Name {
+				break
+			}
+		}
+		if sequence >= limit {
+			return nil, errUnclaimed
+		}
+		sequence++
 	}
-	p, err := q.choose(t, previous)
+	key := placementKey(t.AttemptID, sequence)
+	p, err := q.chooseUnused(t, skipped)
 	if err != nil {
 		return nil, err
+	}
+	p.Sequence = sequence
+	if previous != nil {
+		p.PreviousNode = previous.node.Name
 	}
 	if !validPlacement(p, key) {
 		return nil, errors.New("invalid or expired placement")
@@ -340,7 +416,7 @@ func (q *Queue) schedule(ctx context.Context, t Ticket, bind func(Receipt) error
 			return nil, err
 		}
 		patch, err := c.AwaitPatch(ctx, t, bind)
-		if !errors.Is(err, errUnclaimed) || prev != nil || q.fleet.Mode != "active" || t.Run != "" {
+		if !errors.Is(err, errUnclaimed) || q.fleet.Mode != "active" || t.Run != "" || t.RequiredNode != "" {
 			return patch, err
 		}
 		prev = c
@@ -357,10 +433,7 @@ func (q *Queue) PublicationReady(id string) error {
 	if err != nil || id != u.String() {
 		return errors.New("invalid attempt")
 	}
-	name := id
-	if exists(q.ledger(), name+".retry") {
-		name += ".retry"
-	}
+	name := lastPlacementKey(q.ledger(), id)
 	var p Placement
 	if readJSON(filepath.Join(q.ledger(), name), 4096, &p) != nil || !validPlacement(p, name) {
 		return errors.New("missing placement")
@@ -389,10 +462,7 @@ func (q *Queue) assigned(t Ticket) bool {
 		return true
 	}
 	root := filepath.Join(q.parent, "placements")
-	name := t.AttemptID
-	if exists(root, name+".retry") {
-		name += ".retry"
-	}
+	name := lastPlacementKey(root, t.AttemptID)
 	var p Placement
 	return readJSON(filepath.Join(root, name), 4096, &p) == nil && validPlacement(p, name) && p.Node == q.node.Name && p.RouteSHA == q.route.hash() && p.TicketSHA == t.hash()
 }

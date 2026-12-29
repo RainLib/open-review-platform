@@ -443,6 +443,7 @@ func TestWorkPlanHumanRoutingPersistsAndReplayCannotAdmit(t *testing.T) {
 	}
 	human, downstream := node("human"), node("downstream")
 	human.Handling, human.AssigneeID = "human", "123"
+	human.ReleaseStage = "built"
 	downstream.Handling = "automation"
 	downstream.DependsOn = []string{"human"}
 	draft, err := s.CreateWorkPlan(ctx, "operator", "human-route", domain.WorkPlanDraft{IdempotencyKey: uuid.New(), Title: "Route work", Requirement: "Complete both items", Concurrency: 1, Items: []domain.WorkPlanItemInput{human, downstream}})
@@ -498,9 +499,121 @@ func TestWorkPlanHumanRoutingPersistsAndReplayCannotAdmit(t *testing.T) {
 	}
 
 	review := domain.InboundEvent{Provider: "github", APIBaseURL: "https://api.github.com", InstallationExternalID: "fixture", Repository: "team/repo", ReviewNumber: 72, CloneURL: "https://github.com/team/repo.git", HeadRef: "employee/change", HeadSHA: strings.Repeat("b", 40), BaseRef: "main", BaseSHA: strings.Repeat("a", 40), DeliveryID: uuid.NewString(), EventName: "agent_delivery", Payload: json.RawMessage(`{}`), ReceivedAt: time.Now(), TriggerKind: "manual", ActorKind: "system", ActorSubject: "operator", IsDraft: true}
+	enabled := true
+	recovery := OperationsCommand{Action: "review_recovery", Notify: &enabled, Reason: "operator opt in"}
+	if _, err = s.OrcaOperations(ctx, "operator", "human-route", recovery); err != nil {
+		t.Fatal(err)
+	}
+	watch := OperationsCommand{Action: "watch_review", ID: install, Subject: "team/repo", Number: review.ReviewNumber, Fingerprint: review.HeadSHA, Reason: "check incoming PR"}
+	if _, err = s.OrcaOperations(ctx, "operator", "human-route", watch); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.OrcaOperations(ctx, "operator", "human-route", watch); !errors.Is(err, ErrConflict) {
+		t.Fatal("duplicate watch")
+	}
+	exec("UPDATE orca_review_watches SET created_at=now()-interval '3 minutes'")
+	var count int
+	if err = s.pool.QueryRow(ctx, "SELECT count(*) FROM orca_open_alerts WHERE kind='review_not_received' AND tenant_id=$1", tenant).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("missing alert %d %v", count, err)
+	}
+	// Exercise the real reminder/claim path with a private DB and no sender.
+	dest, err := s.CreateNotificationDestination(ctx, "operator", "human-route", domain.NotificationDestinationInput{Name: "local", Provider: "webhook", SecretRef: "env:LOCAL_ONLY", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.CreateNotificationRoute(ctx, "operator", "human-route", domain.NotificationRouteInput{DestinationID: dest.ID, RepositoryGlob: "team/repo", BranchGlob: "*", MinSeverity: "low", EventTypes: []string{"agent.task.assigned", "agent.task.reminder", "agent.task.escalated"}, Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertCount := func(q string, want int) {
+		t.Helper()
+		if err := s.pool.QueryRow(ctx, q, tenant).Scan(&count); err != nil || count != want {
+			t.Fatalf("count=%d want=%d %v %s", count, want, err, q)
+		}
+	}
+	tick := func() {
+		t.Helper()
+		if err := s.tickResponses(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tick()
+	const notifications = "SELECT count(*) FROM orca_response_delivery WHERE tenant_id=$1"
+	assertCount(notifications, 0)
+	exec("UPDATE agent_task_policies SET incident_notifications=true WHERE tenant_id=$1", tenant)
+	tick()
+	tick()
+	assertCount(notifications, 1)
+	var watchID uuid.UUID
+	var fingerprint string
+	if err = s.pool.QueryRow(ctx, "SELECT object_id,fingerprint FROM orca_review_incidents WHERE tenant_id=$1", tenant).Scan(&watchID, &fingerprint); err != nil {
+		t.Fatal(err)
+	}
+	message, claimed, err := s.claimResponse(ctx)
+	if err != nil || !claimed || message.Event.Duty == nil || message.Event.Duty.Number != 72 || message.Event.Duty.Action != "review_not_received" || !strings.HasSuffix(message.Event.Duty.URL, "section=delivery&incident="+watchID.String()) {
+		t.Fatal("review incident delivery", message.Event.Duty, err)
+	}
+	for _, minutes := range []int{16, 31} {
+		exec("UPDATE orca_review_watches SET created_at=now()-$1*interval '1 minute'", minutes)
+		tick()
+	}
+	assertCount(notifications, 3)
+	assertCount(notifications+" AND kind='escalated'", 1)
+	if _, err = s.OrcaOperations(ctx, "operator", "human-route", OperationsCommand{Action: "ack", Fingerprint: fingerprint, Reason: "checked webhook"}); err != nil {
+		t.Fatal(err)
+	}
+	assertCount("SELECT count(*) FROM orca_response_targets WHERE tenant_id=$1", 0)
+	for range 2 {
+		cancelled, ok, e := s.claimResponse(ctx)
+		if e != nil || !ok || cancelled.Event.Duty != nil {
+			t.Fatalf("acknowledged alert still deliverable %v", e)
+		}
+	}
+	exec("UPDATE orca_review_watches SET created_at=now()-interval '25 hours'")
+	if _, err = s.OrcaOperations(ctx, "operator", "human-route", watch); err != nil {
+		t.Fatal(err)
+	}
+	exec("UPDATE orca_review_watches SET created_at=now()-interval '3 minutes'")
+	tick()
+	assertCount(notifications, 4)
+	assertCount("SELECT count(*) FROM orca_response_targets WHERE tenant_id=$1", 1)
+	focused, err := s.OrcaOperations(ctx, "operator", "human-route", OperationsCommand{Action: "delivery", ID: watchID})
+	if err != nil || !strings.Contains(string(focused.(json.RawMessage)), `"watches": []`) {
+		t.Fatalf("old watch resolved to new window: %v", err)
+	}
 	job, _, err := s.Enqueue(ctx, review)
 	if err != nil {
 		t.Fatal(err)
+	}
+	runID := uuid.New()
+	if err = s.pool.QueryRow(ctx, "SELECT id FROM review_runs WHERE legacy_job_id=$1", job.ID).Scan(&runID); err != nil {
+		t.Fatal(err)
+	}
+	exec(`UPDATE outbox_messages SET published_at=now()-interval '5 minutes' WHERE aggregate_id=$1 AND topic='review.run.acknowledged'`, runID)
+	if err = s.pool.QueryRow(ctx, "SELECT count(*) FROM orca_unreceived WHERE tenant_id=$1", tenant).Scan(&count); err != nil || count != 0 {
+		t.Fatal("watch still open")
+	}
+	assertCount("SELECT count(*) FROM orca_response_targets WHERE tenant_id=$1", 0)
+	exec("UPDATE review_runs SET created_at=now()-interval '8 minutes' WHERE id=$1", runID)
+	assertCount("SELECT count(*) FROM orca_response_targets WHERE tenant_id=$1 AND action='consumer_missing' AND branch='main'", 1)
+	exec("UPDATE orca_review_recovery SET since_at=now()-interval '9 minutes' WHERE tenant_id=$1", tenant)
+	exec("UPDATE outbox_messages SET published_at=now()-interval '6 minutes' WHERE aggregate_id=$1", runID)
+	if err = s.recoverMissedReviews(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.pool.QueryRow(ctx, "SELECT count(*) FROM audit_events WHERE target=$1 AND action='orca_operations.auto_replay'", runID.String()).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("recovery %d %v", count, err)
+	}
+	exec("UPDATE outbox_messages SET published_at=now()-interval '6 minutes' WHERE aggregate_id=$1", runID)
+	if err = s.recoverMissedReviews(ctx); err != nil {
+		t.Fatal(err)
+	}
+	replay := OperationsCommand{Action: "replay_review", ID: runID, Fingerprint: review.HeadSHA, Revision: 1, Reason: "lost relay"}
+	if _, err = s.OrcaOperations(ctx, "operator", "human-route", replay); err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	if _, err = s.OrcaOperations(ctx, "operator", "human-route", replay); !errors.Is(err, ErrConflict) {
+		t.Fatalf("duplicate replay: %v", err)
 	}
 	receipt := domain.HumanReceipt{RequestID: uuid.New(), PlanSHA: plan.PlanSHA, Number: 72, HeadSHA: review.HeadSHA, Evidence: []string{"Checked exported headers in the approved fixture"}}
 	submit := func() error {
@@ -522,13 +635,77 @@ func TestWorkPlanHumanRoutingPersistsAndReplayCannotAdmit(t *testing.T) {
 	if err != nil || current.Items[0].HumanDelivery == nil || !current.Items[0].HumanDelivery.Current || current.Items[0].HumanDelivery.URL != "https://github.com/team/repo/pull/72" || current.Items[1].DependenciesReady {
 		t.Fatal("human evidence not scoped", err)
 	}
+	exec(`INSERT INTO memberships(tenant_id,subject,role,active) VALUES($1,'gatekeeper','admin',true)`, tenant)
+	check := func(actor string, cmd OperationsCommand, want error) {
+		t.Helper()
+		if _, err := s.OrcaOperations(ctx, actor, "human-route", cmd); !errors.Is(err, want) {
+			t.Fatalf("%s %v want %v", cmd.Action, err, want)
+		}
+	}
+	cmd := OperationsCommand{Action: "release_dependency", ID: got.Items[0].ID, Receipt: receipt.RequestID, Fingerprint: review.HeadSHA, Reason: "verified exact head"}
+	check("gatekeeper", cmd, ErrConflict)
+	exec(`INSERT INTO review_provider_check_observations(run_id,head_sha,state,observed_at,checks)
+ SELECT id,head_sha,'observed',now(),'[{"kind":"check_run","state":"success","name":"CI","origin":"independent","review_number":72}]' FROM review_runs WHERE legacy_job_id=$1
+ ON CONFLICT (run_id) DO UPDATE SET state='observed',checks=excluded.checks,observed_at=now()`, job.ID)
+	check("operator", cmd, ErrConflict)
+	check("gatekeeper", cmd, nil)
+	check("gatekeeper", cmd, ErrConflict)
+	check("gatekeeper", OperationsCommand{Action: "delivery"}, nil)
+	current, err = s.GetWorkPlan(ctx, "operator", "human-route", plan.ID)
+	if err != nil || current.Items[1].DependenciesReady {
+		t.Fatal("missing build proof")
+	}
+	stage := OperationsCommand{Action: "attest_stage", ID: cmd.ID, Phase: "built", Fingerprint: review.HeadSHA, Reason: "build #2"}
+	if err = s.pool.QueryRow(ctx, "SELECT source_id FROM orca_stage_candidates WHERE item_id=$1", cmd.ID).Scan(&stage.Receipt); err != nil {
+		t.Fatal(err)
+	}
+	check("gatekeeper", stage, ErrConflict)
+	check("operator", stage, nil)
+	check("operator", stage, ErrConflict)
+	current, err = s.GetWorkPlan(ctx, "operator", "human-route", plan.ID)
+	if err != nil || !current.Items[1].DependenciesReady {
+		t.Fatalf("release not visible: %v", err)
+	}
+	var firstProof, secondProof uuid.UUID
+	proof := func(id *uuid.UUID) {
+		t.Helper()
+		if e := s.pool.QueryRow(ctx, "SELECT accepted_attempt_id FROM work_plan_current_acceptance($1)", cmd.ID).Scan(id); e != nil {
+			t.Fatal(e)
+		}
+	}
+	proof(&firstProof)
+	revoke := stage
+	revoke.Action = "revoke_stage"
+	revoke.Candidate = firstProof
+	revoke.Reason = "withdraw build evidence"
+	check("operator", revoke, nil)
+	check("operator", revoke, ErrConflict)
+	check("operator", stage, ErrConflict)
+	current, err = s.GetWorkPlan(ctx, "operator", "human-route", plan.ID)
+	if err != nil || current.Items[1].DependenciesReady {
+		t.Fatal("revoked build released dependant", err)
+	}
+	stage.Candidate = firstProof
+	check("operator", stage, nil)
+	check("operator", revoke, ErrConflict)
+	proof(&secondProof)
+	if firstProof == secondProof {
+		t.Fatal("revoked proof was reused")
+	}
+	assertCount("SELECT count(*) FROM orca_stage_proofs s JOIN work_plan_items i ON i.id=s.item_id JOIN work_plans p ON p.id=i.plan_id WHERE p.tenant_id=$1 AND s.revoked_by='operator'", 1)
+	exec("UPDATE review_provider_check_observations SET observed_at=now()-interval '11 minutes'")
+	current, err = s.GetWorkPlan(ctx, "operator", "human-route", plan.ID)
+	if err != nil || current.Items[1].DependenciesReady {
+		t.Fatal("stale CI released dependants")
+	}
+	exec("UPDATE review_provider_check_observations SET observed_at=now()")
 	review.HeadSHA = strings.Repeat("c", 40)
 	review.DeliveryID = uuid.NewString()
 	if _, _, err = s.Enqueue(ctx, review); err != nil {
 		t.Fatal(err)
 	}
 	current, err = s.GetWorkPlan(ctx, "operator", "human-route", plan.ID)
-	if err != nil || current.Items[0].HumanDelivery == nil || current.Items[0].HumanDelivery.Current {
+	if err != nil || current.Items[0].HumanDelivery == nil || current.Items[0].HumanDelivery.Current || current.Items[1].DependenciesReady {
 		t.Fatal("stale receipt", err)
 	}
 	// Removing coding policy must still allow an employee-only plan to publish

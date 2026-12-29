@@ -161,3 +161,14 @@ func TestDutyRobotsReceiveActionAndLinkOnly(t *testing.T) {
 		})
 	}
 }
+
+func TestReviewDeliveryActions(t *testing.T) {
+	for _, action := range []string{"review_not_received", "analysis_not_observed", "consumer_missing", "no_dispatch", "relay_wait", "publication_failed", "missing_receipt", "check_unconfirmed"} {
+		n := domain.DutyNotice{Action: action, Repository: "team/repo", Number: 72, URL: "/fixture/agent-work?view=runtime&section=delivery&incident=fixture"}
+		msg := notificationMessage(domain.NotificationEvent{Duty: &n})
+		first, _, _ := strings.Cut(msg, "\n")
+		if !strings.HasPrefix(first, "team/repo #72 · ") || strings.TrimSpace(strings.TrimPrefix(first, "team/repo #72 · ")) == "" || !strings.HasSuffix(msg, n.URL) {
+			t.Fatalf("missing review action or link for %s: %q", action, msg)
+		}
+	}
+}

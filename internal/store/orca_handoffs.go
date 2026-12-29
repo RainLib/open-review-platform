@@ -11,10 +11,18 @@ import (
 
 // A current PR is a candidate only. The decision re-reads all identity and
 // evidence rows under locks, including the exact receipt shown to the operator.
-const handoffReport = `SELECT jsonb_build_object('handoffs',coalesce(jsonb_agg(x),'[]')) FROM (
+const handoffReport = `SELECT jsonb_build_object('collaborations',coalesce((SELECT jsonb_agg(c) FROM (
+ SELECT t.id task_id,t.repository,t.origin_number,d.run_id,d.node_name,live.subject,live.version,live.file_count,live.conflicts,live.converged,
+ live.personal_at,live.cloud_at,ch.accepting,ch.heartbeat>now()-interval '15 seconds' AND a.locked_until>now() online
+ FROM orca_live_worktrees live JOIN orca_collaboration_hosts ch ON ch.attempt_id=live.attempt_id
+ JOIN agent_task_attempts a ON a.id=ch.attempt_id JOIN agent_tasks t ON t.id=a.task_id
+ JOIN agent_orca_dispatches d ON d.attempt_id=a.id
+ WHERE t.tenant_id=$1 AND ($3::uuid IS NULL OR t.id=$3)
+ ORDER BY live.conflicts DESC,live.id LIMIT 50 OFFSET $2)c),'[]'),'handoffs',coalesce(jsonb_agg(x),'[]')) FROM (
  SELECT h.id,h.task_id,h.requester,h.state,h.final_note,t.repository,t.origin_number,t.revision,t.api_base_url,
  EXISTS(SELECT FROM memberships m WHERE m.tenant_id=t.tenant_id AND m.subject=h.requester AND m.active) member_active,
- b.id receipt,b.branch,b.head_sha,b.decision,b.decision_note,b.mirror_checked_at,
+ live.repository_mode live_repository,live.id live_session,live.version live_version,live.conflicts live_conflicts,live.file_count live_files,live.converged live_converged,live.personal_at live_personal_at,live.cloud_at live_cloud_at,
+ h.cloud_plan_id,b.cloud_requested_at,b.snapshot_sha256,b.id receipt,b.branch,b.head_sha,b.decision,b.decision_note,b.mirror_checked_at,
  CASE WHEN b.mirror_state='matched' AND b.mirror_checked_at<now()-interval '10 minutes' THEN 'stale' ELSE b.mirror_state END mirror,
  b.review_run,b.review_number,coalesce((SELECT jsonb_agg(jsonb_build_object('run',r.id,'number',j.review_number,'review',r.state,'gate',g.conclusion,'ci',c.state,'checked',c.observed_at) ORDER BY r.created_at DESC)
  FROM review_requests q JOIN review_runs r ON r.request_id=q.id AND q.current_run_id=r.id
@@ -24,8 +32,9 @@ const handoffReport = `SELECT jsonb_build_object('handoffs',coalesce(jsonb_agg(x
  WHERE q.tenant_id=t.tenant_id AND q.installation_id=t.installation_id AND q.repository=t.repository AND q.api_base_url=t.api_base_url
  AND r.head_sha=b.head_sha AND j.head_sha=b.head_sha AND j.head_ref=b.branch AND j.base_ref=t.source_base_ref),'[]') reviews
  FROM agent_handoff_requests h JOIN agent_tasks t ON t.id=h.task_id
+ LEFT JOIN orca_live_worktrees live ON live.handoff_id=h.id
  LEFT JOIN LATERAL (SELECT * FROM orca_personal_receipts WHERE handoff_id=h.id AND action='report' ORDER BY created_at DESC,id DESC LIMIT 1)b ON true
- WHERE t.tenant_id=$1 AND h.state IN ('ready','reconciling','terminated','accepted','reassigned') AND ($3::uuid IS NULL OR t.id=$3)
+ WHERE t.tenant_id=$1 AND h.state IN ('ready','reconciling','terminated','accepted','reassigned','cloud') AND ($3::uuid IS NULL OR t.id=$3)
  ORDER BY h.final_at IS NULL DESC,h.created_at DESC,h.id LIMIT 50 OFFSET $2)x`
 
 func resolveHandoff(ctx context.Context, tx pgx.Tx, tenant uuid.UUID, actor string, in OperationsCommand) error {
@@ -52,6 +61,15 @@ func resolveHandoff(ctx context.Context, tx pgx.Tx, tenant uuid.UUID, actor stri
 	if receipt != in.Receipt || state != in.Phase {
 		return ErrConflict
 	}
+	if in.Action != "handoff_end" && in.Action != "handoff_reassign" {
+		var live bool
+		if e = tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM orca_live_worktrees WHERE handoff_id=$1)", in.ID).Scan(&live); e != nil {
+			return e
+		}
+		if live {
+			return ErrConflict
+		}
+	}
 	final := "terminated"
 	switch in.Action {
 	case "handoff_reassign":
@@ -67,6 +85,11 @@ func resolveHandoff(ctx context.Context, tx pgx.Tx, tenant uuid.UUID, actor stri
 			return ErrConflict
 		}
 		final = "reassigned"
+	case "handoff_cloud":
+		if state != "ready" || receipt == uuid.Nil || decision != "" || !fresh {
+			return ErrConflict
+		}
+		return returnToCloud(ctx, tx, t, in, actor, subject, branch, head)
 	case "handoff_end":
 	case "handoff_return", "handoff_accept":
 		if state != "ready" || receipt == uuid.Nil || decision != "" || actor == subject {

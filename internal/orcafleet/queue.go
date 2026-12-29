@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/RainLib/open-review-platform/internal/skillset"
+	"github.com/RainLib/open-review-platform/internal/worktreesync"
 	"io"
 	"net/url"
 	"os"
@@ -31,7 +32,7 @@ const (
 	resultFile     = "patch.json"
 	liveFile       = "active.json"
 	MaxPatchBytes  = 2 << 20
-	maxTicketBytes = 192 << 10
+	maxTicketBytes = 512 << 10
 	maxResultBytes = 3 << 20
 )
 
@@ -73,6 +74,8 @@ var sha = regexp.MustCompile("^[a-f0-9]{40}([a-f0-9]{24})?$")
 // Ticket contains no provider or callback credentials. It is created by the
 // sandbox adapter only after its ordinary signed Start gate.
 type Ticket struct {
+	Snapshot      *worktreesync.Snapshot        `json:"worktree_snapshot,omitempty"`
+	SyncStart     string                        `json:"sync_start,omitempty"`
 	PreferredNode string                        `json:"preferred_node,omitempty"`
 	RequiredNode  string                        `json:"required_node,omitempty"`
 	Skills        skillset.Bundle               `json:"skills,omitempty"`
@@ -95,7 +98,16 @@ type Ticket struct {
 	Deadline  time.Time `json:"deadline"`
 }
 
+func (t Ticket) StartSHA() string {
+	if t.Snapshot != nil {
+		return t.SyncStart
+	}
+	return t.BaseSHA
+}
 func (t Ticket) valid() bool {
+	if t.Snapshot == nil && t.SyncStart != "" || t.Snapshot != nil && (t.Origin != "issue" || !t.Snapshot.Valid() || t.Snapshot.Base != t.BaseSHA || len(t.SyncStart) != 40 || !sha.MatchString(t.SyncStart) || !strings.Contains(t.Plan, t.Snapshot.Marker())) {
+		return false
+	}
 	if !t.Skills.Valid() || t.PreferredNode != "" && !nodeID.MatchString(t.PreferredNode) {
 		return false
 	}
@@ -135,6 +147,9 @@ func (q *Queue) AwaitPatch(ctx context.Context, t Ticket, bind func(Receipt) err
 	}
 	if t.Run != "" && t.Run != q.route.Run {
 		return nil, fmt.Errorf("approved Run mismatch")
+	}
+	if t.Snapshot != nil && !q.syncReady() {
+		return nil, fmt.Errorf("selected Orca node has no active worktree sync bridge")
 	}
 	if (q.node == nil && q.Ready() != nil) || !q.assigned(t) || q.route.Repository != t.Repository || q.route.Agent != t.Agent || !t.valid() || !time.Now().Before(t.Deadline) {
 		return nil, fmt.Errorf("invalid or expired approved Orca handoff")
@@ -283,7 +298,7 @@ func loadTicket(dir string) (Ticket, error) {
 	if err := privateDirectory(dir); err != nil {
 		return t, err
 	}
-	if err := readJSON(filepath.Join(dir, TicketFile), maxTicketBytes, &t); err != nil {
+	if err := readJSON(filepath.Join(dir, TicketFile), worktreesync.SubmissionBody, &t); err != nil {
 		return t, err
 	}
 	if err := hydrateTicket(dir, &t); err != nil {

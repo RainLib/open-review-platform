@@ -1,12 +1,27 @@
 import { randomUUID } from 'node:crypto'
 import type { RunCLI } from './cli.ts'
-import { activateTree, checkRoute, findTrees, resolveRoute, treeAddress, treeSessions, type NativeTree, type Route } from './native.ts'
+import {
+  activateTree,
+  checkRoute,
+  findTrees,
+  resolveRoute,
+  treeAddress,
+  treeSessions,
+  type NativeTree,
+  type Route,
+} from './native.ts'
 import { cloudView } from './overview.ts'
 import type { Inbox, InboxOptions, Lookup, OpenResult, SessionResult } from './protocol'
 import { personal, StaleSelection, whileAssigned, type AssignedIssue } from './snapshot.ts'
 
 type Selection = { issue: AssignedIssue; choices: Map<string, NativeTree> }
-type Snapshot = { key: string; environment: string; route: Route | null; issues: Map<string, AssignedIssue>; selection?: Selection }
+type Snapshot = {
+  key: string
+  environment: string
+  route: Route | null
+  issues: Map<string, AssignedIssue>
+  selection?: Selection
+}
 
 function failure(error: unknown): { status: 'stale' | 'unavailable' } {
   return { status: error instanceof StaleSelection ? 'stale' : 'unavailable' }
@@ -17,21 +32,35 @@ function failure(error: unknown): { status: 'stale' | 'unavailable' } {
 export class EmployeeInbox {
   private snapshot?: Snapshot
   private readonly run: RunCLI
-  constructor(run: RunCLI) { this.run = run }
+  constructor(run: RunCLI) {
+    this.run = run
+  }
 
   async refresh(options: InboxOptions, signal?: AbortSignal): Promise<Inbox> {
     const environment = options.environment.trim() || 'local'
     const state: Snapshot = { key: randomUUID(), environment, route: null, issues: new Map() }
     this.snapshot = state
-    const [github, gitlab, route] = await Promise.all([
-      personal(this.run, 'github', options.github),
-      personal(this.run, 'gitlab', options.gitlab),
-      resolveRoute(this.run, environment).catch(() => null)
+    const labs = [
+      ...new Set(
+        options.gitlab
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+      ),
+    ]
+    if (labs.length > 5) throw new Error('Too many instances')
+    if (!labs.length) labs.push('')
+    const [results, route] = await Promise.all([
+      Promise.all([
+        personal(this.run, 'github', options.github, options.pages?.[0]),
+        ...labs.map((host, i) => personal(this.run, 'gitlab', host, options.pages?.[i + 1])),
+      ]),
+      resolveRoute(this.run, environment).catch(() => null),
     ])
     if (state !== this.snapshot || signal?.aborted) throw new StaleSelection()
     state.route = route
-    state.issues = new Map([...github.issues, ...gitlab.issues])
-    return { key: state.key, environment, sources: [github.source, gitlab.source] }
+    state.issues = new Map(results.flatMap((r) => [...r.issues]))
+    return { key: state.key, environment, sources: results.map((r) => r.source) }
   }
 
   dismiss(snapshot?: string) {
@@ -79,7 +108,13 @@ export class EmployeeInbox {
 
   private async verifyReference(route: Route, issue: AssignedIssue, tree: NativeTree, selector: string) {
     const found = await findTrees(this.run, route, issue, selector)
-    if (found.truncated || found.trees.length !== 1 || found.trees[0].id !== tree.id || found.trees[0].host !== tree.host) throw new StaleSelection()
+    if (
+      found.truncated ||
+      found.trees.length !== 1 ||
+      found.trees[0].id !== tree.id ||
+      found.trees[0].host !== tree.host
+    )
+      throw new StaleSelection()
   }
 
   async sessions(key: string, signal?: AbortSignal): Promise<SessionResult> {

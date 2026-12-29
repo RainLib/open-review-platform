@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/RainLib/open-review-platform/internal/worktreesync"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -117,8 +118,9 @@ func (q *Queue) Resume() error {
 }
 
 type pulse struct {
-	RouteSHA string
-	At       time.Time
+	SyncCapable bool `json:"worktree_sync,omitempty"`
+	RouteSHA    string
+	At          time.Time
 }
 
 func (q *Queue) Ready() error {
@@ -156,11 +158,21 @@ func (c *Client) Register(ctx context.Context, q *Queue) error {
 	if err := c.Preflight(ctx, q.route); err != nil {
 		return err
 	}
-	return replaceJSON(q.root, "registered.json", pulse{q.route.hash(), time.Now().UTC()})
+	return replaceJSON(q.root, "registered.json", pulse{RouteSHA: q.route.hash(), At: time.Now().UTC()})
 }
 
-func (q *Queue) heartbeat() error {
-	return replaceJSON(q.root, "bridge.json", pulse{q.route.hash(), time.Now().UTC()})
+func (q *Queue) heartbeat() error { return q.beat(false) }
+func (q *Queue) beat(sync bool) error {
+	return replaceJSON(q.root, "bridge.json", pulse{RouteSHA: q.route.hash(), At: time.Now().UTC(), SyncCapable: sync})
+}
+func (c *Client) heartbeat(ctx context.Context, q *Queue) error {
+	check, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	return q.beat(worktreesync.RepositoryReady(check, c.SyncRepository, q.route.APIBase, q.route.Name))
+}
+func (q *Queue) syncReady() bool {
+	var p pulse
+	return readJSON(filepath.Join(q.root, "bridge.json"), 1024, &p) == nil && p.RouteSHA == q.route.hash() && p.SyncCapable && time.Since(p.At) >= 0 && time.Since(p.At) <= 30*time.Second
 }
 func replaceJSON(root, name string, value any) error {
 	f, err := os.CreateTemp(root, ".pulse-")

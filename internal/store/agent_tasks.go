@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/RainLib/open-review-platform/internal/skillset"
+	"github.com/RainLib/open-review-platform/internal/worktreesync"
 	"net/url"
 	"reflect"
 	"strconv"
@@ -903,10 +904,6 @@ func (s *PostgresStore) CreateAgentTaskPlan(ctx context.Context, actor, tenantSl
 	if input.Sections != nil {
 		sections = input.Sections.Normalized()
 	}
-	sectionsJSON, err := json.Marshal(sections)
-	if err != nil {
-		return domain.AgentTaskPlan{}, fmt.Errorf("encode agent task plan sections: %w", err)
-	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return domain.AgentTaskPlan{}, fmt.Errorf("begin agent task plan: %w", err)
@@ -949,8 +946,27 @@ func (s *PostgresStore) CreateAgentTaskPlan(ctx context.Context, actor, tenantSl
 		return domain.AgentTaskPlan{}, err
 	}
 	var nextRevision int
-	if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(revision),0)+1 FROM agent_task_plans WHERE task_id=$1`, taskID).Scan(&nextRevision); err != nil {
+	var checkpoint string
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(revision),0)+1,
+ COALESCE((array_agg(sections->>'personal_checkpoint' ORDER BY revision DESC))[1],'')
+ FROM agent_task_plans WHERE task_id=$1`, taskID).Scan(&nextRevision, &checkpoint); err != nil {
 		return domain.AgentTaskPlan{}, err
+	}
+	// A plan edit must neither forge nor discard an approved handback reference.
+	if sections.PersonalCheckpoint != "" && sections.PersonalCheckpoint != checkpoint {
+		return domain.AgentTaskPlan{}, ErrInvalidAgentTaskPlan
+	}
+	if checkpoint != "" {
+		sections.PersonalCheckpoint = checkpoint
+		revised := domain.AgentTaskPlanInput{Sections: &sections}
+		if !revised.Valid() {
+			return domain.AgentTaskPlan{}, ErrInvalidAgentTaskPlan
+		}
+		summary = revised.CanonicalSummary()
+	}
+	sectionsJSON, err := json.Marshal(sections)
+	if err != nil {
+		return domain.AgentTaskPlan{}, fmt.Errorf("encode agent task plan sections: %w", err)
 	}
 	digest := sha256.Sum256([]byte(summary))
 	result, err := scanAgentTaskPlan(tx.QueryRow(ctx, `INSERT INTO agent_task_plans(task_id,revision,summary,sections,plan_sha256,created_by) VALUES($1,$2,$3,$4,$5,$6) RETURNING `+agentTaskPlanColumns, taskID, nextRevision, summary, sectionsJSON, hex.EncodeToString(digest[:]), actor))
@@ -2084,6 +2100,22 @@ func (s *PostgresStore) LoadAgentTaskAttemptTarget(ctx context.Context, attemptI
 		return domain.AgentTaskAttemptTarget{}, fmt.Errorf("load approved agent plan target: %w", err)
 	}
 	target := domain.AgentTaskAttemptTarget{Attempt: attempt, Task: task, Plan: plan}
+	if plan.Sections.PersonalCheckpoint != "" {
+		var data []byte
+		var hash string
+		err = s.pool.QueryRow(ctx, `SELECT r.worktree_snapshot,r.snapshot_sha256
+ FROM agent_handoff_requests h JOIN agent_task_plans p ON p.id=h.cloud_plan_id AND p.task_id=h.task_id
+ JOIN orca_personal_receipts r ON r.handoff_id=h.id AND r.decision='cloud'
+ WHERE h.task_id=$1 AND h.state='cloud' AND p.revision<=$2 ORDER BY p.revision DESC LIMIT 1`, task.ID, plan.Revision).Scan(&data, &hash)
+		if err != nil {
+			return domain.AgentTaskAttemptTarget{}, err
+		}
+		var snap worktreesync.Snapshot
+		if json.Unmarshal(data, &snap) != nil || !snap.Valid() || snap.Digest() != hash || snap.Base != task.SourceBaseSHA || !strings.Contains(plan.Sections.PersonalCheckpoint, snap.Marker()) {
+			return domain.AgentTaskAttemptTarget{}, ErrInvalidAgentTaskPlan
+		}
+		target.Snapshot = &snap
+	}
 	target.WorkPlanOrca, err = s.loadWorkPlanOrcaBinding(ctx, task)
 	if err != nil {
 		return target, err

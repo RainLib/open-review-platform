@@ -174,7 +174,7 @@ func TestFleetResourceLimits(t *testing.T) {
 			t.Fatal(cpu)
 		}
 	}
-	if replaceJSON(a.root, "bridge.json", pulse{a.route.hash(), time.Now().Add(-time.Minute)}) != nil || q.Ready() == nil {
+	if replaceJSON(a.root, "bridge.json", pulse{RouteSHA: a.route.hash(), At: time.Now().Add(-time.Minute)}) != nil || q.Ready() == nil {
 		t.Fatal("stale node accepted")
 	}
 	if q.PublicationReady(tk.AttemptID) == nil {
@@ -329,4 +329,114 @@ func TestFleetPressureAndSoftAffinity(t *testing.T) {
 		t.Fatal(err)
 	}
 	choose("alpha")
+}
+
+func TestElasticRegion(t *testing.T) {
+	q, task, a, b := fleetFixture(t, "active")
+	q.fleet.WarmNodes = 1
+	q.fleet.PreferredRegion = "east"
+	q.fleet.Nodes[0].Region = "west"
+	q.fleet.Nodes[1].Region = "east"
+	p, e := q.choose(task, nil)
+	if e != nil || p.Node != "beta" {
+		t.Fatal("wrong region", p.Node, e)
+	}
+	if e = b.Drain(); e != nil {
+		t.Fatal(e)
+	}
+	p, e = q.choose(task, nil)
+	if e != nil || p.Node != "alpha" {
+		t.Fatal("failed to expand", p.Node, e)
+	}
+	task.Run = b.route.Run
+	if _, e = q.choose(task, nil); e == nil {
+		t.Fatal("pinned run escaped drain")
+	}
+	if e = a.Pause(); e != nil {
+		t.Fatal(e)
+	}
+	task.Run = ""
+	if _, e = q.choose(task, nil); e == nil {
+		t.Fatal("overrode pause")
+	}
+	nodes := []NodeStatus{{State: "ready", Region: "west", Active: 1}, {State: "ready", Region: "east"}}
+	q.fleet.scale(nodes)
+	if nodes[0].Standby {
+		t.Fatal("busy node removed")
+	}
+	nodes[0].Active = 0
+	q.fleet.scale(nodes)
+	if !nodes[0].Standby || nodes[1].Standby {
+		t.Fatal("did not scale in")
+	}
+}
+
+func TestFleetThreeWayHandoff(t *testing.T) {
+	initial, tk, _, _ := fleetFixture(t, "active")
+	f := *initial.fleet
+	extra := f.Nodes[1]
+	extra.Name = "gamma"
+	extra.Route.Run = "run_third"
+	extra.Route.Environment = "third"
+	f.Nodes = append(f.Nodes, extra)
+	f.MaxPlacements = 3
+	q, e := newFleet(t.TempDir(), f)
+	if e != nil {
+		t.Fatal(e)
+	}
+	nodes := make([]*Queue, 3)
+	for i, node := range f.Nodes {
+		nodes[i], e = q.NodeQueue(node.Name)
+		if e != nil || nodes[i].heartbeat() != nil {
+			t.Fatal("heartbeat", e)
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { _, err := q.AwaitPatch(ctx, tk, func(Receipt) error { return nil }); done <- err }()
+	for i, node := range nodes {
+		for !exists(node.AttemptDir(tk.AttemptID), TicketFile) {
+			select {
+			case err := <-done:
+				t.Fatalf("stopped at %d: %v", i, err)
+			case <-ctx.Done():
+				t.Fatal("timeout")
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+		var actual Ticket
+		for j, other := range nodes[:i+1] {
+			actual, e = loadTicket(other.AttemptDir(tk.AttemptID))
+			if e != nil || other.assigned(actual) != (j == i) {
+				t.Fatal("wrong assignment", e, i, j)
+			}
+		}
+		if i == 1 {
+			if e = nodes[0].heartbeat(); e != nil {
+				t.Fatal(e)
+			}
+			changed := tk
+			changed.Number++
+			if _, e = q.reserve(changed, nodes[0]); e == nil {
+				t.Fatal("replaced immutable ticket")
+			}
+		}
+		if i < 2 {
+			if e = node.Drain(); e != nil {
+				t.Fatal(e)
+			}
+		}
+	}
+	report, e := q.Snapshot()
+	if e != nil || report.LastDecision == nil || report.LastDecision.Sequence != 3 || report.LastDecision.PreviousNode != "beta" || report.Nodes[2].AccountActive != 1 || report.Nodes[2].ReservedTokens != 100 {
+		t.Fatal("reservation or history", report, e)
+	}
+	if _, err := q.reserve(tk, nodes[2]); err == nil {
+		t.Fatal("exceeded maximum placements")
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
 }

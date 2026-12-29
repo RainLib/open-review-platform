@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/RainLib/open-review-platform/internal/worktreesync"
 	"io"
 	"log"
 	"net/http"
@@ -368,6 +369,7 @@ func (service *Service) RetryPending(ctx context.Context) {
 func (service *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/open-review/readiness/orca-route", service.probe)
+	mux.HandleFunc("POST /v1/open-review/handback-limits", service.probe)
 	mux.HandleFunc("POST /v1/open-review/health", service.probe)
 	mux.HandleFunc("POST /v1/open-review/readiness", service.probe)
 	mux.HandleFunc("POST /v1/open-review/readiness/orca", service.probe)
@@ -378,7 +380,8 @@ func (service *Service) Handler() http.Handler {
 }
 
 func (service *Service) probe(writer http.ResponseWriter, request *http.Request) {
-	routeProbe := request.URL.Path == "/v1/open-review/readiness/orca-route"
+	limits := request.URL.Path == "/v1/open-review/handback-limits"
+	routeProbe := limits || request.URL.Path == "/v1/open-review/readiness/orca-route"
 	limit := int64(2)
 	if routeProbe {
 		limit = 4096
@@ -401,6 +404,23 @@ func (service *Service) probe(writer http.ResponseWriter, request *http.Request)
 	}
 	if routeProbe {
 		var r domain.OrcaRouteScope
+		if limits {
+			resolver, ok := service.executor.(interface {
+				HandbackLimits(domain.OrcaRouteScope) (worktreesync.Limits, error)
+			})
+			if !ok || json.Unmarshal(body, &r) != nil {
+				writer.WriteHeader(400)
+				return
+			}
+			result, e := resolver.HandbackLimits(r)
+			if e != nil {
+				writer.WriteHeader(503)
+				return
+			}
+			writer.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(writer).Encode(result)
+			return
+		}
 		ready, ok := service.executor.(interface {
 			CheckOrcaRoute(context.Context, domain.OrcaRouteScope) error
 		})
@@ -481,8 +501,8 @@ func (service *Service) checkExecutionReadiness(ctx context.Context) error {
 }
 
 func (service *Service) submit(writer http.ResponseWriter, request *http.Request) {
-	body, err := io.ReadAll(io.LimitReader(request.Body, (1<<20)+1))
-	if err != nil || len(body) > 1<<20 {
+	body, err := io.ReadAll(io.LimitReader(request.Body, worktreesync.SubmissionBody+1))
+	if err != nil || len(body) > worktreesync.SubmissionBody {
 		writeServiceError(writer, http.StatusBadRequest, "invalid request body")
 		return
 	}
@@ -493,7 +513,7 @@ func (service *Service) submit(writer http.ResponseWriter, request *http.Request
 	var submission Submission
 	decoder := json.NewDecoder(strings.NewReader(string(body)))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&submission); err != nil || decoder.Decode(&struct{}{}) != io.EOF || !service.validSubmission(submission) {
+	if err := decoder.Decode(&submission); err != nil || decoder.Decode(&struct{}{}) != io.EOF || !service.validSubmission(submission) || len(body) > 1<<20 && submission.Snapshot == nil {
 		writeServiceError(writer, http.StatusBadRequest, "invalid immutable task submission")
 		return
 	}

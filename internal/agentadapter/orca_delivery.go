@@ -9,6 +9,7 @@ import (
 
 	"github.com/RainLib/open-review-platform/internal/domain"
 	"github.com/RainLib/open-review-platform/internal/orcafleet"
+	"github.com/RainLib/open-review-platform/internal/worktreesync"
 )
 
 type orcaBindingKey struct{}
@@ -30,6 +31,22 @@ func (pipeline Pipeline) importDeliveryCandidate(ctx context.Context, workspace 
 		BaseRef: submission.Task.SourceBaseRef, BaseSHA: strings.ToLower(submission.Task.SourceBaseSHA),
 		PlanSHA: strings.ToLower(submission.Plan.SHA256), Plan: submission.Plan.Summary,
 		Criteria: submission.Plan.AcceptanceCriteria, Agent: submission.Task.ExecutorProfile, Deadline: deadline.UTC(),
+	}
+	if snap := submission.Snapshot; snap != nil {
+		if !validOrcaSubmission(submission) || pipeline.MaxChangedFiles > 0 && len(snap.Paths()) > pipeline.MaxChangedFiles {
+			return &orcaDeliveryFailure{fmt.Errorf("worktree scope mismatch")}
+		}
+		for _, file := range snap.Paths() {
+			if !pipeline.allowedPath(file) {
+				return &orcaDeliveryFailure{fmt.Errorf("worktree path not approved")}
+			}
+		}
+		start, e := snap.Prepare(ctx, workspace, "", "")
+		if e != nil {
+			return &orcaDeliveryFailure{e}
+		}
+		ticket.Snapshot = snap
+		ticket.SyncStart = start
 	}
 	if b := submission.Task.WorkPlanOrca; b != nil {
 		ticket.Run = b.RunID
@@ -140,13 +157,43 @@ func (p Pipeline) checkRoute(attempt string) error {
 	return p.OrcaDelivery.Ready()
 }
 
-func (p Pipeline) CheckOrcaRoute(ctx context.Context, s domain.OrcaRouteScope) error {
+func (p Pipeline) HandbackLimits(s domain.OrcaRouteScope) (worktreesync.Limits, error) {
+	l := worktreesync.DefaultLimits()
+	if err := p.matchRoute(s); err != nil {
+		return l, err
+	}
+	if p.MaxChangedFiles > 0 {
+		l.Files = p.MaxChangedFiles
+	}
+	if p.MaxDiffBytes > 0 {
+		l.Bytes = min(p.MaxDiffBytes, int64(orcafleet.MaxPatchBytes))
+	}
+	l.Verified = true
+	l.Allowed = p.AllowedPaths
+	report, e := p.OrcaDelivery.Snapshot()
+	if e != nil {
+		return l, e
+	}
+	for _, n := range report.Nodes {
+		if n.State == "ready" && n.SyncCapable && (s.Run == "" || n.Run == s.Run) && (s.Node == "" || s.Node == n.Name) {
+			l.Ready++
+		}
+	}
+	return l, nil
+}
+func (p Pipeline) matchRoute(s domain.OrcaRouteScope) error {
 	if p.OrcaDelivery == nil {
 		return fmt.Errorf("managed Orca delivery required")
 	}
 	r := p.OrcaDelivery.Route()
 	if s.Installation.String() != r.Installation || s.Provider != r.Provider || s.Repository != r.Name || s.APIBase != r.APIBase || s.Profile != r.Agent {
 		return fmt.Errorf("Orca route mismatch")
+	}
+	return nil
+}
+func (p Pipeline) CheckOrcaRoute(ctx context.Context, s domain.OrcaRouteScope) error {
+	if e := p.matchRoute(s); e != nil {
+		return e
 	}
 	if err := p.OrcaDelivery.ReadyForTarget(s.Run, s.Node); err != nil {
 		return err

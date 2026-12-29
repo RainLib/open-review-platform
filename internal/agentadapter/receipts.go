@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/RainLib/open-review-platform/internal/worktreesync"
 	"io"
 	"os"
 	"path/filepath"
@@ -15,6 +16,9 @@ import (
 	"github.com/RainLib/open-review-platform/internal/domain"
 	"github.com/google/uuid"
 )
+
+// Include the bounded base64 snapshot and original plan, skill and result metadata.
+const maxReceiptBytes = worktreesync.SubmissionBody + (768 << 10)
 
 // receiptStore retains a single adapter replica's job identity across a
 // process restart. It is not a distributed work queue or an execution sandbox.
@@ -100,7 +104,7 @@ func (store *receiptStore) save(record persistedReceipt) error {
 		return err
 	}
 	encoded, err := json.Marshal(record)
-	if err != nil || len(encoded) > 256<<10 {
+	if err != nil || len(encoded) > maxReceiptBytes {
 		return fmt.Errorf("adapter receipt exceeds its bounded format")
 	}
 	temporary, err := os.CreateTemp(store.dir, ".receipt-")
@@ -168,7 +172,7 @@ func (store *receiptStore) load() ([]persistedReceipt, error) {
 			return nil, err
 		}
 		info, err := os.Lstat(path)
-		if err != nil || !info.Mode().IsRegular() || info.Size() > 256<<10 {
+		if err != nil || !info.Mode().IsRegular() || info.Size() > maxReceiptBytes {
 			return nil, fmt.Errorf("adapter receipt is not a bounded regular file")
 		}
 		file, err := os.Open(path)
@@ -176,7 +180,7 @@ func (store *receiptStore) load() ([]persistedReceipt, error) {
 			return nil, err
 		}
 		var record persistedReceipt
-		decoder := json.NewDecoder(io.LimitReader(file, (256<<10)+1))
+		decoder := json.NewDecoder(io.LimitReader(file, maxReceiptBytes+1))
 		decoder.DisallowUnknownFields()
 		decodeErr := decoder.Decode(&record)
 		if decodeErr == nil {

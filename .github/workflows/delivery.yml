@@ -1,0 +1,35 @@
+name: Delivery CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  isolated:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Prepare test tools
+        run: |
+          echo "$(pg_config --bindir)" >> "$GITHUB_PATH"
+          echo "NODE_PATH=$RUNNER_TEMP/browser/node_modules" >> "$GITHUB_ENV"
+          go mod download
+          npm install --prefix "$RUNNER_TEMP/browser" playwright@1.66.0
+          "$RUNNER_TEMP/browser/node_modules/.bin/playwright" install --with-deps chromium
+          cd apps/web
+          npx -y pnpm@8.14.3 install --frozen-lockfile
+      - name: Run isolated delivery checks
+        run: bash scripts/orca-ci.sh
+      - name: Verify release and rollback
+        run: bash scripts/orca-isolated-release.sh

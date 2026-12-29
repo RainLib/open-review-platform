@@ -1,5 +1,5 @@
 // openreview-orca is an operator-side tool for an explicitly configured
-// handoff. It never reads the control-plane database or provider credentials.
+// handoff. Standby and collaborative bridges use the control database.
 package main
 
 import (
@@ -32,11 +32,23 @@ func main() {
 
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: openreview-orca personal|collect|receive|restore|fleet|check|register|nodes|metrics|drain|pause|resume|serve|verifier|intake|plan|follow|start|status|recover|import|snapshot-dependency [options]")
+		return fmt.Errorf("usage: openreview-orca desktop|personal|collect|receive|restore|fleet|check|register|nodes|metrics|drain|pause|resume|serve|verifier|intake|plan|follow|start|status|recover|import|snapshot-dependency [options]")
 	}
 	action := args[0]
 	switch action {
+	case "desktop":
+		result, err := desktop(ctx, args[1:], os.Stdin)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(result)
 	case "personal":
+		if len(args) > 1 && (args[1] == "login" || args[1] == "refresh" || args[1] == "logout") {
+			if os.Getenv("OPENREVIEW_DESKTOP") == "1" {
+				return fmt.Errorf("use desktop pair, switch or forget for device logins")
+			}
+			return personalLogin(ctx, args[1:], os.Stdin)
+		}
 		p, err := loadPersonalProfile()
 		if err != nil {
 			return err

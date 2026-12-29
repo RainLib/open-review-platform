@@ -27,7 +27,7 @@ const liveAnalysis = `n.tenant_id=t.tenant_id AND n.installation_id=t.installati
 
 func (s *PostgresStore) loadAgentSessions(ctx context.Context, d *domain.AgentTaskDetail, role string) error {
 	var handoff domain.AgentHandoff
-	if err := s.pool.QueryRow(ctx, `SELECT actor,previous_state,created_at FROM agent_task_handoffs WHERE task_id=$1`, d.Task.ID).Scan(&handoff.Actor, &handoff.Previous, &handoff.Created); err == nil {
+	if err := s.pool.QueryRow(ctx, `SELECT actor,previous_state,created_at FROM agent_task_handoffs WHERE task_id=$1 AND returned_at IS NULL`, d.Task.ID).Scan(&handoff.Actor, &handoff.Previous, &handoff.Created); err == nil {
 		d.Handoff = &handoff
 	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return err

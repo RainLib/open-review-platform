@@ -1,5 +1,7 @@
 # Open Review recovery runbooks
 
+- [交付与接入 · P23–P30](orca-delivery-center.md)
+
 [Bot 连接、私有 GitLab 和个人 Orca 接入](bot-connections.md)
 
 

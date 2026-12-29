@@ -1,5 +1,6 @@
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { object, type RunCLI } from './cli'
+import {personal,whileAssigned} from './snapshot'
 import { EmployeeInbox } from './inbox'
 import { activateWith } from './worker'
 import type { Lookup, Provider } from './protocol'
@@ -353,4 +354,37 @@ test('personal queue permits only a bounded list and never renders credentials o
     const q = await worker.request('inbox.personal', { offset: 0 })
     assert.deepEqual(q, { subject: 'employee', tasks: [{ id: task, label: 'team/repo #42', state: '可接手', command: 'openreview-orca personal bind ' + task }] })
   } finally { await worker.deactivate() }
+})
+
+test('GitLab paths and ports isolate identical assignments, including pagination and readback',async()=>{
+ const seen:string[]=[]
+ const host='forge.example.test:8443'
+ const run:RunCLI=async (_tool,args)=>{
+  if(args[0]==='config'){assert.equal(args.at(-1),host);return 'engineer'}
+  assert.equal(args[2],host)
+  const url=args.at(-1)!
+  seen.push(url)
+  if(url.endsWith('/user'))return {id:101,username:'engineer'}
+  const root=url.split('/api/v4/')[0]
+  const item={...row('gitlab',1),web_url:root+'/team/project/-/issues/1'}
+  if(url.endsWith('/projects/91/issues/1'))return item
+  return [item,{...item,web_url:'https://'+host+'/foreign/team/project/-/issues/1'}]
+ }
+ for(const prefix of ['SiteA','site-b']){
+  const base='https://'+host+'/'+prefix
+  const data=await personal(run,'gitlab',base+'/',2)
+  assert.equal(data.source.status,'ready')
+  assert.equal(data.source.issues.length,1)
+  assert.equal(data.source.page,2)
+  const selected=data.issues.get(data.source.issues[0].key)!
+  assert.equal(await whileAssigned(run,selected,async()=>1),1)
+  assert.ok(seen.some(url=>url.endsWith('&page=2')))
+  assert.ok(seen.some(url=>url.endsWith('/projects/91/issues/1')))
+  assert.ok(seen.every(url=>url.startsWith(base+'/api/v4/')))
+  seen.length=0
+ }
+ for(const bad of ['http://'+host,host+'/../x',host+'/x%2Fy',host+'/x?y',host+'/x#y']){
+  assert.equal((await personal(run,'gitlab',bad)).source.status,'unavailable')
+ }
+ assert.equal(seen.length,0)
 })

@@ -66,7 +66,7 @@ openreview-orca intake --source /private/aggregate.json --route /private/route.j
 
 - 子单选择 `triage` 可等发单成功后再分流。控制台记录操作者、分流版本和理由。退回时补充需求，人工时核对实际指派，自动时继续独立的代码计划审批。自动任务入场后不能用旧版本覆盖分流。
 - 每次执行锁定上游的执行记录、head SHA 和 PR/MR 地址。调度、续租、业务答复、发布检查点及完成时检查依赖，沿全部祖先核对。上游新增返工、提交变化或 Provider 观察超过 10 分钟会阻止依赖方继续。先刷新上游并完成必要的再审和验收，旧尝试不能换用新提交。已经写出的远端分支仍须人工核对。
-- 人工项放在依赖图的末端。实际指派已回读后，管理员在 Work Plan 的子项中核对 PR/MR 与 Issue 的对应关系，填写编号、完整 head SHA、每条验收条件的验证结果和证据位置。接口为 `POST /v1/tenants/{slug}/work-plans/{planID}/items/{itemID}/human-evidence`，传 `request_id`、`plan_sha256`、`revision`（分流版本）、`number`、`head_sha` 和按条件排序的 `evidence` 数组。
+- 人工项有下游时另需[独立放行](orca-delivery-center.md)。实际指派已回读后，管理员在 Work Plan 的子项中核对 PR/MR 与 Issue 的对应关系，填写编号、完整 head SHA、每条验收条件的验证结果和证据位置。接口为 `POST /v1/tenants/{slug}/work-plans/{planID}/items/{itemID}/human-evidence`，传 `request_id`、`plan_sha256`、`revision`（分流版本）、`number`、`head_sha` 和按条件排序的 `evidence` 数组。
 - 系统核对仓库、当前审查、通过的合并门禁和零阻断项，保存签收人及审查 ID。新审查或改派会让旧记录失效。控制台读取当前状态，父单下次汇总时展示链接、SHA 和是否需重验。签收不证明独立 CI 或实际合并，也不解锁自动下游。
 
 ## 3. 回答业务问题与停用 Bot

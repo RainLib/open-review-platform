@@ -1,4 +1,5 @@
 "use client";
+import { CheckpointFiles } from "./manifest";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
@@ -417,12 +418,13 @@ export function TaskDetail({
                 </h3>
                 {!plan.sections?.objective && <p className="whitespace-pre-wrap">{plan.summary}</p>}
                 {Object.entries(plan.sections || {}).map(([k, v]) => (
-                  <div className="oq-proof" key={k}>
+                  <div className="oq-proof scroll-mt-24" key={k} id={k === "personal_checkpoint" ? "personal-checkpoint" : undefined}>
                     <small>
                       {(
                         {
                           objective: tr("目标", "Objective"),
                           scope: tr("范围", "Scope"),
+                          personal_checkpoint: tr("个人回交提交", "Personal checkpoint"),
                           verification: tr("验证方式", "Verification"),
                           unknowns: tr("待确认项", "Unknowns"),
                           risks: tr("风险", "Risks"),
@@ -433,6 +435,7 @@ export function TaskDetail({
                       )[k] || k}
                     </small>
                     <p>{Array.isArray(v) ? v.join("\n") : v}</p>
+                    {canOperate && k === "personal_checkpoint" && typeof v === "string" && <CheckpointFiles org={org} task={t.id} checkpoint={v}/> }
                   </div>
                 ))}
                 <code>{plan.plan_sha256}</code>
@@ -484,6 +487,11 @@ export function TaskDetail({
                   </>
                 )}
               </dl>
+              {approval && plan?.sections?.personal_checkpoint && (
+                <a className="oq-btn" href="#personal-checkpoint">
+                  {tr("审批前核对个人提交", "Inspect personal commit before approval")}
+                </a>
+              )}
               <Question detail={d} />
               {notes.map((n, i) => (
                 <div key={i} className="oq-proof">

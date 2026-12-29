@@ -1,4 +1,5 @@
 "use client";
+import {OrcaDevices} from "./devices";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState, useRef, useEffect, useSyncExternalStore } from "react";
@@ -258,6 +259,7 @@ export function Tasks({ org, data, waiting, view, explicit, delivery }: Props) {
           )}
         </div>
       </div>
+      <OrcaDevices key={org} org={org} />
       {data.source !== "live" && (
         <Notice>
           {data.source === "demo"
