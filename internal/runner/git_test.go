@@ -145,6 +145,8 @@ func TestGitEnvironmentDisablesInteractiveCredentialPrompts(t *testing.T) {
 }
 
 func TestGitEnvironmentClearsCredentialsWithoutInstallationToken(t *testing.T) {
+	t.Setenv("GIT_CONFIG_KEY_1", "core.editor")
+	t.Setenv("GIT_CONFIG_VALUE_1", "vi")
 	environment := gitEnvironment("")
 	if got := environmentValue(environment, "GIT_CONFIG_COUNT"); got != "1" {
 		t.Fatalf("GIT_CONFIG_COUNT=%q, want 1", got)
@@ -153,7 +155,73 @@ func TestGitEnvironmentClearsCredentialsWithoutInstallationToken(t *testing.T) {
 		t.Fatalf("GIT_CONFIG_KEY_0=%q, want credential.helper", got)
 	}
 	if got := environmentValue(environment, "GIT_CONFIG_KEY_1"); got != "" {
-		t.Fatalf("unexpected authenticated header configuration %q", got)
+		t.Fatal("unexpected GIT_CONFIG_KEY_1 without installation token")
+	}
+}
+
+func TestGitEnvironmentReplacesInheritedNumberedConfig(t *testing.T) {
+	parent := map[string]string{
+		"GIT_CONFIG_COUNT":          "3",
+		"GIT_CONFIG_KEY_0":          "color.ui",
+		"GIT_CONFIG_VALUE_0":        "auto",
+		"GIT_CONFIG_KEY_1":          "core.editor",
+		"GIT_CONFIG_VALUE_1":        "vi",
+		"GIT_CONFIG_KEY_2":          "diff.algorithm",
+		"GIT_CONFIG_VALUE_2":        "histogram",
+		"GIT_CONFIG_KEY_42":         "core.pager",
+		"GIT_CONFIG_VALUE_42":       "cat",
+		"GIT_CONFIG_KEY_LABEL":      "not-numbered",
+		"GIT_CONFIG_VALUE_2_SUFFIX": "not-numbered",
+		"RUNNER_TEST_MARKER":        "keep-me",
+	}
+	for _, tc := range []struct{ name, token string }{
+		{"without token", ""},
+		{"with token", "installation-token"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for key, value := range parent {
+				t.Setenv(key, value)
+			}
+			environment := gitEnvironment(tc.token)
+			want := map[string]string{
+				"GIT_CONFIG_COUNT":          "1",
+				"GIT_CONFIG_KEY_0":          "credential.helper",
+				"GIT_CONFIG_VALUE_0":        "",
+				"GIT_CONFIG_KEY_LABEL":      "not-numbered",
+				"GIT_CONFIG_VALUE_2_SUFFIX": "not-numbered",
+				"RUNNER_TEST_MARKER":        "keep-me",
+			}
+			if tc.token != "" {
+				want["GIT_CONFIG_COUNT"] = "2"
+				want["GIT_CONFIG_KEY_1"] = "http.extraHeader"
+				want["GIT_CONFIG_VALUE_1"] = "Authorization: Basic eC1hY2Nlc3MtdG9rZW46aW5zdGFsbGF0aW9uLXRva2Vu"
+			}
+
+			// Inspect every occurrence. A last-value lookup hides duplicates
+			// and cannot distinguish a missing entry from an empty value.
+			seen := make(map[string][]string)
+			for _, entry := range environment {
+				key, value, _ := strings.Cut(entry, "=")
+				if _, tracked := parent[key]; tracked {
+					seen[key] = append(seen[key], value)
+				}
+			}
+			for key, original := range parent {
+				values := seen[key]
+				expected, keep := want[key]
+				switch {
+				case !keep && len(values) != 0:
+					t.Errorf("child inherited %s", key)
+				case keep && len(values) != 1:
+					t.Errorf("child has %d entries for %s, want 1", len(values), key)
+				case keep && values[0] != expected:
+					t.Errorf("unexpected child value for %s", key)
+				}
+				if os.Getenv(key) != original {
+					t.Errorf("parent environment changed for %s", key)
+				}
+			}
+		})
 	}
 }
 

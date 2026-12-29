@@ -7,6 +7,8 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -232,6 +234,9 @@ func (c Checkout) runGit(ctx context.Context, directory, token string, captureSt
 	return string(value), nil
 }
 
+// Match the whole variable name, including indices beyond the inherited count.
+var numberedGitConfigEntry = regexp.MustCompile(`^GIT_CONFIG_(COUNT|(KEY|VALUE)_[0-9]+)=`)
+
 // gitEnvironment makes provider authentication deterministic for unattended
 // runners. A failed or expired provider token must produce a bounded Git
 // error, not wait for an interactive username/password prompt until the
@@ -239,7 +244,7 @@ func (c Checkout) runGit(ctx context.Context, directory, token string, captureSt
 // prevents a host-level helper from reaching outside the installation-token
 // boundary.
 func gitEnvironment(token string) []string {
-	environment := append([]string{}, os.Environ()...)
+	environment := slices.DeleteFunc(os.Environ(), numberedGitConfigEntry.MatchString)
 	environment = append(environment,
 		"GIT_TERMINAL_PROMPT=0",
 		"GCM_INTERACTIVE=Never",
