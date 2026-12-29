@@ -89,6 +89,10 @@ def offline_env(pinned):
     env = dict(os.environ, GOENV="off", GOFLAGS="", GOWORK="off", GOPROXY="off",
                GOSUMDB="off", GONOPROXY="none", GOTOOLCHAIN="local", GOVCS="*:off",
                GOOS=goos, GOARCH=goarch, CGO_ENABLED="0")
+    # Use toolchain defaults for CPU features and experiments, even during target validation.
+    for key in ("GO386", "GOAMD64", "GOARM", "GOARM64", "GOMIPS", "GOMIPS64",
+                "GOPPC64", "GORISCV64", "GOWASM", "GOEXPERIMENT"):
+        env.pop(key, None)
     targets = output("go", "tool", "dist", "list", env=env).decode().splitlines()
     require(f"{goos}/{goarch}" in targets, "Unsupported toolchain image Os/Architecture")
     return env

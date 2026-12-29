@@ -229,6 +229,25 @@ class TestOfflineSources(unittest.TestCase):
             with self.subTest(pinned=pinned), self.assertRaisesRegex(SystemExit, "toolchain image"):
                 verify.offline_env(pinned)
 
+    def test_offline_dependencies_use_default_cpu_features(self):
+        dependency = self.repo / "target"
+        dependency.mkdir()
+        (self.repo / self.files[0]).write_text('package main\nimport _ "example.com/demo/target"\n')
+        for arch, host, feature in (("amd64", {"GOAMD64": "v3"}, "amd64.v3"),
+                                    ("arm64", {"GOARM64": "v8.1"}, "arm64.v8.1")):
+            for tag, allowed in ((feature, False), ("!" + feature, True)):
+                with self.subTest(tag=tag), patch.dict(os.environ, host):
+                    (dependency / "target.go").write_text(f"//go:build {tag}\n\npackage target\n")
+                    env = verify.offline_env(dict(Os="linux", Architecture=arch))
+                    result = subprocess.run(["go", "list", "-mod=readonly", "-deps", "./cmd/demo"],
+                                            cwd=self.repo, env=env, capture_output=True, text=True)
+                    if allowed:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertIn("example.com/demo/target", result.stdout.splitlines())
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("build constraints exclude all Go files", result.stderr)
+
     def test_build_prepares_both_modules_for_pinned_toolchain(self):
         name = "example.org/target"
         proxy = self.file_proxy(name, "//go:build linux && amd64 && !cgo\n\npackage target\n")
@@ -236,9 +255,7 @@ class TestOfflineSources(unittest.TestCase):
         reviewed.mkdir()
         (reviewed / "go.mod").write_bytes((self.repo / "go.mod").read_bytes() + f"require {name} v1.0.0\n".encode())
         host = dict(GOOS="darwin", GOARCH="arm64", CGO_ENABLED="1")
-        with patch.dict(os.environ, **host, GOMODCACHE=str(self.root / "cache"), GOENV="off",
-                        GOPROXY=proxy.as_uri(), GONOPROXY="none", GOSUMDB="off", GOVCS="*:off",
-                        GOFLAGS="", GOWORK="off", GOTOOLCHAIN="local"):
+        with patch.dict(os.environ, self.env, clear=True, **host, GOPROXY=proxy.as_uri()):
             subprocess.run(["go", "mod", "download", name], cwd=reviewed, check=True)
             task = dict(self.task, files=[*self.files, "go.mod", "go.sum"], package="./cmd/demo",
                         repository="team/demo", criterion=["Check tool"])
@@ -258,13 +275,23 @@ class TestOfflineSources(unittest.TestCase):
                     commands.append((cmd, kwargs["env"].copy()))
                 return run(cmd, **kwargs)
 
-            with patch.object(verify, "image_info", return_value=pinned), patch.object(verify, "digest"), \
+            features = dict(GO386="softfloat", GOAMD64="v3", GOARM="6", GOARM64="v8.1",
+                            GOMIPS="softfloat", GOMIPS64="softfloat", GOPPC64="power9",
+                            GORISCV64="rva22u64", GOWASM="satconv", GOEXPERIMENT="invalidexperiment")
+            with patch.dict(os.environ, features), \
+                    patch.object(verify, "image_info", return_value=pinned), patch.object(verify, "digest"), \
                     patch.object(subprocess, "run", side_effect=run_until_docker):
+                before = dict(os.environ)
                 with self.assertRaisesRegex(RuntimeError, "reached Docker build"):
                     verify.build(args, self.root)
-            self.assertEqual({k: os.environ[k] for k in host}, host)
+                self.assertEqual(dict(os.environ), before)
+            self.assertIn(["go", "tool", "dist", "list"], [cmd for cmd, _ in commands])
             self.assertEqual(sum(cmd[1:3] == ["mod", "vendor"] for cmd, _ in commands), 2)
+            self.assertEqual(sum(cmd[1] == "list" for cmd, _ in commands), 2)
             for cmd, env in commands:
+                self.assertFalse(features.keys() & env.keys(), cmd)
+                self.assertEqual(env["GOMODCACHE"], before["GOMODCACHE"])
+                self.assertEqual(env["PATH"], before["PATH"])
                 self.assertEqual((env["GOOS"], env["GOARCH"], env["CGO_ENABLED"]), ("linux", "amd64", "0"), cmd)
                 self.assertEqual(env["GOPROXY"], "off")
             self.assertTrue((self.root / "build/modules/vendor" / name / "keep.go").is_file())
@@ -282,9 +309,7 @@ class TestOfflineSources(unittest.TestCase):
         existing = base / "orcaverifierimports"
         existing.mkdir()
         (existing / "existing.go").write_text("package existing\n")
-        with patch.dict(os.environ, GOMODCACHE=str(self.root / "cache"), GOFLAGS="", GOENV="off",
-                        GOTOOLCHAIN="local", GOPROXY=proxy.as_uri(), GOSUMDB="off", GOWORK="off",
-                        GONOPROXY="none", GOVCS="*:off"):
+        with patch.dict(os.environ, self.env, clear=True, GOPROXY=proxy.as_uri()):
             subprocess.run(["go", "mod", "download", "example.com/demo/cmd/internal/keep"], cwd=base, check=True)
             (base / "go.mod").write_bytes(updated + b"require example.org/old v1.0.0\n")
             (base / self.files[0]).write_text(
