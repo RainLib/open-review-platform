@@ -48,7 +48,7 @@ def write_profile(path, entry):
         f.write(encoded({"version": 1, "entries": [entry]}) + b"\n")
 
 
-def export_base(repo, base, dest):
+def export_base(env, repo, base, dest):
     # Copy regular Git blobs by object ID. Ignore working-tree contents,
     # archive attributes, local checkout filters and untracked files.
     listing = git(repo, "ls-tree", "-rz", base, "--", "go.mod", "go.sum", "cmd", "internal", "pkg")
@@ -74,7 +74,7 @@ def export_base(repo, base, dest):
         proc.stdin.close()
         require(proc.wait() == 0, "Base export failed")
     manifests = module_bytes(dest)
-    vendor(dest)
+    vendor(env, dest)
     require(module_bytes(dest) == manifests, "Vendoring changed the frozen base")
 
 
@@ -82,9 +82,16 @@ def module_bytes(root):
     return {n: (root / n).read_bytes() for n in ("go.mod", "go.sum") if (root / n).is_file()}
 
 
-def offline_env():
-    return dict(os.environ, GOENV="off", GOFLAGS="", GOWORK="off", GOPROXY="off",
-                GOSUMDB="off", GONOPROXY="none", GOTOOLCHAIN="local", GOVCS="*:off")
+def offline_env(pinned):
+    goos, goarch = pinned.get("Os"), pinned.get("Architecture")
+    require(all(isinstance(s, str) and re.fullmatch("[a-z0-9]+", s) for s in (goos, goarch)),
+            "Missing or invalid toolchain image Os or Architecture")
+    env = dict(os.environ, GOENV="off", GOFLAGS="", GOWORK="off", GOPROXY="off",
+               GOSUMDB="off", GONOPROXY="none", GOTOOLCHAIN="local", GOVCS="*:off",
+               GOOS=goos, GOARCH=goarch, CGO_ENABLED="0")
+    targets = output("go", "tool", "dist", "list", env=env).decode().splitlines()
+    require(f"{goos}/{goarch}" in targets, "Unsupported toolchain image Os/Architecture")
+    return env
 
 
 def import_lines(imports):
@@ -110,8 +117,7 @@ def package_header(source):
     return source[:name.end()] + b"\n"
 
 
-def vendor(dest, imports=(), scoped_imports=()):
-    env = offline_env()
+def vendor(env, dest, imports=(), scoped_imports=()):
     module = json.loads(output("go", "mod", "edit", "-json", env=env, cwd=dest))
     require(all(r["New"].get("Version") for r in module.get("Replace") or []),
             "Local module replacements are outside the frozen source")
@@ -149,7 +155,7 @@ def bind_modules(task, directory, imports):
     return snapshots
 
 
-def prepare_modules(base, dest, snapshots, imports, replaced=(), files=()):
+def prepare_modules(env, base, dest, snapshots, imports, replaced=(), files=()):
     dest.mkdir()
     (dest / ".keep").touch()
     if not snapshots:
@@ -189,9 +195,8 @@ def prepare_modules(base, dest, snapshots, imports, replaced=(), files=()):
             require(before.get(n) != data, "Declared module file did not change")
             (root / n).write_bytes(data)
             (dest / n).write_bytes(data)
-        module = vendor(root, imports, scoped_imports)
-        prior = json.loads(output("go", "mod", "edit", "-json", cwd=base,
-                                  env=dict(os.environ, GOENV="off", GOFLAGS="", GOWORK="off", GOTOOLCHAIN="local")))
+        module = vendor(env, root, imports, scoped_imports)
+        prior = json.loads(output("go", "mod", "edit", "-json", cwd=base, env=env))
         require(module["Module"] == prior["Module"], "Cannot change the module identity")
         require(module_bytes(root) == {**before, **snapshots}, "Incomplete module snapshot")
         tree = root / "vendor"
@@ -219,6 +224,7 @@ def build(args, stage):
             "Use an explicit local toolchain tag")
     pinned = image_info(args.toolchain)
     require(pinned["Id"] == args.toolchain_id, "Unexpected local toolchain")
+    env = offline_env(pinned)
     entry = dict(provider=args.provider, api_base_url=args.api_base_url, repository=task["repository"],
                  image_id=args.toolchain_id, argv=["/verify-go"], criterion_report_required=True,
                  timeout_seconds=300, go_task=task)
@@ -227,8 +233,8 @@ def build(args, stage):
     digest(args.cli, stage / "validation.json")
     context = stage / "build"
     context.mkdir()
-    export_base(args.repo, task["base"], context / "base")
-    prepare_modules(context / "base", context / "modules", snapshots, args.imports,
+    export_base(env, args.repo, task["base"], context / "base")
+    prepare_modules(env, context / "base", context / "modules", snapshots, args.imports,
                     args.replace_imports_from, task["files"])
     schema = ROOT / "task.go"
     if not schema.exists():

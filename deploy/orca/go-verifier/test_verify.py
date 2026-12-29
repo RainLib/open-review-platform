@@ -3,6 +3,7 @@ from pathlib import Path
 import os
 import stat
 import subprocess
+from types import SimpleNamespace
 from unittest.mock import patch
 import zipfile
 import tempfile
@@ -16,6 +17,8 @@ class TestOfflineSources(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+        self.env = verify.offline_env(dict(Os="linux", Architecture="amd64"))
+        self.env["GOMODCACHE"] = str(self.root / "cache")
         self.repo = self.root / "source"
         self.repo.mkdir()
         self.git("init", "-q")
@@ -43,7 +46,7 @@ class TestOfflineSources(unittest.TestCase):
         impl.write_text("local edit")
         (self.repo / "cmd/demo/untracked.go").write_text("untracked")
         base = self.root / "base"
-        verify.export_base(self.repo, self.base, base)
+        verify.export_base(self.env, self.repo, self.base, base)
         self.assertNotIn("print", (base / self.files[0]).read_text())
         self.assertEqual([f.name for f in (base / "cmd/demo").iterdir()], ["main.go"])
         folder = self.root / "work"
@@ -84,12 +87,12 @@ class TestOfflineSources(unittest.TestCase):
         with (self.repo / "go.mod").open("a") as f:
             f.write("replace example.com/other => ../other\n")
         with self.assertRaisesRegex(SystemExit, "Local module"):
-            verify.export_base(self.repo, self.commit(), self.root / "base")
+            verify.export_base(self.env, self.repo, self.commit(), self.root / "base")
 
     def test_reject_base_symlink(self):
         (self.repo / "cmd/demo/link").symlink_to("../../go.mod")
         with self.assertRaisesRegex(SystemExit, "base entry"):
-            verify.export_base(self.repo, self.commit(), self.root / "base")
+            verify.export_base(self.env, self.repo, self.commit(), self.root / "base")
 
     def test_reviewed_manifests_are_frozen(self):
         reviewed = self.root / "approved"
@@ -106,20 +109,20 @@ class TestOfflineSources(unittest.TestCase):
         self.assertEqual(len(task["module_files"]["go.mod"]), 64)
         manifest.write_bytes(b"changed")
         base = self.root / "base"
-        verify.export_base(self.repo, self.base, base)
+        verify.export_base(self.env, self.repo, self.base, base)
         original = (base / "go.mod").read_bytes()
-        verify.prepare_modules(base, self.root / "result", snapshot, [])
+        verify.prepare_modules(self.env, base, self.root / "result", snapshot, [])
         self.assertEqual((self.root / "result/go.mod").read_bytes(), desired)
         self.assertEqual((base / "go.mod").read_bytes(), original)
         with self.assertRaisesRegex(SystemExit, "did not change"):
-            verify.prepare_modules(base, self.root / "same", {"go.mod": original}, [])
+            verify.prepare_modules(self.env, base, self.root / "same", {"go.mod": original}, [])
         with self.assertRaisesRegex(SystemExit, "module identity"):
-            verify.prepare_modules(base, self.root / "other", {"go.mod": b"module example.com/x\n"}, [])
+            verify.prepare_modules(self.env, base, self.root / "other", {"go.mod": b"module example.com/x\n"}, [])
         with self.assertRaisesRegex(SystemExit, "Local module"):
-            verify.prepare_modules(base, self.root / "local",
+            verify.prepare_modules(self.env, base, self.root / "local",
                                    {"go.mod": desired + b"replace example.org/pkg => ../other\n"}, [])
         with self.assertRaisesRegex(SystemExit, "Invalid dependency"):
-            verify.prepare_modules(base, self.root / "invalid", snapshot, ["../pkg"])
+            verify.prepare_modules(self.env, base, self.root / "invalid", snapshot, ["../pkg"])
         manifest.unlink()
         manifest.symlink_to(self.repo / "go.mod")
         with self.assertRaisesRegex(SystemExit, "Invalid module file"):
@@ -128,7 +131,7 @@ class TestOfflineSources(unittest.TestCase):
     def test_removed_imports_only_from_approved_files(self):
         base = self.root / "base"
         # A frozen base that used a module absent from the new graph.
-        verify.export_base(self.repo, self.base, base)
+        verify.export_base(self.env, self.repo, self.base, base)
         next_mod = (base / "go.mod").read_bytes()
         (base / "go.mod").write_bytes(next_mod + b"require example.org/old v1.0.0\n")
         source = base / self.files[0]
@@ -136,16 +139,16 @@ class TestOfflineSources(unittest.TestCase):
         before = source.read_bytes()
         delta = {"go.mod": next_mod}
         with self.assertRaisesRegex(SystemExit, "retained and new external imports"):
-            verify.prepare_modules(base, self.root / "missing", delta, [], [self.files[0]], self.files)
+            verify.prepare_modules(self.env, base, self.root / "missing", delta, [], [self.files[0]], self.files)
         replacement = [self.files[0] + "="]
-        verify.prepare_modules(base, self.root / "without", delta, [], replacement, self.files)
+        verify.prepare_modules(self.env, base, self.root / "without", delta, [], replacement, self.files)
         self.assertEqual(source.read_bytes(), before)
         self.assertEqual((self.root / "without/go.mod").read_bytes(), next_mod)
         self.assertFalse((self.root / "without/vendor/example.org/old").exists())
         with self.assertRaisesRegex(SystemExit, "changed Go file"):
-            verify.prepare_modules(base, self.root / "other", delta, [], replacement, [])
+            verify.prepare_modules(self.env, base, self.root / "other", delta, [], replacement, [])
         with self.assertRaisesRegex(SystemExit, "reviewed module change"):
-            verify.prepare_modules(base, self.root / "code", {}, [], [self.files[0]], self.files)
+            verify.prepare_modules(self.env, base, self.root / "code", {}, [], [self.files[0]], self.files)
 
     def test_underscore_import_component(self):
         name = "example.org/lib/_generated"
@@ -175,7 +178,7 @@ class TestOfflineSources(unittest.TestCase):
 
     def test_imported_single_file_package_remains_visible(self):
         base = self.root / "base"
-        verify.export_base(self.repo, self.base, base)
+        verify.export_base(self.env, self.repo, self.base, base)
         (base / self.files[0]).write_text(
             'package main\nimport _ "example.com/demo/internal/helper"\nfunc main() {}\n')
         name = "internal/helper/helper.go"
@@ -184,13 +187,13 @@ class TestOfflineSources(unittest.TestCase):
         source.write_text('package helper\nimport _ "example.org/old"\n')
         updated = (base / "go.mod").read_bytes()
         (base / "go.mod").write_bytes(updated + b"require example.org/old v1.0.0\n")
-        verify.prepare_modules(base, self.root / "only", {"go.mod": updated}, [], [name + "="], [name])
+        verify.prepare_modules(self.env, base, self.root / "only", {"go.mod": updated}, [], [name + "="], [name])
         self.assertIn("example.org/old", source.read_text())
         self.assertEqual((self.root / "only/go.mod").read_bytes(), updated)
 
     def test_replaced_generator_keeps_build_constraint(self):
         base = self.root / "base"
-        verify.export_base(self.repo, self.base, base)
+        verify.export_base(self.env, self.repo, self.base, base)
         folder = base / "internal/demo"
         folder.mkdir(parents=True)
         (folder / "library.go").write_text("package demo\n")
@@ -200,24 +203,79 @@ class TestOfflineSources(unittest.TestCase):
         self.assertEqual(verify.package_header(src), header)
         (base / name).write_bytes(src)
         updated = (base / "go.mod").read_bytes() + b"// reviewed\n"
-        verify.prepare_modules(base, self.root / "generator", {"go.mod": updated}, [], [name + "="], [name])
+        verify.prepare_modules(self.env, base, self.root / "generator", {"go.mod": updated}, [], [name + "="], [name])
         self.assertEqual((base / name).read_bytes(), src)
         with self.assertRaisesRegex(SystemExit, "Invalid dependency import"):
-            verify.prepare_modules(base, self.root / "bad", {"go.mod": updated}, [], [name + "=../bad"], [name])
+            verify.prepare_modules(self.env, base, self.root / "bad", {"go.mod": updated}, [], [name + "=../bad"], [name])
 
-    def test_replaced_file_keeps_its_only_retained_import(self):
-        # Build a local file proxy and cache so this exercises actual offline vendoring.
+    def file_proxy(self, name, source):
         proxy = self.root / "proxy"
-        version = proxy / "example.com/demo/cmd/internal/keep/@v"
+        version = proxy / name / "@v"
         version.mkdir(parents=True)
-        module = "module example.com/demo/cmd/internal/keep\n\ngo 1.23.0\n"
+        module = f"module {name}\n\ngo 1.23.0\n"
         (version / "v1.0.0.mod").write_text(module)
         (version / "v1.0.0.info").write_text('{"Version":"v1.0.0","Time":"2025-02-01T00:00:00Z"}')
         with zipfile.ZipFile(version / "v1.0.0.zip", "w") as archive:
-            archive.writestr("example.com/demo/cmd/internal/keep@v1.0.0/go.mod", module)
-            archive.writestr("example.com/demo/cmd/internal/keep@v1.0.0/keep.go", "package keep\n")
+            archive.writestr(f"{name}@v1.0.0/go.mod", module)
+            archive.writestr(f"{name}@v1.0.0/keep.go", source)
+        return proxy
+
+    def test_toolchain_target_validation(self):
+        env = verify.offline_env(dict(Os="freebsd", Architecture="arm64"))
+        self.assertEqual((env["GOOS"], env["GOARCH"], env["CGO_ENABLED"]), ("freebsd", "arm64", "0"))
+        for pinned in ({"Architecture": "amd64"}, {"Os": "linux"}, dict(Os="", Architecture="amd64"),
+                       dict(Os="linux", Architecture=42), dict(Os="linux", Architecture="amd64\n"),
+                       dict(Os="darwin", Architecture="386")):
+            with self.subTest(pinned=pinned), self.assertRaisesRegex(SystemExit, "toolchain image"):
+                verify.offline_env(pinned)
+
+    def test_build_prepares_both_modules_for_pinned_toolchain(self):
+        name = "example.org/target"
+        proxy = self.file_proxy(name, "//go:build linux && amd64 && !cgo\n\npackage target\n")
+        reviewed = self.root / "approved"
+        reviewed.mkdir()
+        (reviewed / "go.mod").write_bytes((self.repo / "go.mod").read_bytes() + f"require {name} v1.0.0\n".encode())
+        host = dict(GOOS="darwin", GOARCH="arm64", CGO_ENABLED="1")
+        with patch.dict(os.environ, **host, GOMODCACHE=str(self.root / "cache"), GOENV="off",
+                        GOPROXY=proxy.as_uri(), GONOPROXY="none", GOSUMDB="off", GOVCS="*:off",
+                        GOFLAGS="", GOWORK="off", GOTOOLCHAIN="local"):
+            subprocess.run(["go", "mod", "download", name], cwd=reviewed, check=True)
+            task = dict(self.task, files=[*self.files, "go.mod", "go.sum"], package="./cmd/demo",
+                        repository="team/demo", criterion=["Check tool"])
+            args = SimpleNamespace(repo=self.repo, task=self.root / "task.json", module_dir=reviewed,
+                                   imports=[name], replace_imports_from=[self.files[0] + "=" + name],
+                                   oracle=None, cli="unused", provider="github", api_base_url="https://api.github.com",
+                                   toolchain="go:local", toolchain_id="sha256:" + "a" * 64, out=self.root / "out")
+            args.task.write_text(json.dumps(task))
+            pinned = dict(Id=args.toolchain_id, Os="linux", Architecture="amd64")
+            run = subprocess.run
+            commands = []
+
+            def run_until_docker(cmd, **kwargs):
+                if cmd[0] == "docker":
+                    raise RuntimeError("reached Docker build")
+                if cmd[0] == "go":
+                    commands.append((cmd, kwargs["env"].copy()))
+                return run(cmd, **kwargs)
+
+            with patch.object(verify, "image_info", return_value=pinned), patch.object(verify, "digest"), \
+                    patch.object(subprocess, "run", side_effect=run_until_docker):
+                with self.assertRaisesRegex(RuntimeError, "reached Docker build"):
+                    verify.build(args, self.root)
+            self.assertEqual({k: os.environ[k] for k in host}, host)
+            self.assertEqual(sum(cmd[1:3] == ["mod", "vendor"] for cmd, _ in commands), 2)
+            for cmd, env in commands:
+                self.assertEqual((env["GOOS"], env["GOARCH"], env["CGO_ENABLED"]), ("linux", "amd64", "0"), cmd)
+                self.assertEqual(env["GOPROXY"], "off")
+            self.assertTrue((self.root / "build/modules/vendor" / name / "keep.go").is_file())
+            self.assertEqual(verify.module_bytes(self.root / "build/base"), verify.module_bytes(self.repo))
+            self.assertEqual(verify.module_bytes(self.root / "build/modules"), verify.module_bytes(reviewed))
+
+    def test_replaced_file_keeps_its_only_retained_import(self):
+        # Build a local file proxy and cache so this exercises actual offline vendoring.
+        proxy = self.file_proxy("example.com/demo/cmd/internal/keep", "package keep\n")
         base = self.root / "base"
-        verify.export_base(self.repo, self.base, base)
+        verify.export_base(self.env, self.repo, self.base, base)
         updated = (base / "go.mod").read_bytes() + b"require example.com/demo/cmd/internal/keep v1.0.0\n"
         (base / "go.mod").write_bytes(updated)
         # A real package may already use the name once reserved for the import seed.
@@ -231,14 +289,14 @@ class TestOfflineSources(unittest.TestCase):
             (base / "go.mod").write_bytes(updated + b"require example.org/old v1.0.0\n")
             (base / self.files[0]).write_text(
                 'package main\nimport _ "example.org/old"\nimport _ "example.com/demo/cmd/internal/keep"\nfunc main() {}\n')
-            verify.prepare_modules(base, self.root / "mixed", {"go.mod": updated}, ["fmt"],
+            verify.prepare_modules(self.env, base, self.root / "mixed", {"go.mod": updated}, ["fmt"],
                                    [self.files[0] + "=example.com/demo/cmd/internal/keep"], self.files)
             extra = "cmd/demo/added.go"
-            verify.prepare_modules(base, self.root / "added", {"go.mod": updated}, [],
+            verify.prepare_modules(self.env, base, self.root / "added", {"go.mod": updated}, [],
                                    [self.files[0] + "=", extra + "=example.com/demo/cmd/internal/keep"],
                                    [*self.files, extra])
             (base / self.files[0]).write_text("//go:build ignore\n\npackage main\nfunc main() {}\n")
-            verify.prepare_modules(base, self.root / "activated", {"go.mod": updated}, [],
+            verify.prepare_modules(self.env, base, self.root / "activated", {"go.mod": updated}, [],
                                    [self.files[0] + "=example.com/demo/cmd/internal/keep"], self.files)
         self.assertTrue((self.root / "activated/vendor/example.com/demo/cmd/internal/keep/keep.go").is_file())
         self.assertTrue((self.root / "added/vendor/example.com/demo/cmd/internal/keep/keep.go").is_file())
