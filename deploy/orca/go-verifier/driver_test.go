@@ -1,7 +1,9 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -71,5 +73,91 @@ func TestRegressionEvidence(t *testing.T) {
 	writeFile(task.Files[0], "package main\nfunc main( ) {}\n")
 	if got := h.tests(task); got.Pass || got.Note != "gofmt failed" {
 		t.Fatalf("wanted format failure: %+v", got)
+	}
+}
+
+func TestChangedTestsBelongToTheirPackage(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("GOWORK", "off")
+	t.Setenv("GOENV", "off")
+	t.Setenv("GOFLAGS", "-mod=vendor")
+	t.Setenv("GOPROXY", "off")
+	t.Setenv("GOTOOLCHAIN", "local")
+	job := goverify.Task{Package: "./cmd/demo", AdditionalPackages: []string{"./internal/lib"}, Files: []string{"cmd/demo/a_test.go", "internal/lib/b_test.go"}}
+	write := func(name, src string) {
+		t.Helper()
+		file := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(src), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.mod", "module example.org/two\n\ngo 1.25.0\n")
+	write("cmd/demo/main.go", "package main\nfunc main() {}\n")
+	write("internal/lib/lib.go", "package lib\n")
+	header := "\n\nimport \"testing\"\n\nfunc TestSame(t *testing.T) "
+	write(job.Files[0], "package main"+header+"{}\n")
+	h := Harness{Dir: dir}
+	for _, body := range []string{"{ t.Skip() }", "{ t.Fatal() }", "{}"} {
+		write(job.Files[1], "package lib"+header+body+"\n")
+		got := h.tests(job)
+		if got.Pass != (body == "{}") || (!got.Pass && !strings.Contains(got.Note, "./internal/lib")) {
+			t.Fatalf("%s: %+v", body, got)
+		}
+	}
+	write("internal/lib/old_test.go", "package lib"+header+"{}\n")
+	write(job.Files[1], "//go:build excluded\n\npackage lib"+header+"{}\n")
+	if got := h.tests(job); got.Pass || !strings.Contains(got.Note, "inactive regression") {
+		t.Fatal(got)
+	}
+}
+
+func TestApprovedModuleOverlay(t *testing.T) {
+	checkout, approved, target := t.TempDir(), t.TempDir(), t.TempDir()
+	root, err := os.OpenRoot(checkout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err = os.Mkdir(filepath.Join(approved, "vendor"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Mkdir(filepath.Join(target, "vendor"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	save(filepath.Join(target, "vendor/stale"), []byte("old"), 0600)
+	save(filepath.Join(approved, "vendor/modules.txt"), []byte("new"), 0600)
+	job := goverify.Task{ModuleFiles: map[string]string{}}
+	for _, name := range []string{"go.mod", "go.sum"} {
+		data := []byte("reviewed " + name)
+		job.ModuleFiles[name] = fmt.Sprintf("%x", sha256.Sum256(data))
+		save(filepath.Join(approved, name), data, 0600)
+		save(filepath.Join(checkout, name), data, 0600)
+	}
+	for name := range job.ModuleFiles {
+		file := filepath.Join(checkout, name)
+		data := get(file)
+		save(file, []byte("unexpected"), 0600)
+		if installModules(job, root, approved, target) {
+			t.Fatal("accepted a modified manifest")
+		}
+		if err := os.Remove(file); err != nil {
+			t.Fatal(err)
+		}
+		if installModules(job, root, approved, target) {
+			t.Fatal("accepted a missing manifest")
+		}
+		save(file, data, 0600)
+	}
+	if !installModules(job, root, approved, target) {
+		t.Fatal("approved module overlay was rejected")
+	}
+	if _, err := os.Stat(filepath.Join(target, "vendor/stale")); !os.IsNotExist(err) {
+		t.Fatal("old vendor tree retained")
+	}
+	if string(get(filepath.Join(target, "vendor/modules.txt"))) != "new" {
+		t.Fatal("missing vendor")
 	}
 }

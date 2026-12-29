@@ -73,18 +73,99 @@ def export_base(repo, base, dest):
                 f.write(data)
         proc.stdin.close()
         require(proc.wait() == 0, "Base export failed")
+    manifests = module_bytes(dest)
+    vendor(dest)
+    require(module_bytes(dest) == manifests, "Vendoring changed the frozen base")
+
+
+def module_bytes(root):
+    return {n: (root / n).read_bytes() for n in ("go.mod", "go.sum") if (root / n).is_file()}
+
+
+def vendor(dest, imports=()):
     env = dict(os.environ, GOENV="off", GOFLAGS="", GOWORK="off", GOPROXY="off",
                GOSUMDB="off", GONOPROXY="none", GOTOOLCHAIN="local", GOVCS="*:off")
     module = json.loads(output("go", "mod", "edit", "-json", env=env, cwd=dest))
     require(all(r["New"].get("Version") for r in module.get("Replace") or []),
             "Local module replacements are outside the frozen source")
+    # Verify the operator's local cache before copying dependency sources.
+    subprocess.run(["go", "mod", "verify"], cwd=dest, env=env, check=True, stdout=subprocess.DEVNULL)
+    if imports:
+        # Only the operator supplies import paths. Force the offline resolver
+        # to include packages not yet imported by the frozen source.
+        require(len(imports) <= 128 and all(
+            re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._~-]*(/[A-Za-z0-9][A-Za-z0-9._~-]*)*", p)
+            for p in imports), "Invalid dependency import")
+        seed = dest / "orcaverifierimports"
+        seed.mkdir()
+        (seed / "deps.go").write_text("package seed\n" + "".join(
+            'import _ "' + p + '"\n' for p in sorted(set(imports))))
+        subprocess.run(["go", "list", "-mod=readonly", "-deps", "./orcaverifierimports"],
+                       cwd=dest, env=env, check=True, stdout=subprocess.DEVNULL)
     subprocess.run(["go", "mod", "vendor"], cwd=dest, env=env, check=True)
+    return module
+
+
+def bind_modules(task, directory, imports):
+    names = {"go.mod", "go.sum"}.intersection(task["files"])
+    require(bool(directory) == bool(names) and (names or not imports),
+            "Provide --module-dir only for declared go.mod or go.sum changes")
+    if not names:
+        return {}
+    require(not directory.is_symlink() and directory.is_dir()
+            and {p.name for p in directory.iterdir()} == names,
+            "Expected only the changed module files")
+    snapshots = {}
+    for name in sorted(names):
+        src = directory / name
+        require(not src.is_symlink() and src.is_file() and src.stat().st_size <= 512 << 10,
+                "Invalid module file")
+        snapshots[name] = src.read_bytes()
+    task["module_files"] = {k: hashlib.sha256(v).hexdigest() for k, v in snapshots.items()}
+    return snapshots
+
+
+def prepare_modules(base, dest, snapshots, imports, replaced=(), files=()):
+    dest.mkdir()
+    (dest / ".keep").touch()
+    if not snapshots:
+        require(not replaced, "Replacing imports requires a reviewed module change")
+        return
+    with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
+        root = Path(temp) / "source"
+        shutil.copytree(base, root, ignore=shutil.ignore_patterns("vendor"))
+        # An old source file may still import a package removed by the new
+        # graph. Omit only its old imports from dependency discovery. The
+        # control and the compilation checkout both keep the original tree.
+        for name in replaced:
+            path = Path(name)
+            require(name in files and not path.is_absolute() and ".." not in path.parts
+                    and path.suffix == ".go" and (root / path).is_file(),
+                    "Expected a changed Go file from the base")
+            (root / path).unlink()
+        before = module_bytes(root)
+        for n, data in snapshots.items():
+            require(before.get(n) != data, "Declared module file did not change")
+            (root / n).write_bytes(data)
+            (dest / n).write_bytes(data)
+        module = vendor(root, imports)
+        prior = json.loads(output("go", "mod", "edit", "-json", cwd=base,
+                                  env=dict(os.environ, GOENV="off", GOFLAGS="", GOWORK="off", GOTOOLCHAIN="local")))
+        require(module["Module"] == prior["Module"], "Cannot change the module identity")
+        require(module_bytes(root) == {**before, **snapshots}, "Incomplete module snapshot")
+        tree = root / "vendor"
+        tree.mkdir(exist_ok=True)
+        shutil.move(tree, dest / "vendor")
 
 
 def build(args, stage):
     require(not args.out.exists(), "Use a new private output directory")
     task = json.loads(args.task.read_bytes())
-    require(set(task) == {"repository", "base", "package", "files", "criterion"}, "Invalid task keys")
+    require(set(task) - {"additional_packages"} == {"repository", "base", "package", "files", "criterion"},
+            "Invalid task keys")
+    if task.get("additional_packages") == []:
+        del task["additional_packages"]  # Same encoding as Go's omitempty.
+    snapshots = bind_modules(task, args.module_dir, args.imports)
     require(bool(args.oracle) == (len(task["criterion"]) > 1),
             "Provide a trusted oracle for the behavioral criteria only")
     require(re.fullmatch(IMAGE, args.toolchain_id), "Pin the local toolchain ID")
@@ -101,6 +182,8 @@ def build(args, stage):
     context = stage / "build"
     context.mkdir()
     export_base(args.repo, task["base"], context / "base")
+    prepare_modules(context / "base", context / "modules", snapshots, args.imports,
+                    args.replace_imports_from, task["files"])
     schema = ROOT / "task.go"
     if not schema.exists():
         schema = ROOT.parents[2] / "internal/goverify/task.go"
@@ -125,6 +208,7 @@ def build(args, stage):
     binding = dict(verification_profile_sha256=digest(args.cli, profile), image_id=image,
                    allowed_paths=task["files"], max_changed_files=len(task["files"]),
                    toolchain_id=args.toolchain_id, base=task["base"],
+                   module_files=task.get("module_files", {}), packages=[task["package"], *task.get("additional_packages", [])],
                    oracle_sha256=hashlib.sha256((context / "oracle.go").read_bytes()).hexdigest())
     (args.out / "binding.json").write_bytes(encoded(binding) + b"\n")
     print(json.dumps(binding, indent=2))
@@ -148,7 +232,11 @@ def checkout(repo, task, head, folder, baseline):
         require(row.startswith(b"100644 blob "), "Missing or irregular Go source")
         target = folder / name
         target.parent.mkdir(parents=True, exist_ok=True)
-        for parent in (target.parent, target.parent.parent):
+        # Only nested package directories need traversal. Preserve the writable
+        # mount and private stage even when the file is a root manifest.
+        for parent in target.parents:
+            if parent == folder:
+                break
             parent.chmod(0o755)
         data = git(repo, "cat-file", "blob", head + ":" + name)
         require(len(data) <= 512 << 10, "Oversized Go file")
@@ -174,6 +262,8 @@ def replay(args, stage):
            "--pids-limit=256", "--memory=4g", "--cpus=2", "--tmpfs=/tmp:rw,nosuid,size=268435456",
            "-e", "HOME=/tmp", "--mount", "type=bind,src=" + str(folder) + ",dst=/work",
            "--workdir=/work", "--entrypoint=/verify-go", "-i", image]
+    if baseline:
+        cmd.append("--baseline")
     cid = stage / "container.id"
     cmd[2:2] = ["--cidfile", str(cid)]
     try:
@@ -205,6 +295,11 @@ def main():
     create = commands.add_parser("build")
     create.add_argument("--task", type=Path, required=True)
     create.add_argument("--oracle", type=Path, help="Reviewed Go checker from the operator")
+    create.add_argument("--module-dir", type=Path, help="Private directory of reviewed changed manifests")
+    create.add_argument("--import", dest="imports", action="append", default=[],
+                        help="Additional approved third-party import to vendor offline (repeatable)")
+    create.add_argument("--replace-imports-from", action="append", default=[], metavar="FILE",
+                        help="Ignore old imports in a changed file when vendoring a removed dependency")
     create.add_argument("--provider", choices=["github", "gitlab"], required=True)
     create.add_argument("--api-base-url", required=True)
     create.add_argument("--toolchain", required=True)

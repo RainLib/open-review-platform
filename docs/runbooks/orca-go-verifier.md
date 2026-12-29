@@ -1,6 +1,6 @@
-# Orca 单包 Go 编码验证
+# Orca 单包与多包 Go 编码验证
 
-适用于一个已批准的仓库、一个冻结的提交和一个 `./cmd/<名称>` 包。服务端发布包在 `go-verifier/` 中提供构建和复验工具。个人桌面包不携带构建工具。启用前仍须按 [Orca 交付手册](orca-delivery.md) 核对路由、审批和沙箱。
+适用于一个已批准的仓库、一个冻结的提交和同一 Go 模块中的一个 `./cmd/<名称>` 主命令及其配套包。服务端发布包在 `go-verifier/` 中提供构建和复验工具。个人桌面包不携带构建工具。启用前仍须按 [Orca 交付手册](orca-delivery.md) 核对路由、审批和沙箱。
 
 ## 准备验证任务
 
@@ -31,7 +31,30 @@ func (h Harness) oracle(scratch string) []Outcome {
 }
 ```
 
-`h.Tool` 是候选程序，`/opt/control` 是基线程序。命令执行目录为离线模块，标准输出有大小限制，标准错误不进入平台证据。证据应简短且不含配置内容。默认模板仅处理常规 Go 源文件和测试文件，每份改动的测试文件至少要有一个真正运行并通过的顶层测试。只修改命令包文件，依赖变更、工作区依赖、多包、文件删除或重命名要另设验证方案。
+`h.Tool` 是候选程序，`/opt/control` 是基线程序。命令执行目录为离线模块，标准输出有大小限制，标准错误不进入平台证据。证据应简短且不含配置内容。默认模板仅处理常规 Go 源文件和测试文件，每份改动的测试文件至少要有一个真正运行并通过的顶层测试。文件删除、重命名、跨模块工作区依赖及本地 replace 仍需单独的验证方案。
+
+## 多包和模块依赖
+
+单包任务可以沿用原配置。使用 `additional_packages` 添加最多 15 个明确的包路径，位于 `cmd/`、`internal/` 或 `pkg/` 下。按字节排序，不能重复或使用通配符。主命令和每个配套包都需要至少一个改动的测试文件。各包分别执行构建、格式检查、go vet 和 go test，跨包同名测试不能替代当前包的测试。构建标签排除的测试文件也不能作为执行证据。
+
+```json
+{
+  "repository": "team/tools",
+  "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "package": "./cmd/report",
+  "additional_packages": ["./internal/format"],
+  "files": ["cmd/report/main.go", "cmd/report/main_test.go", "go.mod", "go.sum", "internal/format/format.go", "internal/format/format_test.go"],
+  "criterion": ["全部包编译、格式、静态检查和测试通过，依赖与审核清单一致"]
+}
+```
+
+有依赖变更时，在工作树外准备私有目录。只放拟变更的根级 `go.mod` 和/或 `go.sum`，名称须逐项列在 `files` 中。核对模块版本、校验和、替换指令及传递依赖。提前准备可信 Go 缓存，审核后锁定文件字节，包含换行。构建命令添加 `--module-dir "$PRIVATE/manifests"`，对尚未被基线源码引用的外部包逐个追加 `--import`，例如 `--import golang.org/x/mod/modfile`。包路径由运维审核。缺少依赖时先在受控环境备齐缓存。
+
+删除或替换依赖时，旧源码可能还引用了被移除的模块。对每个需要更新导入的原有文件使用 `--replace-imports-from internal/format/format.go`，该文件必须列入任务。构建候选 vendor 时会忽略这个文件的旧导入。用 `--import` 补齐仅来自该文件的所有保留和新增外部导入。原始基线保留旧代码和旧依赖，交付仍须包含该文件并通过完整编译和回归。
+
+工具分别为基线与审核后的清单离线生成 vendor，保留原始基线用于对照。新清单必须能够离线解析保留的基线源码及指定导入。构建会拒绝模块身份变化、本地替换、额外文件或解析过程中需要改写的审批清单。只改包代码时省略两个依赖参数。工作区中未受审批的 vendor、go.work、替换目录或额外文件不能作为交付输入。
+
+在 `binding.json` 和 `profiles.json` 中核对 `module_files` 的 SHA-256。运行时验证镜像比对清单的原始字节，并使用镜像内的审核副本与离线依赖。改版本、改校验和或重排依赖都需要重建镜像及审批绑定。不要从候选代码生成审批快照。
 
 ## 构建和回放
 
@@ -56,7 +79,7 @@ verify_go_task replay --profile "$PRIVATE/new/profiles.json" --head "$HEAD_SHA"
 
 ## 接入和恢复
 
-1. 核对新目录内 `binding.json` 和私有 `profiles.json`。确认 CLI 计算的规范摘要一致。镜像和任务限定了仓库、基线、路径及验收条件，变更时重新构建和核验。
+1. 核对新目录内 `binding.json` 和私有 `profiles.json`。确认 CLI 计算的规范摘要一致。镜像和任务限定了仓库、基线、包、清单、路径及验收条件，变更时重新构建和核验。
 2. 排空节点并备份原有配置。将单条配置挂载到适配器，按 binding.json 设置 `AGENT_ADAPTER_SANDBOX_IMAGE_ID`、`AGENT_ADAPTER_ALLOWED_PATHS`（逗号分隔）、`AGENT_ADAPTER_MAX_CHANGED_FILES`。更新节点与适配器共同使用的路由摘要。重启受影响服务，核对注册、健康和容量。
 3. 适配器在派发前核对基线和条件，验证前核对实际变更路径。镜像再次核对固化任务。旧的无 go_task 配置保持原有输入格式。构建工具不会自动放宽准入、批准任务或执行合并。
 4. 回滚时停用新适配器，成组恢复先前的镜像、验证配置、路径限制和路由摘要，重新注册并检查原有回执。回滚到不认识 go_task 的平台版本前须先恢复兼容配置。
