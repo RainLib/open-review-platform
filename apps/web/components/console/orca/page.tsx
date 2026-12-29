@@ -10,6 +10,7 @@ import {
 } from "@/lib/control-api";
 import { Governance } from "./governance";
 import { Tasks } from "./tasks";
+import { configuredPublicControlPlaneURL } from "@/lib/public-control-plane-url";
 import { Operations } from "./operations";
 
 export async function OrcaPage({
@@ -18,7 +19,7 @@ export async function OrcaPage({
   waiting,
 }: {
   org: string;
-  query: { task?: string; cursor?: string; view?: string; filter?: string };
+  query: { task?: string; cursor?: string; view?: string; filter?: string; devices?: string };
   waiting: TaskQueue;
 }) {
   const view = typeof query.view === "string" ? query.view : "";
@@ -89,6 +90,8 @@ export async function OrcaPage({
       key={[org, waiting, cursor, view, query.filter].join("/")}
       {...{ org, data, waiting, view }}
       explicit={!!task}
+      devicesOpen={query.devices === "1"}
+      publicAPI={configuredPublicControlPlaneURL()}
       delivery={query.filter === "delivery"}
     />
   );

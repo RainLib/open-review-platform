@@ -20,7 +20,7 @@ import { taskTrace, taskURL } from "@/lib/agent-flow";
 import { formatTime } from "@/lib/format";
 import type { AgentTaskDetail } from "@/lib/control-api";
 import { AssignmentHistory } from "../agent-task-flow";
-import { PlanControls, TaskSessions, AcceptanceControls } from "../agent-work-manager";
+import { PlanControls, TaskSessions, AcceptanceControls, AutomationControls } from "../agent-work-manager";
 import { useUiLanguage } from "../ui-language-context";
 import {
   Empty,
@@ -32,6 +32,7 @@ import {
   taskName,
   useCopy,
   useAdmin,
+  Person,
   useRefresh,
   Tag,
 } from "./shared";
@@ -276,7 +277,7 @@ export function TaskDetail({
               <strong>{event.title}</strong>
               <small>{formatTime(event.at, lang)}</small>
             </div>
-            <code>{event.ref}</code>
+            {event.ref && <details><summary>{tr("查看记录标识","Record reference")}</summary><code>{event.ref}</code></details>}
           </li>
         ))}
       </ol>
@@ -396,18 +397,12 @@ export function TaskDetail({
               </div>
               <Progress detail={d} />
               {canOperate && <Link className="oq-btn" href={root+"?view=runtime&section=events&task="+encodeURIComponent(t.id)}>{tr("查看实时事件", "Live events")}</Link>}
-              {attempt?.orca && (
-                <code>
-                  {attempt.orca.node}　/　{attempt.orca.run_id}　/　{attempt.orca.dispatch_id}
-                </code>
-              )}
-              {d.sessions?.map((s) => (
-                <p key={s.id}>
-                  <code>
-                    {s.controller} · {s.node} · {s.id}
-                  </code>
-                </p>
-              ))}
+              {attempt?.orca && <p>{tr("执行节点","Node")} · {attempt.orca.node}</p>}
+              {(attempt?.orca || !!d.sessions?.length) && <details>
+                <summary>{tr("调度与会话详情","Dispatch and session details")}</summary>
+                {attempt?.orca && <p><code>{attempt.orca.run_id} / {attempt.orca.dispatch_id}</code></p>}
+                {d.sessions?.map(s=><p key={s.id}><code>{s.controller} · {s.node} · {s.id}</code></p>)}
+              </details>}
               {d.execution_block && <Notice>{d.execution_block.message}</Notice>}
             </section>
             {approval && plan && (
@@ -438,7 +433,7 @@ export function TaskDetail({
                     {canOperate && k === "personal_checkpoint" && typeof v === "string" && <CheckpointFiles org={org} task={t.id} checkpoint={v}/> }
                   </div>
                 ))}
-                <code>{plan.plan_sha256}</code>
+                <details><summary>{tr("计划摘要值","Plan digest")}</summary><code>{plan.plan_sha256}</code></details>
               </section>
             )}
             {release && (
@@ -455,6 +450,7 @@ export function TaskDetail({
                 ))}
               </section>
             )}
+            {d.acceptance && <AutomationControls {...controls} disabled={!canOperate}/>}
             {timeline}
           </div>
           {!result && (
@@ -477,13 +473,13 @@ export function TaskDetail({
               </div>
               <dl className="oq-dl">
                 <dt>{tr("跟进人", "Following")}</dt>
-                <dd>{t.flow?.assignee || t.requested_by}</dd>
+                <dd><Person name={t.flow?.assignee || t.requested_by} /></dd>
                 <dt>{tr("指定处理人", "Handler")}</dt>
-                <dd>{t.flow?.handler || "—"}</dd>
+                <dd><Person name={t.flow?.handler}/></dd>
                 {approval && (
                   <>
                     <dt>{tr("计划拟定人", "Author")}</dt>
-                    <dd>{plan?.created_by}</dd>
+                    <dd><Person name={plan?.created_by}/></dd>
                   </>
                 )}
               </dl>

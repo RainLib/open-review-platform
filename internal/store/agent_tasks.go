@@ -3751,6 +3751,15 @@ func (s *PostgresStore) SaveAgentTaskPolicy(ctx context.Context, actor, tenantSl
 	if input.Workflow != nil {
 		workflow = *input.Workflow
 	}
+	// An update from a legacy client cannot transfer standing authority to
+	// the last policy editor. It can still disable execution immediately.
+	if workflow.MergeRules != nil && workflow.MergeRules.Automatic {
+		if input.Workflow == nil && input.Mode != "manual" {
+			workflow = domain.AgentWorkflowPolicy{}
+		} else if role != "owner" || input.Workflow == nil {
+			return domain.AgentTaskPolicy{}, ErrForbidden
+		}
+	}
 	if !workflow.Valid() {
 		return domain.AgentTaskPolicy{}, ErrInvalidAgentTask
 	}

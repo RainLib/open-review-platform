@@ -10,9 +10,9 @@ type Device = {
   expires_at: string;
   state: "pending" | "confirming" | "online" | "offline" | "revoked" | "expired";
 };
-export function OrcaDevices({ org }: { org: string }) {
+export function OrcaDevices({ org, initiallyOpen, publicAPI }: { org: string; initiallyOpen?: boolean; publicAPI?: string }) {
   const tr = useCopy();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(initiallyOpen === true);
   const [name, setName] = useState("");
   const [confirm, setConfirm] = useState("");
   const [devices, setDevices] = useState<Device[]>([]);
@@ -89,6 +89,8 @@ export function OrcaDevices({ org }: { org: string }) {
   };
   return (
     <details
+      id="orca-devices"
+      open={open}
       className="oq-panel"
       style={{
         padding: "12px 16px",
@@ -110,17 +112,20 @@ export function OrcaDevices({ org }: { org: string }) {
     >
       <summary style={{ cursor: "pointer", fontWeight: 600 }}>
         <Laptop size={16} style={{ display: "inline", marginRight: 8 }} />
-        {tr("我的 Orca 设备", "My Orca devices")}
+        <span>{tr("我的 Orca 设备", "My Orca devices")}</span>　<small>{tr("关联或切换账号", "Pair or switch accounts")}</small>
       </summary>
       {open && (
         <div className="oq-stack" style={{ marginTop: 12 }}>
-          <p>
-            {tr("工作区", "Workspace")} · <b>{org}</b>　
-            {tr(
-              "在 Orca 的「Open Review · 我的任务」中填入控制面 API 地址、工作区和配对码。设备授权有效期为 30 天。",
-              "Enter your control API, workspace and code in the Orca Open Review panel. Device access lasts 30 days.",
-            )}
-          </p>
+          <div className="oq-proof">
+            <b>{tr("将当前网页账号关联到 Orca", "Pair the account signed in here")}</b>
+            <p>{tr("1. 确认已登录目标账号，填写便于识别的设备名，生成配对码。", "1. Sign in with the intended account, name your device and generate a code.")}</p>
+            <p>{tr("2. 在「我的任务 → 切换账号 → 添加账号或工作区」填写以下内容和配对码。", "2. In My tasks → Switch account → Add account or workspace, enter these values and your code.")}</p>
+            <dl className="oq-dl">
+              <dt>{tr("控制面 API", "Control API")}</dt><dd><code>{publicAPI || tr("请向管理员确认外部 API 地址", "Ask your operator for the public API URL")}</code></dd>
+              <dt>{tr("工作区标识", "Workspace")}</dt><dd><code>{org}</code></dd>
+            </dl>
+            <p>{tr("3. 点击「配对并登录」。授权有效期为 30 天。已关联的账号可直接切换，无需重复配对。", "3. Pair and sign in. Access lasts 30 days. Switch saved accounts without pairing again.")}</p>
+          </div>
           <form
             style={{ display: "flex", gap: 8, flexWrap: "wrap" }}
             onSubmit={(e) => {

@@ -38,7 +38,8 @@ func (s *PostgresStore) NextMergePreview(ctx context.Context, scope AgentMergeSc
 	if err != nil {
 		return nil, err
 	}
-	t, err := mergeEvidenceTx(ctx, tx, task, attempt, run)
+	var risk *domain.MergeRiskDecision
+	t, err := mergeEvidenceTx(ctx, tx, task, attempt, run, &risk)
 	state := "observing"
 	var authority []byte
 	if errors.Is(err, ErrConflict) || errors.Is(err, pgx.ErrNoRows) || errors.Is(err, ErrInvalidAgentTaskPlan) {
@@ -53,10 +54,10 @@ func (s *PostgresStore) NextMergePreview(ctx context.Context, scope AgentMergeSc
 		}
 	}
 	id := uuid.New()
-	_, err = tx.Exec(ctx, `INSERT INTO agent_merge_previews(attempt_id,task_id,review_run_id,id,checked_at,outcome,authority,policy_revision)
- VALUES($1,$2,$3,$4,now(),$5,$6,$7) ON CONFLICT(attempt_id) DO UPDATE SET id=excluded.id,review_run_id=excluded.review_run_id,
+	_, err = tx.Exec(ctx, `INSERT INTO agent_merge_previews(attempt_id,task_id,review_run_id,id,checked_at,outcome,authority,policy_revision,risk)
+ VALUES($1,$2,$3,$4,now(),$5,$6,$7,$8) ON CONFLICT(attempt_id) DO UPDATE SET id=excluded.id,review_run_id=excluded.review_run_id,
  checked_at=now(),outcome=excluded.outcome,authority=excluded.authority,policy_revision=excluded.policy_revision,
- approved_by=NULL,approval_id=NULL,expires_at=NULL,revoked_at=NULL,result_sha=NULL`, attempt, task, run, id, state, authority, revision)
+ approved_by=NULL,approval_id=NULL,expires_at=NULL,revoked_at=NULL,result_sha=NULL,rule_grant=false,risk=excluded.risk`, attempt, task, run, id, state, authority, revision, risk)
 	if err != nil {
 		return nil, err
 	}
@@ -97,7 +98,7 @@ func (s *PostgresStore) FinishMergePreview(ctx context.Context, t AgentWorkflowT
 
 func mergeDecisionTx(ctx context.Context, tx pgx.Tx, actor string, task uuid.UUID, in domain.SessionAction) error {
 	if in.Action == "revoke_merge" {
-		tag, err := tx.Exec(ctx, `UPDATE agent_merge_previews SET revoked_at=coalesce(revoked_at,now()) WHERE id=$1 AND task_id=$2 AND approved_by IS NOT NULL`, in.PermitID, task)
+		tag, err := tx.Exec(ctx, `UPDATE agent_merge_previews SET revoked_at=coalesce(revoked_at,now()),rule_paused=true WHERE id=$1 AND task_id=$2 AND (approved_by IS NOT NULL OR risk IS NOT NULL)`, in.PermitID, task)
 		if err != nil {
 			return err
 		}
@@ -106,12 +107,16 @@ func mergeDecisionTx(ctx context.Context, tx pgx.Tx, actor string, task uuid.UUI
 		}
 		return nil
 	}
+	return grantMergeTx(ctx, tx, actor, task, in, false)
+}
+
+func grantMergeTx(ctx context.Context, tx pgx.Tx, actor string, task uuid.UUID, in domain.SessionAction, rule bool) error {
 	var attempt, run uuid.UUID
 	err := tx.QueryRow(ctx, `SELECT attempt_id,review_run_id FROM agent_merge_previews WHERE task_id=$1 AND id=$2`, task, in.PermitID).Scan(&attempt, &run)
 	if err != nil {
 		return sessionError(err)
 	}
-	t, err := mergeEvidenceTx(ctx, tx, task, attempt, run)
+	t, err := mergeEvidenceTx(ctx, tx, task, attempt, run, nil)
 	if err != nil {
 		return sessionError(err)
 	}
@@ -126,11 +131,11 @@ func mergeDecisionTx(ctx context.Context, tx pgx.Tx, actor string, task uuid.UUI
 	if in.Action == "approve_ready" {
 		outcome = "draft"
 	}
-	tag, err := tx.Exec(ctx, `UPDATE agent_merge_previews SET approved_by=$3,approval_id=$4,expires_at=now()+interval '5 minutes'
+	tag, err := tx.Exec(ctx, `UPDATE agent_merge_previews SET approved_by=$3,approval_id=$4,expires_at=now()+interval '5 minutes',rule_grant=$8
  WHERE id=$1 AND task_id=$2 AND outcome=$5 AND authority=$6::jsonb AND checked_at>now()-interval '2 minutes'
- AND started_at IS NULL AND revoked_at IS NULL AND approved_by IS NULL
+ AND started_at IS NULL AND revoked_at IS NULL AND approved_by IS NULL AND (NOT $8 OR NOT rule_paused)
  AND NOT EXISTS(SELECT FROM agent_merge_ledger l WHERE l.attempt_id=$7 AND (l.worker_id IS NOT NULL OR l.state IN ('needs_attention','merged')))`,
-		in.PermitID, task, actor, in.RequestID, outcome, raw, attempt)
+		in.PermitID, task, actor, in.RequestID, outcome, raw, attempt, rule)
 	if err != nil {
 		return sessionError(err)
 	}
@@ -141,7 +146,7 @@ func mergeDecisionTx(ctx context.Context, tx pgx.Tx, actor string, task uuid.UUI
 }
 
 func mergeTargetTx(ctx context.Context, tx pgx.Tx, task, attempt, run uuid.UUID) (*AgentWorkflowTarget, error) {
-	t, err := mergeEvidenceTx(ctx, tx, task, attempt, run)
+	t, err := mergeEvidenceTx(ctx, tx, task, attempt, run, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -151,7 +156,10 @@ func mergeTargetTx(ctx context.Context, tx pgx.Tx, task, attempt, run uuid.UUID)
 	}
 	err = tx.QueryRow(ctx, `SELECT x.id,x.outcome FROM agent_merge_previews x JOIN memberships m ON m.subject=x.approved_by AND m.tenant_id=$4 AND m.active AND m.role IN ('owner','admin')
  WHERE x.task_id=$1 AND x.attempt_id=$2 AND x.review_run_id=$3 AND x.revoked_at IS NULL AND x.expires_at>clock_timestamp()
- AND x.authority=$5::jsonb AND x.policy_revision=$6 AND x.outcome IN ('eligible','draft') FOR SHARE OF x,m`, task, attempt, run, t.Task.TenantID, raw, t.Task.PolicyRevision).Scan(&t.PreviewID, &t.MergeAction)
+ AND x.authority=$5::jsonb AND x.policy_revision=$6 AND x.outcome IN ('eligible','draft')
+ AND (NOT x.rule_grant OR (NOT x.rule_paused AND m.role='owner' AND EXISTS(
+ SELECT FROM agent_tasks t JOIN agent_task_policies p ON p.tenant_id=t.tenant_id AND p.provider=t.provider AND p.api_base_url=t.api_base_url AND p.repository=t.repository
+ WHERE t.id=x.task_id AND p.updated_by=x.approved_by AND `+ruleAuthoritySQL+`))) FOR SHARE OF x,m`, task, attempt, run, t.Task.TenantID, raw, t.Task.PolicyRevision).Scan(&t.PreviewID, &t.MergeAction)
 	if err != nil {
 		return nil, sessionError(err)
 	}

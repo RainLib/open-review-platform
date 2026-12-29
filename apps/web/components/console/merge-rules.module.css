@@ -1,0 +1,174 @@
+.box {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid var(--ls-line);
+  border-radius: 14px;
+  background: var(--ls-surface);
+  color: var(--ls-text);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  container-type: inline-size;
+}
+.box .title,
+.stats,
+.inputs label span {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.title strong {
+  margin-right: auto;
+  font-size: 14px;
+}
+.title > span:not(.level) {
+  font-size: 12px;
+  color: var(--ls-text-secondary);
+}
+.title > svg,
+.inputs svg {
+  color: var(--ls-accent);
+}
+.box svg {
+  height: 16px;
+  width: 16px;
+}
+.box p {
+  margin: 0;
+  color: var(--ls-text-secondary);
+  font-size: 12px;
+  line-height: 1.65;
+}
+.box p[role="alert"] {
+  color: var(--ls-warning-text);
+}
+.box .check {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+}
+.check input {
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  accent-color: var(--ls-accent);
+  flex-shrink: 0;
+}
+.box :is(input:not([type="checkbox"]), select, textarea, button) {
+  min-width: 0;
+  max-width: 100%;
+  border: 1px solid var(--ls-line-strong);
+  color: inherit;
+  font-size: 13px;
+  border-radius: 9px;
+  padding: 7px 10px;
+  background: var(--ls-surface);
+}
+.box :is(input:not([type="checkbox"]), textarea) {
+  width: 100%;
+}
+.box textarea {
+  resize: vertical;
+}
+.box :focus-visible {
+  outline: 2px solid var(--ls-accent);
+  outline-offset: 1px;
+}
+.box button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  justify-content: center;
+  color: var(--ls-accent-hover);
+  cursor: pointer;
+}
+.box button:hover {
+  background: var(--ls-surface-selected);
+}
+.box :disabled {
+  cursor: default;
+  opacity: 0.62;
+}
+.inputs {
+  display: grid;
+  grid-template-columns: 1.6fr 1fr 1fr;
+  gap: 10px;
+}
+.inputs label {
+  display: grid;
+  min-width: 0;
+  gap: 6px;
+  align-items: end;
+  font-size: 12px;
+}
+.rows,
+.lab {
+  display: grid;
+  gap: 8px;
+}
+.lab {
+  padding: 14px;
+  background: var(--ls-surface-muted);
+  border-radius: 11px;
+}
+.rule {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto 36px;
+  gap: 8px;
+}
+.rule input {
+  font-family: var(--font-mono, monospace);
+}
+.box [data-level="low"] {
+  --tone: var(--ls-success-text);
+}
+.box [data-level="medium"] {
+  --tone: var(--ls-warning-text);
+}
+.box [data-level="high"] {
+  --tone: var(--ls-error-text, #ca4758);
+}
+.box .rule select,
+.box .level {
+  background: color-mix(in srgb, var(--tone) 8%, var(--ls-surface));
+  color: var(--tone);
+  border-color: color-mix(in srgb, var(--tone) 25%, transparent);
+  font-weight: 600;
+}
+.level {
+  padding: 3px 10px;
+  border-radius: 14px;
+  font-size: 12px;
+}
+.stats span {
+  font-size: 12px;
+  padding: 4px 9px;
+  border-radius: 7px;
+  background: var(--ls-surface-muted);
+}
+@container (max-width:420px) {
+  .inputs {
+    grid-template-columns: 1fr 1fr;
+  }
+  .inputs label:first-child {
+    grid-column: 1 / -1;
+  }
+  .rule {
+    gap: 5px;
+  }
+  .box .rule select {
+    padding: 6px 4px;
+  }
+}
+@container (max-width:255px) {
+  .rule {
+    grid-template-columns: 1fr 34px;
+  }
+  .rule input {
+    grid-column: 1/-1;
+  }
+}

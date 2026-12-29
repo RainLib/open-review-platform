@@ -564,7 +564,7 @@ func runConsoleBrowser(t *testing.T, ctx context.Context, db *store.PostgresStor
 			mux.ServeHTTP(w, r)
 			return
 		}
-		if r.Header.Get("X-Development-Subject") != "fixture" || (r.Method != "GET" && r.URL.Path != "/v1/tenants/xingye/orca-operations" && r.URL.Path != "/v1/tenants/xingye/skill-console" && r.URL.Path != "/v1/tenants/xingye/bots") {
+		if r.Header.Get("X-Development-Subject") != "fixture" || (r.Method != "GET" && r.URL.Path != "/v1/tenants/xingye/orca-operations" && r.URL.Path != "/v1/tenants/xingye/skill-console" && r.URL.Path != "/v1/tenants/xingye/bots" && !(r.Method == http.MethodPut && r.URL.Path == "/v1/tenants/xingye/agent-task-policies")) {
 			w.WriteHeader(403)
 			return
 		}

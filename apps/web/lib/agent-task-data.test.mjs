@@ -1,7 +1,34 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { initialRules, mergeModeLabel, previewPaths, validateRules } from "./merge-rules.ts";
 
 import { agentAdmissionEvidence, agentAttemptEvidence, agentDraftReviewReadiness, agentHasManualPolicyOnVerifiedInstallation, agentInstallationForPolicy, agentInstallationForTask, agentLinkedReviewOutcome, agentPlanActions, agentPlanHistoricalNotice, agentPlanSectionsValid, agentProviderReadiness, agentRepositoryAdmissionReadiness, agentTaskEmptyQueueStage, agentTaskNeedsLiveRefresh, agentTaskOriginGuidance, assembleAgentTaskData } from "./agent-task-data.ts";
+
+test("A paused or lapsed grant never reads as an active rule grant", () => {
+  const grant = { outcome: "approved", rule_grant: true };
+  assert.equal(mergeModeLabel(true, grant, true), "规则授权");
+  assert.equal(mergeModeLabel(true, { ...grant, rule_paused: true, outcome: "revoked" }, true), "自动合并已暂停");
+  for (const outcome of ["expired", "revoked"])
+    assert.equal(mergeModeLabel(true, { ...grant, outcome }, false), "No active authorization");
+  assert.equal(mergeModeLabel(false, { outcome: "approved" }, true), "人工授权");
+  assert.equal(mergeModeLabel(false, undefined, true), "逐次批准");
+});
+
+test("Merge rules are opt-in and preview the strictest matching path", () => {
+  const rules = initialRules();
+  assert.equal(rules.automatic, false);
+  assert.equal(rules.promote_drafts, false);
+  assert.ok(validateRules(rules, true));
+  rules.target_branch = "release/next";
+  rules.paths.push({ path: "docs/private/", level: "high" });
+  assert.equal(validateRules(rules, true), undefined);
+  assert.equal(previewPaths(rules, "docs/start.md"), "low");
+  assert.equal(previewPaths(rules, "docs/start.md\nother.md"), "medium");
+  assert.equal(previewPaths(rules, "docs/private/file.md"), "high");
+  assert.equal(previewPaths({ ...rules, max_files: 1 }, "docs/a.md\ndocs/b.md"), "medium");
+  assert.ok(validateRules({ ...rules, promote_drafts: true }, true));
+  assert.ok(validateRules({ ...rules, target_branch: "refs/heads/main" }, true));
+});
 
 test("Agent review handoff distinguishes a blocked gate, advisory review and missing decision", () => {
   const review = { state: "completed", merge_gate: { enabled: true, threshold: "high", conclusion: "failure", blocking_findings: 1, finding_count: 2 } };

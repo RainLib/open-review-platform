@@ -482,7 +482,10 @@ export class Desktop {
       args.push('--resolve-' + action, key)
     } else requireState((action === 'start' || action === 'reconcile') && !entry?.stop)
     requireState(!this.disposed && (l.worker || l.bound) && (entry || this.jobs.size < 64))
-    const job: Job = { id, state: '连接中', version: 0, conflicts: [] }
+    // Keep the verified source with the listener even when its task leaves the visible page.
+    const issue = l.issue?.split('/').pop()
+    const source = label(t.repository, 512) + (issue ? ' · Issue #' + issue : '')
+    const job: Job = { id, label: source, state: '连接中', version: 0, conflicts: [] }
     const active: Entry = { job, session: l.active, key: l.key, context: tree.key }
     this.jobs.set(id, active)
     active.stop = this.launch(

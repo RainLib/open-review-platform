@@ -19,7 +19,7 @@ func TestAgentWorkflowPlansDeliveryRereviewAndRequirementAcceptance(t *testing.T
 	for _, origin := range []string{"issue", "campaign"} {
 		t.Run("github/"+origin, func(t *testing.T) { agentWorkflowClosureFixture(t, origin, domain.ProviderGitHub, nil) })
 	}
-	for _, mergeCase := range []string{"merge", "merge-revoked", "merge-human", "merge-expired", "merge-risk-hold", "merge-late", "merge-grant-revoked", "merge-grant-expired", "merge-policy-drift", "merge-draft"} {
+	for _, mergeCase := range []string{"merge", "merge-revoked", "merge-human", "merge-expired", "merge-risk-hold", "merge-late", "merge-grant-revoked", "merge-grant-expired", "merge-policy-drift", "merge-draft", "merge-rule-draft", "merge-rule-pause", "merge-rule-owner", "merge-rule-hold", "merge-rule-manual-draft", "merge-rule-branch", "merge-rule-author"} {
 		t.Run("github/"+mergeCase, func(t *testing.T) { agentWorkflowClosureFixture(t, mergeCase, domain.ProviderGitHub, nil) })
 	}
 	t.Run("gitlab/issue", func(t *testing.T) { agentWorkflowClosureFixture(t, "issue", domain.ProviderGitLab, nil) })
@@ -34,6 +34,11 @@ func WithGovernedGitLabMerge(t *testing.T, check func(*PostgresStore, string, do
 func WithGovernedGitHubMerge(t *testing.T, check func(*PostgresStore, string, domain.AgentTask, domain.InboundEvent)) {
 	t.Helper()
 	agentWorkflowClosureFixture(t, "merge-writer", domain.ProviderGitHub, check)
+}
+
+func WithRuleMerge(t *testing.T, provider domain.Provider, check func(*PostgresStore, string, domain.AgentTask, domain.InboundEvent)) {
+	t.Helper()
+	agentWorkflowClosureFixture(t, "merge-rule-writer", provider, check)
 }
 
 func agentWorkflowClosureFixture(t *testing.T, origin string, provider domain.Provider, check func(*PostgresStore, string, domain.AgentTask, domain.InboundEvent)) {
@@ -74,6 +79,19 @@ func agentWorkflowClosureFixture(t *testing.T, origin string, provider domain.Pr
 		exec(`INSERT INTO provider_repository_inventory(installation_id,external_id,name) VALUES($1,'42','team/repo')`, installation)
 	}
 	policyInput := domain.AgentTaskPolicyInput{Provider: provider, APIBaseURL: apiBase, Repository: "team/repo", Mode: "manual", DecisionBackend: "deterministic", Workflow: &workflow, MaxFeedbackCycles: 2}
+	if strings.HasPrefix(origin, "merge-rule-") {
+		rules := &domain.AgentMergeRules{TargetBranch: "main", MaxFiles: 3, MaxLines: 20, Automatic: true, PromoteDrafts: origin == "merge-rule-draft", Paths: []domain.MergePathRule{{Path: "internal/", Level: "low"}}}
+		if origin == "merge-rule-branch" {
+			rules.TargetBranch = "release"
+		}
+		if origin == "merge-rule-hold" {
+			rules.Paths = append(rules.Paths, domain.MergePathRule{Path: "internal/logic.go", Level: "high"})
+		}
+		workflow.MergeRules = rules
+		if _, e := s.SaveAgentTaskPolicy(ctx, "campaign-author", slug, policyInput); !errors.Is(e, ErrForbidden) {
+			t.Fatalf("admin enabled standing grant: %v", e)
+		}
+	}
 	policy, err := s.SaveAgentTaskPolicy(ctx, "owner", slug, policyInput)
 	if err != nil {
 		t.Fatal(err)
@@ -313,6 +331,27 @@ func agentWorkflowClosureFixture(t *testing.T, origin string, provider domain.Pr
 		t.Fatalf("acceptance permissions/state: %+v", a)
 	}
 	mergeScope := AgentMergeScope{GitHubAPIBase: "https://api.github.com", GitLabAPIBase: "https://gitlab.example/api/v4", GitLabRepositories: []string{"team/repo"}}
+	if origin == "merge-rule-writer" {
+		raw, e := s.PersonalOrca(ctx, "reviewer", slug, PersonalCommand{Action: "list", Task: task.ID})
+		if e != nil {
+			t.Fatal(e)
+		}
+		var page struct {
+			Tasks []struct {
+				Title    string
+				Delivery int       `json:"delivery_number"`
+				Target   string    `json:"target_branch"`
+				Updated  time.Time `json:"updated_at"`
+			}
+		}
+		if e = json.Unmarshal(raw.(json.RawMessage), &page); e != nil || len(page.Tasks) != 1 {
+			t.Fatal("personal task", e)
+		}
+		item := page.Tasks[0]
+		if item.Title == "" || item.Delivery != 19 || item.Target != "main" || item.Updated.IsZero() {
+			t.Fatalf("missing inbox context: %+v", item)
+		}
+	}
 	if !strings.HasPrefix(origin, "merge") {
 		if _, e := s.ClaimAgentMerge(ctx, "merge-worker", mergeScope); !errors.Is(e, ErrNoQueuedAgentTask) {
 			t.Fatalf("non-opt-in task eligible: %v", e)
@@ -386,6 +425,107 @@ func agentWorkflowClosureFixture(t *testing.T, origin string, provider domain.Pr
 		}
 		if check != nil {
 			check(s, slug, task, reviewEvent)
+			return
+		}
+		if strings.HasPrefix(origin, "merge-rule-") {
+			preview := func(outcome string) *AgentWorkflowTarget {
+				t.Helper()
+				v, e := s.NextMergePreview(ctx, mergeScope)
+				if e != nil {
+					t.Fatal(e)
+				}
+				if v != nil {
+					if err := s.FinishMergePreview(ctx, *v, outcome, ""); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return v
+			}
+			idle := func() {
+				t.Helper()
+				if _, err := s.ClaimAgentMerge(ctx, "writer", mergeScope); !errors.Is(err, ErrNoQueuedAgentTask) {
+					t.Fatalf("unexpected grant %v", err)
+				}
+			}
+			claim := func() *AgentWorkflowTarget {
+				t.Helper()
+				v, e := s.ClaimAgentMerge(ctx, "writer", mergeScope)
+				if e != nil {
+					t.Fatal(e)
+				}
+				return v
+			}
+			switch origin {
+			case "merge-rule-branch", "merge-rule-hold":
+				if preview("eligible") != nil {
+					t.Fatal("unsafe preview")
+				}
+				view, e := s.GetAgentTask(ctx, "owner", slug, task.ID)
+				if e != nil || view.Automation.Merge.Risk == nil || view.Automation.Merge.Risk.Level == "low" || view.Automation.Merge.Outcome != "policy_hold" {
+					t.Fatal("missing rule reason", e)
+				}
+				idle()
+			case "merge-rule-manual-draft":
+				if preview("draft") == nil {
+					t.Fatal("missing draft preview")
+				}
+				idle()
+			case "merge-rule-author":
+				preview("eligible")
+				exec(`UPDATE agent_tasks SET requested_by='owner' WHERE id=$1`, task.ID)
+				idle()
+			case "merge-rule-owner":
+				preview("eligible")
+				v := claim()
+				exec(`UPDATE memberships SET role='admin' WHERE tenant_id=$1 AND subject='owner'`, tenant)
+				if err := s.BeginAgentMergeWrite(ctx, "writer", *v); !errors.Is(err, ErrConflict) {
+					t.Fatal("downgraded owner could write", err)
+				}
+			case "merge-rule-pause":
+				v := preview("eligible")
+				if v == nil {
+					t.Fatal("missing rule preview")
+				}
+				if _, e := s.ManageAgentSession(ctx, "owner", slug, task.ID, domain.SessionAction{Action: "revoke_merge", RequestID: uuid.New(), Revision: v.Task.Revision, PermitID: v.PreviewID}); e != nil {
+					t.Fatal(e)
+				}
+				exec(`UPDATE agent_merge_previews SET checked_at=now()-interval '2 minutes' WHERE id=$1`, v.PreviewID)
+				if preview("eligible") == nil {
+					t.Fatal("preview did not rotate")
+				}
+				idle()
+				view, e := s.GetAgentTask(ctx, "owner", slug, task.ID)
+				if e != nil || !view.Automation.Merge.RulePaused {
+					t.Fatal("pause lost", e)
+				}
+			case "merge-rule-draft":
+				preview("draft")
+				v := claim()
+				if v.MergeAction != "draft" {
+					t.Fatal("ready not isolated")
+				}
+				if e := s.BeginAgentMergeWrite(ctx, "writer", *v); e != nil {
+					t.Fatal(e)
+				}
+				if e := s.FinishAgentMerge(ctx, "writer", *v, "ready", ""); e != nil {
+					t.Fatal(e)
+				}
+				exec(`UPDATE agent_merge_ledger SET available_at=now() WHERE attempt_id=$1`, attempt.ID)
+				idle()
+				preview("eligible")
+				m := claim()
+				if m.MergeAction != "eligible" || v.PreviewID == m.PreviewID {
+					t.Fatal("ready reused grant")
+				}
+				var count int
+				if e := s.pool.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE target=$1 AND action='agent_task.merge_rule_granted'`, task.ID.String()).Scan(&count); e != nil || count != 2 {
+					t.Fatal("grant audit", count, e)
+				}
+				exec(`UPDATE review_merge_gate_decisions SET finding_count=1 WHERE run_id=$1`, runID)
+				if e := s.BeginAgentMergeWrite(ctx, "writer", *m); !errors.Is(e, ErrConflict) {
+					t.Fatal("changed findings ignored", e)
+				}
+			}
 			return
 		}
 		approve()

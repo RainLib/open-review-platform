@@ -466,6 +466,27 @@ func (r Resolver) github(ctx context.Context, task domain.AgentTask, token strin
 		return domain.AgentTaskSourceSnapshot{}, fmt.Errorf("GitHub base repository does not match the admitted Issue")
 	}
 	ref := strings.TrimSpace(repository.DefaultBranch)
+	if task.OriginKind == "issue" && task.Workflow.MergeRules != nil {
+		// Resolve a branch, never an ambiguous tag or abbreviated commit.
+		ref = task.Workflow.MergeRules.TargetBranch
+		if !task.Workflow.Valid() || !identity.ValidBranch(ref) {
+			return domain.AgentTaskSourceSnapshot{}, fmt.Errorf("invalid GitHub delivery branch")
+		}
+		var branch struct {
+			Name   string `json:"name"`
+			Commit struct {
+				SHA string `json:"sha"`
+			} `json:"commit"`
+		}
+		if err := r.getJSON(ctx, base+"/repos/"+url.PathEscape(parts[0])+"/"+url.PathEscape(parts[1])+"/branches/"+url.PathEscape(ref), token, domain.ProviderGitHub, &branch); err != nil {
+			return domain.AgentTaskSourceSnapshot{}, fmt.Errorf("read GitHub delivery branch: %w", err)
+		}
+		snapshot := domain.AgentTaskSourceSnapshot{BaseRef: ref, BaseSHA: branch.Commit.SHA}
+		if branch.Name != ref || !snapshot.Valid() {
+			return domain.AgentTaskSourceSnapshot{}, fmt.Errorf("GitHub delivery branch does not match policy")
+		}
+		return snapshot, nil
+	}
 	if !identity.ValidBranch(ref) {
 		return domain.AgentTaskSourceSnapshot{}, fmt.Errorf("GitHub default branch is missing or invalid")
 	}
@@ -499,16 +520,27 @@ func (r Resolver) gitLab(ctx context.Context, task domain.AgentTask, token strin
 		return domain.AgentTaskSourceSnapshot{}, fmt.Errorf("GitLab base project does not match the admitted Issue")
 	}
 	ref := strings.TrimSpace(metadata.DefaultBranch)
+	configured := task.OriginKind == "issue" && task.Workflow.MergeRules != nil
+	if configured {
+		if !task.Workflow.Valid() {
+			return domain.AgentTaskSourceSnapshot{}, fmt.Errorf("invalid GitLab delivery branch")
+		}
+		ref = task.Workflow.MergeRules.TargetBranch
+	}
 	if !identity.ValidBranch(ref) {
 		return domain.AgentTaskSourceSnapshot{}, fmt.Errorf("GitLab default branch is missing or invalid")
 	}
 	var branch struct {
+		Name   string `json:"name"`
 		Commit struct {
 			ID string `json:"id"`
 		} `json:"commit"`
 	}
 	if err := r.getJSON(ctx, base+"/projects/"+project+"/repository/branches/"+url.PathEscape(ref), token, domain.ProviderGitLab, &branch); err != nil {
-		return domain.AgentTaskSourceSnapshot{}, fmt.Errorf("read GitLab default branch commit: %w", err)
+		return domain.AgentTaskSourceSnapshot{}, fmt.Errorf("read GitLab target branch commit: %w", err)
+	}
+	if configured && branch.Name != ref {
+		return domain.AgentTaskSourceSnapshot{}, fmt.Errorf("GitLab delivery branch does not match policy")
 	}
 	snapshot := domain.AgentTaskSourceSnapshot{BaseRef: ref, BaseSHA: strings.TrimSpace(branch.Commit.ID)}
 	if !snapshot.Valid() {

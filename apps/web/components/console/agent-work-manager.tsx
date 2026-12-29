@@ -4,6 +4,9 @@ import { useUiLanguage, useWorkflowStatus, useWorkflowText } from "@/components/
 
 import Link from "next/link";
 import { TaskBoard, TaskPath } from "./agent-task-flow";
+import { MergeRuleEditor, MergeAssessment } from "./merge-rules";
+import { validateRules } from "@/lib/merge-rules";
+import type { MergeRules } from "@/lib/control-api";
 import { nextStep, taskURL } from "@/lib/agent-flow";
 import { SectionDisclosure } from "./section-disclosure";
 import { TabStateRouter } from "./tab-state-router";
@@ -239,6 +242,7 @@ function agentInstallationLabel(installation: ProviderInstallation): string {
 }
 
 export function PolicyForm({
+  owner,
   disabled,
   installations,
   policies,
@@ -248,6 +252,7 @@ export function PolicyForm({
   disabled: boolean;
   installations: ProviderInstallation[];
   policies: AgentTaskPolicy[];
+  owner?: boolean;
   onSaved: () => void;
   org: string;
 }) {
@@ -277,6 +282,7 @@ export function PolicyForm({
   const [workflowEnabled, setWorkflowEnabled] = useState(false);
  const [requireCriterionEvidence,setRequireCriterionEvidence]=useState(true);
   const [autoMergeLowRisk, setAutoMergeLowRisk] = useState(false);
+  const [mergeRules, setMergeRules] = useState<MergeRules>();
   const [repairCycles, setRepairCycles] = useState(2);
   const [taskAttempts, setTaskAttempts] = useState(3);
   const [requiredChecks, setRequiredChecks] = useState("");
@@ -354,6 +360,7 @@ export function PolicyForm({
     setWorkflowEnabled(existing?.workflow?.enabled ?? false);
  setRequireCriterionEvidence(existing?.workflow ? existing.workflow.require_criterion_evidence===true : true);
     setAutoMergeLowRisk(existing?.workflow?.auto_merge_low_risk === true);
+    setMergeRules(existing?.workflow?.merge_rules);
     setRepairCycles(existing?.workflow?.max_repair_cycles ?? 2);
     setTaskAttempts(existing?.workflow?.max_task_attempts ?? 3);
     setRequiredChecks(existing?.workflow?.required_checks?.join(", ") ?? "");
@@ -419,6 +426,20 @@ export function PolicyForm({
         setMessage(t("Low-risk auto-merge requires criterion evidence and named independent CI checks."));
         return;
       }
+      const rules = autoMergeLowRisk && workflowEnabled && mode === "manual" ? mergeRules : undefined;
+      const zh = policyLanguage === "zh-CN";
+      if (rules) {
+        const error = validateRules(rules, zh);
+        if (error) {setMessage(error);return;}
+        if (rules.automatic) {
+          if (owner === false) {
+            setMessage(zh ? "工作区所有者才能保存自动合并策略。" : "Only an owner can save automatic merge rules.");
+            return;
+          }
+          const drafts = rules.promote_drafts ? (zh ? "允许将符合条件的平台 Draft 转 Ready" : "Allow marking eligible managed drafts ready") : (zh ? "保留 Draft，等待人工转 Ready" : "Keep drafts until manually marked ready");
+          if (!window.confirm([zh ? "确认授权新任务按规则自动合并？" : "Authorize automatic merging for future tasks?", repository + " → " + rules.target_branch, drafts, zh ? "此授权仅限其他人发起的低风险 Issue 任务。" : "Only low-risk Issue tasks requested by others qualify."].join("\n"))) return;
+        }
+      }
       try {
         const response = await fetch(
           `/api/tenants/${encodeURIComponent(org)}/agent-task-policies`,
@@ -430,7 +451,12 @@ export function PolicyForm({
               api_base_url: baseURL,
               repository,
               mode,
-              workflow: workflowEnabled && mode === "manual" ? {enabled:true,auto_merge_low_risk:autoMergeLowRisk,require_criterion_evidence:requireCriterionEvidence,max_repair_cycles:repairCycles,max_task_attempts:taskAttempts,required_checks:requiredChecks.split(",").map(value=>value.trim()).filter(Boolean)} : {enabled:false,max_repair_cycles:0,max_task_attempts:0},
+              workflow: workflowEnabled && mode === "manual" ? {
+                enabled: true, auto_merge_low_risk: autoMergeLowRisk, merge_rules: rules,
+                require_criterion_evidence: requireCriterionEvidence,
+                max_repair_cycles: repairCycles, max_task_attempts: taskAttempts,
+                required_checks: requiredChecks.split(",").map(value=>value.trim()).filter(Boolean),
+              } : {enabled:false,max_repair_cycles:0,max_task_attempts:0},
 max_attempts: maxAttempts,
               max_execution_seconds: maxExecutionSeconds,
               max_feedback_cycles: mode === "manual" ? maxFeedbackCycles : 0,
@@ -453,6 +479,7 @@ max_attempts: maxAttempts,
         const saved = (await response.json()) as AgentTaskPolicy;
         if (`${saved.provider}\u0000${saved.api_base_url}\u0000${saved.repository}` === policyIdentity) {
           setPolicyLookup({ identity: policyIdentity, state: "ready", policy: saved });
+          hydrateExecutionEnvelope(saved);
         } else {
           setPolicyLookup({ identity: policyIdentity, state: "unavailable" });
         }
@@ -533,19 +560,6 @@ max_attempts: maxAttempts,
           </p>
         ) : null}
       </div>
-      <fieldset className="grid gap-3 rounded-xl border border-[var(--ls-line)] p-4 sm:col-span-2">
-        <legend className="px-1 text-sm font-semibold"><span className="flex items-center gap-2">{t("Task delivery workflow")}{workflowEnabled ? <HelpHint label={t("Task delivery workflow")}>{t("New tasks require a deployment-approved verification profile. Initial and repair plans still need owner/admin approval. Blocking findings, diagnosed code CI failures and owner acceptance feedback prepare repair tasks automatically. A blank CI list requires at least one independent check and all observed independent checks to pass. Existing task budgets stay frozen.")}</HelpHint> : null}</span></legend>
-        <label className="flex items-center gap-3 text-sm"><input type="checkbox" checked={workflowEnabled} disabled={disabled || pending || mode !== "manual"} onChange={event=>setWorkflowEnabled(event.target.checked)} />{t("Auto-plan, verify and repair, re-review, then human acceptance")}</label>
-        {workflowEnabled ? <>
-          <div className="flex items-center gap-2"><label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={requireCriterionEvidence} disabled={disabled || pending} onChange={event=>{ setRequireCriterionEvidence(event.target.checked); if (!event.target.checked) setAutoMergeLowRisk(false); }} />{t("Require independent evidence for every acceptance criterion")}</label><HelpHint label={t("Require independent evidence for every acceptance criterion")}>{t("The fixed verifier must report a passing result for each criterion. A general test-suite pass alone cannot satisfy this option.")}</HelpHint></div>
-          <label className="grid gap-1 text-xs">{t("Verification repair cycles")}<input className="luminous-focus h-10 rounded-lg border border-[var(--ls-line)] px-3" type="number" min={0} max={3} value={repairCycles} disabled={disabled || pending} onChange={event=>setRepairCycles(Number(event.target.value))} /></label>
-          <label className="grid gap-1 text-xs">{t("Total attempts across plans and feedback")}<input className="luminous-focus h-10 rounded-lg border border-[var(--ls-line)] px-3" type="number" min={1} max={5} value={taskAttempts} disabled={disabled || pending} onChange={event=>setTaskAttempts(Number(event.target.value))} /></label>
-          <label className="grid gap-1 text-xs">{t("Required independent CI checks, separated by commas")}<input className="luminous-focus h-10 rounded-lg border border-[var(--ls-line)] px-3" value={requiredChecks} maxLength={1800} disabled={disabled || pending} onChange={event=>{ setRequiredChecks(event.target.value); if (!event.target.value.split(",").some(value => value.trim())) setAutoMergeLowRisk(false); }} placeholder="CI / tests, CI / build" /></label>
-
-        </> : null}
-          <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={autoMergeLowRisk && workflowEnabled && mode === "manual"} disabled={disabled || pending || !workflowEnabled || mode !== "manual" || !requireCriterionEvidence || !requiredChecks.split(",").some(value => value.trim())} onChange={event=>setAutoMergeLowRisk(event.target.checked)} />{policyLanguage === "zh-CN" ? "评估低风险合并资格，写入需逐次批准" : "Assess low-risk merges. Each write requires separate approval."}</label>
-          <p className="text-xs text-[var(--ls-text-secondary)]">{t("Low-risk auto-merge requires criterion evidence and named independent CI checks.")}</p>
-      </fieldset>
       <select
         aria-label={t("Agent executor profile")}
         className="luminous-focus h-10 min-w-0 rounded-[10px] border border-[var(--ls-line-strong)] bg-[var(--ls-surface)] px-3 text-sm"
@@ -619,6 +633,21 @@ max_attempts: maxAttempts,
         <option value="suggest">{t("Reserved — no tasks")}</option>
         <option value="manual">{t("Manual")}</option>
       </select>
+      <fieldset className="grid gap-3 rounded-xl border border-[var(--ls-line)] p-4 sm:col-span-2">
+        <legend className="px-1 text-sm font-semibold"><span className="flex items-center gap-2">{t("Task delivery workflow")}{workflowEnabled ? <HelpHint label={t("Task delivery workflow")}>{t("New tasks require a deployment-approved verification profile. Initial and repair plans still need owner/admin approval. Blocking findings, diagnosed code CI failures and owner acceptance feedback prepare repair tasks automatically. A blank CI list requires at least one independent check and all observed independent checks to pass. Existing task budgets stay frozen.")}</HelpHint> : null}</span></legend>
+        <label className="flex items-center gap-3 text-sm"><input type="checkbox" checked={workflowEnabled} disabled={disabled || pending || mode !== "manual"} onChange={event=>setWorkflowEnabled(event.target.checked)} />{policyLanguage === "zh-CN" ? "自动规划、验证、返工和复审，按规则验收" : "Plan, verify, repair and re-review before governed acceptance"}</label>
+        {workflowEnabled ? <>
+          <div className="flex items-center gap-2"><label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={requireCriterionEvidence} disabled={disabled || pending} onChange={event=>{ setRequireCriterionEvidence(event.target.checked); if (!event.target.checked) setAutoMergeLowRisk(false); }} />{t("Require independent evidence for every acceptance criterion")}</label><HelpHint label={t("Require independent evidence for every acceptance criterion")}>{t("The fixed verifier must report a passing result for each criterion. A general test-suite pass alone cannot satisfy this option.")}</HelpHint></div>
+          <label className="grid gap-1 text-xs">{t("Verification repair cycles")}<input className="luminous-focus h-10 rounded-lg border border-[var(--ls-line)] px-3" type="number" min={0} max={3} value={repairCycles} disabled={disabled || pending} onChange={event=>setRepairCycles(Number(event.target.value))} /></label>
+          <label className="grid gap-1 text-xs">{t("Total attempts across plans and feedback")}<input className="luminous-focus h-10 rounded-lg border border-[var(--ls-line)] px-3" type="number" min={1} max={5} value={taskAttempts} disabled={disabled || pending} onChange={event=>setTaskAttempts(Number(event.target.value))} /></label>
+          <label className="grid gap-1 text-xs">{t("Required independent CI checks, separated by commas")}<input className="luminous-focus h-10 rounded-lg border border-[var(--ls-line)] px-3" value={requiredChecks} maxLength={1800} disabled={disabled || pending} onChange={event=>{ setRequiredChecks(event.target.value); if (!event.target.value.split(",").some(value => value.trim())) setAutoMergeLowRisk(false); }} placeholder="CI / tests, CI / build" /></label>
+
+        </> : null}
+          <label className="flex items-center gap-2 text-sm font-semibold"><input type="checkbox" checked={autoMergeLowRisk && workflowEnabled && mode === "manual"} disabled={disabled || pending || !workflowEnabled || mode !== "manual" || !requireCriterionEvidence || !requiredChecks.split(",").some(value => value.trim())} onChange={event=>setAutoMergeLowRisk(event.target.checked)} />{policyLanguage === "zh-CN" ? "风险分级与低风险合并" : "Risk levels and low-risk merging"}</label>
+          {autoMergeLowRisk && workflowEnabled && mode === "manual" ?
+            <MergeRuleEditor key={policyIdentity} rules={mergeRules} onChange={setMergeRules} disabled={disabled || pending || !policyReady} owner={owner} branch={repositories.find(item=>item.name===repository)?.default_branch} /> :
+            <p className="text-xs text-[var(--ls-text-secondary)]">{policyLanguage === "zh-CN" ? "按顺序选择手动准入、开启交付流程、启用逐项验收证据并填写独立 CI 名称，即可配置风险和自动合并。" : "Select Manual admission, enable delivery and criterion evidence, then name the independent CI checks to configure merge rules."}</p>}
+      </fieldset>
       <div className="relative">
         <label
           className="pointer-events-none absolute left-3 top-1/2 z-10 -translate-y-1/2 text-xs font-medium text-[var(--ls-text-tertiary)]"
@@ -2037,7 +2066,7 @@ function analysisText(result: string) {
   return result;
 }
 
-function AutomationControls({detail, org, disabled, onChanged}: {
+export function AutomationControls({detail, org, disabled, onChanged}: {
   detail: AgentTaskDetail;
   org: string;
   disabled: boolean;
@@ -2049,7 +2078,8 @@ function AutomationControls({detail, org, disabled, onChanged}: {
   const [failed, setFailed] = useState(false);
   const merge = detail.automation?.merge;
   const gate = merge ?? detail.automation?.analysis;
-  if (!gate) return null;
+  if (!gate) return detail.acceptance ? <MergeAssessment task={detail.task}/> : null;
+  const automatic = !!merge && detail.task.workflow?.merge_rules?.automatic && !gate.rule_paused;
 
   const states: Record<string, string> = {
     observing: zh ? "正在核对平台规则" : "Reading provider rules",
@@ -2095,10 +2125,14 @@ function AutomationControls({detail, org, disabled, onChanged}: {
   return (
     <section className="space-y-3 rounded-xl border border-[var(--ls-line)] p-4 text-sm">
       <h3 className="font-semibold">{merge ? (zh ? "合并资格" : "Merge eligibility") : (zh ? "只读分析预授权" : "Read-only analysis authorization")}</h3>
+      {merge && <MergeAssessment task={detail.task} gate={gate}/>}
       <p role="status">{states[gate.outcome] ?? gate.outcome}</p>
-      <p className="text-xs text-[var(--ls-text-secondary)]">{merge
+      <p className="text-xs text-[var(--ls-text-secondary)]">{automatic
+        ? (zh ? "仅其他人发起的 Issue 可按规则授权。转 Ready 和合并各自核验，授权有效期 5 分钟。暂停后本次交付仅能人工批准。" : "Only Issue tasks requested by others qualify. Ready and merge are checked separately with five-minute grants. Pausing requires manual approval for this delivery.")
+        : merge
         ? (zh ? "仅限本次审查和提交，有效期 5 分钟。转为可审和合并分别批准。可在代码平台手动合并。" : "Valid for 5 minutes on this review and commit. Marking ready and merging need separate approvals. Manual merge remains available.")
         : (zh ? "允许当前工作区的审核员在 10 分钟内发起一次计划分析。不会批准编码或合并。" : "A workspace reviewer may run one analysis of this plan within 10 minutes. Coding and merging require separate approval.")}</p>
+      <details><summary>{zh ? "提交和授权详情" : "Commit and authorization details"}</summary>
       <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-xs">
         <dt>{zh ? "仓库" : "Repository"}</dt><dd>{detail.task.provider} · {detail.task.repository}</dd>
         <dt>{merge ? (zh ? "当前提交" : "Head") : (zh ? "计划摘要" : "Plan")}</dt><dd className="break-all font-mono">{gate.digest}</dd>
@@ -2107,8 +2141,10 @@ function AutomationControls({detail, org, disabled, onChanged}: {
         {gate.observed_at && <><dt>{zh ? "观察时间" : "Observed"}</dt><dd>{formatTime(gate.observed_at, language)}</dd></>}
         {gate.approved_by && <><dt>{zh ? "批准人" : "Approved by"}</dt><dd>{gate.approved_by}</dd></>}
         {gate.expires_at && <><dt>{zh ? "到期时间" : "Expires"}</dt><dd>{formatTime(gate.expires_at, language)}</dd></>}
-      </dl>
+      </dl></details>
       <div className="flex flex-wrap gap-2">
+        {automatic && detail.manage_sessions && gate.risk && ["eligible","draft","ready","observing","blocked","retry","policy_hold"].includes(gate.outcome) &&
+          <button type="button" className={button} disabled={disabled || busy} onClick={() => send("revoke_merge")}>{zh ? "暂停本次自动合并" : "Pause automation for this delivery"}</button>}
         {detail.manage_sessions && ["eligible", "draft"].includes(gate.outcome) &&
           <button type="button" className={button} disabled={disabled || busy} onClick={() => send(action)}>{label}</button>}
         {!merge && gate.outcome === "approved" &&

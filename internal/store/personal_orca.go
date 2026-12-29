@@ -91,6 +91,12 @@ func (s *PostgresStore) PersonalOrca(ctx context.Context, actor, slug string, in
 		var out json.RawMessage
 		err = tx.QueryRow(ctx, `SELECT jsonb_build_object('subject',$2::text,'tenant',$1::uuid,'tasks',coalesce(jsonb_agg(row_to_json(x)),'[]'))
    FROM (SELECT t.id,t.revision,t.repository,t.api_base_url,t.provider,t.origin_kind,t.origin_number,t.state,
+   regexp_replace(flow->>'title','^Implement the verified request: *','') AS title,
+   t.updated_at,t.source_base_ref AS target_branch,
+   (SELECT att.pull_request_number FROM agent_task_acceptances a JOIN agent_task_attempts att ON att.id=a.attempt_id AND att.task_id=a.task_id
+     WHERE a.task_id=t.id AND att.state='succeeded' AND att.head_sha=a.head_sha AND a.state<>'superseded') AS delivery_number,
+   (SELECT x.risk->>'level' FROM agent_task_acceptances a JOIN agent_merge_previews x ON x.attempt_id=a.attempt_id
+     AND x.task_id=a.task_id AND x.review_run_id=a.review_run_id WHERE a.task_id=t.id AND a.state='awaiting_acceptance') AS merge_risk,
    (SELECT login FROM bot_connections WHERE id=t.installation_id AND tenant_id=t.tenant_id) bot_login,
    (SELECT d.run_id FROM agent_task_attempts a JOIN agent_orca_dispatches d ON d.attempt_id=a.id WHERE a.task_id=t.id ORDER BY d.recorded_at DESC LIMIT 1) orca_run,
    worker.id worker_attempt,worker.available worker_available,live.repository_mode live_repository,live.attempt_id IS NOT NULL live_worker,live.id live_session,live.selection_sha256 live_selection,live.version live_version,live.conflicts live_conflicts,live.converged live_converged,live.file_count live_files,
@@ -103,7 +109,7 @@ func (s *PostgresStore) PersonalOrca(ctx context.Context, actor, slug string, in
    CASE WHEN $3::uuid IS NOT NULL THEN t.source_base_ref END base_ref,CASE WHEN $3::uuid IS NOT NULL THEN t.source_base_sha END base_sha `+personalScope+`
    AND ($3::uuid IS NULL OR t.id=$3) AND ($3::uuid IS NOT NULL OR flow->>'action' IS NOT NULL
     OR (h.requester=$2 AND (h.state IN ('requested','reconciling','ready') OR (h.state='cloud' AND t.state='awaiting_approval'))) OR t.state IN ('received','execution_queued','executing'))
-   AND ($6='' OR strpos(lower(t.repository||' #'||t.origin_number::text||' '||t.id::text),lower($6))>0)
+   AND ($6='' OR strpos(lower(t.repository||' #'||t.origin_number::text||' '||t.id::text||' '||coalesce(flow->>'title','')),lower($6))>0)
    ORDER BY CASE WHEN coalesce(cardinality($5::text[]),0)<2 THEN 0
     WHEN encode(sha256(convert_to((CASE WHEN rtrim(t.api_base_url,'/')='https://api.github.com' THEN 'github.com'
        ELSE regexp_replace(regexp_replace(rtrim(t.api_base_url,'/'),'^https://',''),'/api/v[34]$','') END)||'/'||t.repository,'UTF8')),'hex')=($5::text[])[1]
