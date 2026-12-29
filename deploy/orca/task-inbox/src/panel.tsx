@@ -14,7 +14,11 @@ async function loadPersonal(offset: number) {
   const generation = ++personalGeneration
   set(personal, 'loading')
   try {
-    const data = await plugin.request('inbox.personal', { offset,focus:queueFocus(),search:read(search) }, { timeoutMs: 12000 })
+    const current = queueFocus()
+    const focus = current && { repository: current.repository, branch: current.branch, issues: current.issues ?? [] }
+    const data = await plugin.request('inbox.personal', {
+      offset, search: read(search), ...(focus ? { focus } : {}),
+    }, { timeoutMs: 12000 })
     if (generation === personalGeneration) { set(personal, data); set(pageOffset, offset) }
   } catch {
     if (generation === personalGeneration) set(personal, 'offline')

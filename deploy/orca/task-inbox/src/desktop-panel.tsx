@@ -180,7 +180,7 @@ export function DesktopPanel() {
           })}
         </Stack>
       </Collapsible>
-      <Collapsible title="插件更新 · 1.0.2">
+      <Collapsible title="插件更新 · 1.0.3">
         <Stack gap="xs">
           <Text muted>沿用 Orca 的安装来源。自动更新每天检查一次，监听期间暂缓。新增权限须手动批准。</Text>
           {v?.update ? <Text>{v.update}</Text> : null}

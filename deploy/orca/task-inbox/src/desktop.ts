@@ -145,9 +145,13 @@ export class Desktop {
   private async cli(args: string[], opts: Execution = {}) {
     return object(await this.run('openreview-orca', args, opts))
   }
-  private async show(route: Route, id: unknown): Promise<Tree> {
-    requireState(exactText(id, 8192))
-    const t = object((await nativeResult(this.run, route, ['worktree', 'show', '--worktree', 'id:' + id])).worktree)
+  private async show(route: Route, ref: unknown): Promise<Tree> {
+    requireState(exactText(ref, 8192))
+    // workspace.readContext can return the same identity selector as address.worktree.
+    const byIdentity = ref.startsWith('identity:')
+    const query = byIdentity ? ref : 'id:' + ref
+    const t = object((await nativeResult(this.run, route, ['worktree', 'show', '--worktree', query])).worktree)
+    const id = t.id
     const git = object(t.git),
       address = object(t.address),
       identity = object(t.identity)
@@ -155,7 +159,8 @@ export class Desktop {
       t.hostId === 'local' &&
         object(t.environment).id === 'local' &&
         address.environment === 'local' &&
-        t.id === id &&
+        exactText(id, 8192) &&
+        (byIdentity ? t.identity != null : id === ref) &&
         exactText(t.repoId, 1024) &&
         exactText(t.path, 4096) &&
         isAbsolute(t.path) &&
@@ -168,6 +173,7 @@ export class Desktop {
     const selector = t.identity == null ? 'id:' + id : 'identity:' + identity.key
     requireState(
       address.worktree === selector &&
+        (!byIdentity || ref === selector) &&
         (t.identity == null || (identity.executionHostId === 'local' && exactText(identity.key, 8192))),
     )
     const actual = await this.cli(['desktop', 'context'], { cwd: t.path })
@@ -197,7 +203,7 @@ export class Desktop {
       branch: actual.branch,
       repoId: t.repoId,
       selector,
-      name: label(t.name),
+      name: label(t.name) || label(t.displayName),
       repository: actual.repository,
       head: label(actual.head, 40),
       key: hash(route.runtimeId, id, selector, actual.branch, actual.repository, actual.head),

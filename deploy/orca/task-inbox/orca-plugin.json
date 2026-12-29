@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "openreview-task-inbox",
   "name": "Open Review · 我的任务",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Find assigned worktrees, inspect Open Review handoffs and continue from a personal terminal.",
   "engines": {
     "orca": ">=1.4.278"
