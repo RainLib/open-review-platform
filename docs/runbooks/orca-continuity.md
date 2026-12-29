@@ -79,7 +79,7 @@ orca-threads serve -exchange /srv/review/exchange -route /run/review/fleet.json 
   -codex /opt/review/bin/codex -capacity 4 -files src/retry.go,src/status.go
 ```
 
-单节点配置省略 node。桥接服务启动参数加 `-thread-proposals` 后，原生 Worker 的任务说明会包含调用方法。工作树中使用 `orca-threads propose -attempt "$ATTEMPT" -base "$BASE" -files src/retry.go`。默认套接字为 `/run/openreview/proposals.sock`。仅支持白名单已有文件，每条活跃 Dispatch 最多一个建议 Thread，容量为 1 至 16。暂停、过期、已结算或未确认派发不能取得新建议。进程退出后由服务管理器重启，并清理确认已无监听的旧套接字。
+单节点配置省略 node。桥接服务启动参数加 `-thread-proposals` 后，原生 Worker 的任务说明会包含调用方法。工作树中使用 `orca-threads propose -attempt "$ATTEMPT" -base "$BASE" -files src/retry.go`。默认套接字为 `/run/openreview/proposals.sock`。默认只编辑白名单已有文件，新增文件需[双端授权](orca-cloud-return.md)，每条活跃 Dispatch 最多一个建议 Thread，容量为 1 至 16。暂停、过期、已结算或未确认派发不能取得新建议。进程退出后由服务管理器重启，并清理确认已无监听的旧套接字。
 
 服务记录 proposal-thread.json 和 proposal-turn.json，含尝试、Run、Dispatch、Thread 和 Turn。常驻进程只能提供文本修改建议，由原 Worker 审阅和应用。独立工作树、验证、推送和 Draft 的租约不共享。原生 Worker 仍由 Orca 启动。本地并发测试验证两个模拟 Dispatch 同时使用一个 stdio 进程，未测真实模型吞吐或进程节省比例。
 

@@ -142,3 +142,38 @@
 .oq-runtime .oq-stack small {
   overflow-wrap: anywhere;
 }
+.or-delivery, .or-delivery .oq-between > * { min-width: 0; overflow-wrap: anywhere; }
+.or-delivery summary { padding: 10px 0; cursor: pointer; }
+.or-delivery details + details { border-top: 1px solid var(--line); }
+.or-kpis { display:grid; gap:12px; grid-template-columns:repeat(auto-fit,minmax(min(135px,100%),1fr)); }
+.or-kpis > div { border:1px solid var(--line); border-radius:12px; padding:14px; }
+.or-kpis strong { display:block; margin-top:6px; font-size:22px; font-variant-numeric:tabular-nums; }
+.or-delivery .or-actions label { min-width: 0; max-width: 100%; flex: 1 1 154px; }
+.or-delivery .or-actions select { max-width: 100%; min-width: 0; width: 100%; padding: 9px; border-radius: 9px; border: 1px solid var(--line); color: var(--ink); background: var(--paper); }
+
+.or-delivery .or-trace {
+  padding: 0 0 0 12px;
+  list-style: none;
+  font-variant-numeric: tabular-nums;
+}
+.or-delivery .or-trace li {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+  justify-content: space-between;
+  padding: 0 0 18px 18px;
+  border-left: 1px solid var(--line);
+}
+.or-delivery .or-trace li:last-child { border-color: transparent; padding-bottom: 0; }
+.or-delivery .or-trace li::before {
+  content: "";
+  position: absolute;
+  top: 5px;
+  left: -5px;
+  width: 9px;
+  height: 9px;
+  background: currentColor;
+  border-radius: 50%;
+}
+.or-delivery .or-trace small { flex-basis: 100%; }

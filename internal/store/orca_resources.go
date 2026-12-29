@@ -62,9 +62,10 @@ const threadsSQL = `SELECT jsonb_build_object('instances',coalesce((SELECT jsonb
  WHERE t.tenant_id=$1 AND ($3::uuid IS NULL OR t.id=$3)
  ORDER BY case when v.state IN ('running','stopping','queued') then 0 else 1 end,coalesce(v.created_at,s.created_at) DESC,s.id,v.id LIMIT 50 OFFSET $2)x`
 
-const requiredRoutingSQL = `EXISTS(SELECT FROM agent_tasks t JOIN agent_task_policies p ON
+const requiredRoutingSQL = `(EXISTS(SELECT FROM agent_tasks t JOIN agent_task_policies p ON
  (p.tenant_id,p.provider,p.api_base_url,p.repository)=(t.tenant_id,t.provider,t.api_base_url,t.repository)
- WHERE t.id=$1 AND p.orca_required)`
+ WHERE t.id=$1 AND p.orca_required)
+ OR EXISTS(SELECT FROM agent_handoff_requests WHERE task_id=$1 AND state='cloud'))`
 
 func (s *PostgresStore) MandatoryRoute(ctx context.Context, id uuid.UUID) (bool, error) {
 	var value bool

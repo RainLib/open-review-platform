@@ -103,6 +103,7 @@ func TestGovernedGitHubMergeWriterWithPostgres(t *testing.T) {
 			view.Merge.HeadSHA != review.HeadSHA || view.Acceptance.State != "accepted" || view.Acceptance.DecidedBy != "agent:low-risk-merge" {
 			t.Fatalf("missing provider result or requirement acceptance: %+v %+v %v", view.Merge, view.Acceptance, err)
 		}
+		checkMergeMetrics(t, db, tenant, task, providerCommit)
 		if worked, err := worker.RunOnce(ctx); err != nil || worked || mutations != 1 {
 			t.Fatalf("completed merge processed again: %v %v", worked, err)
 		}
@@ -194,8 +195,56 @@ func TestGovernedGitLabMergeWriterWithPostgres(t *testing.T) {
 		if e != nil || d.Merge == nil || d.Merge.State != "merged" || d.Merge.ProviderSHA != r.HeadSHA || d.Acceptance.State != "accepted" {
 			t.Fatal("missing merge receipt", d.Merge, e)
 		}
+		checkMergeMetrics(t, db, tenant, task, r.HeadSHA)
 		if worked, e := worker.RunOnce(t.Context()); e != nil || worked || writes != 1 {
 			t.Fatal("merge replayed")
 		}
 	})
+}
+
+// Check both providers against the actual managed merge ledger. Registering
+// an external revert should affect metrics without invoking the writer.
+func checkMergeMetrics(t *testing.T, db *store.PostgresStore, tenant string, task domain.AgentTask, commit string) {
+	t.Helper()
+	type entry struct {
+		AttemptID uuid.UUID `json:"attempt_id"`
+		API       string    `json:"api_base_url"`
+		Commit    string    `json:"provider_sha"`
+		Revert    string    `json:"revert_sha"`
+	}
+	read := func(reverted int) entry {
+		t.Helper()
+		v, err := db.OrcaOperations(t.Context(), "owner", tenant, store.OperationsCommand{Action: "delivery"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var report struct {
+			Delivery struct {
+				Merged, Reverted int
+				Merges           []entry
+			}
+		}
+		if err = json.Unmarshal(v.(json.RawMessage), &report); err != nil || report.Delivery.Merged != 1 || report.Delivery.Reverted != reverted || len(report.Delivery.Merges) != 1 {
+			t.Fatalf("invalid merge report %+v %v", report, err)
+		}
+		return report.Delivery.Merges[0]
+	}
+	item := read(0)
+	if item.Commit != commit || item.API != task.APIBaseURL || item.Revert != "" {
+		t.Fatalf("wrong instance or SHA %+v", item)
+	}
+	cmd := store.OperationsCommand{Action: "record_revert", ID: item.AttemptID, Subject: strings.Repeat("d", 40), Fingerprint: strings.Repeat("e", 40), Reason: "fixture revert"}
+	if _, err := db.OrcaOperations(t.Context(), "owner", tenant, cmd); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("stale head: %v", err)
+	}
+	cmd.Fingerprint = commit
+	if _, err := db.OrcaOperations(t.Context(), "owner", tenant, cmd); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.OrcaOperations(t.Context(), "owner", tenant, cmd); !errors.Is(err, store.ErrConflict) {
+		t.Fatal("duplicate revert", err)
+	}
+	if read(1).Revert != cmd.Subject {
+		t.Fatal("revert missing")
+	}
 }

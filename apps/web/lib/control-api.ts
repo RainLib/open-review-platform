@@ -1599,6 +1599,7 @@ export type AgentTaskPlan = {
 };
 
 export type AgentTaskPlanSections = {
+  personal_checkpoint?: string;
  source_requirements?: string;
  repository_evidence?: string;
   acceptance_criteria?: string[];

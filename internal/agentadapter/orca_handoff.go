@@ -24,6 +24,9 @@ func orcaRepository(submission Submission) orcaexec.Repository {
 }
 
 func validOrcaSubmission(s Submission) bool {
+	if s.Snapshot != nil && (s.Task.OriginKind != "issue" || !s.Limits.Workflow.Enabled || !s.Snapshot.Valid() || s.Snapshot.Base != s.Task.SourceBaseSHA || !strings.Contains(s.Plan.Summary, s.Snapshot.Marker())) {
+		return false
+	}
 	b := s.Task.WorkPlanOrca
 	if parent := s.Task.WorkPlanParent; parent != nil && (!parent.Valid() || s.Task.OriginKind == "campaign") {
 		return false
@@ -35,7 +38,7 @@ func validOrcaSubmission(s Submission) bool {
 
 func (pipeline Pipeline) useOrcaExecution(s Submission) (bool, error) {
 	configured := pipeline.OrcaHandoff.Includes(orcaRepository(s))
-	if !validOrcaSubmission(s) || s.Task.WorkPlanOrca != nil && !configured && pipeline.OrcaDelivery == nil {
+	if !validOrcaSubmission(s) || s.Snapshot != nil && pipeline.OrcaDelivery == nil || s.Task.WorkPlanOrca != nil && !configured && pipeline.OrcaDelivery == nil {
 		return false, &orcaHandoffFailure{cause: fmt.Errorf("approved Orca plan has no matching configured route")}
 	}
 	return configured && s.Task.OriginKind != "campaign", nil

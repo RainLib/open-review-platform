@@ -90,6 +90,7 @@ func TestConcurrentNativeProposals(t *testing.T) {
 			Plan struct {
 				Operation string
 				Files     map[string]string
+				Create    []string
 			}
 		}
 		if json.NewDecoder(r.Body).Decode(&req) != nil || json.Unmarshal([]byte(req.Input), &v) != nil {
@@ -107,7 +108,10 @@ func TestConcurrentNativeProposals(t *testing.T) {
 		}
 		src := v.Plan.Files["x.go"]
 		text := fmt.Sprintf(`{"operation":%q,"edits":[{"path":"x.go","before":%q,"after":"fixed"}]}`, v.Plan.Operation, src)
-		fmt.Fprintf(w, `{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":%q}]}]}`, text)
+		if src == "two" && len(v.Plan.Create) == 1 && v.Plan.Create[0] == "new.go" {
+			text = strings.TrimSuffix(text, "]}") + `,{"path":"new.go","before":"","after":"package example\n"}]}`
+		}
+		fmt.Fprintf(w, `{"status":"completed","usage":{"total_tokens":128},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":%q}]}]}`, text)
 	}))
 	defer upstream.Close()
 	pool, e := agentnode.StartPatch(agentnode.Model{BaseURL: upstream.URL, Name: "fixture", Key: "fixture", Client: upstream.Client()}, "", func(tok string, args []string) *exec.Cmd {
@@ -141,7 +145,7 @@ func TestConcurrentNativeProposals(t *testing.T) {
 		t.Fatal(e)
 	}
 	control := &mockProposalControl{}
-	s := service{q, pool, map[string]bool{"x.go": true}, make(chan struct{}, 2), control, uuid.New()}
+	s := service{q, pool, map[string]bool{"x.go": true}, make(chan struct{}, 2), control, uuid.New(), map[string]bool{"new.go": true}}
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
 	defer cancel()
 	result := make(chan bool, 2)
@@ -155,11 +159,22 @@ func TestConcurrentNativeProposals(t *testing.T) {
 		write(id+"/active.json", map[string]any{"ticket_sha256": th, "until": time.Now().Add(7 * time.Second)})
 		write(id+"/dispatch-claim.json", map[string]any{"ticket_sha256": th, "route": route})
 		write(id+"/dispatch.json", orcafleet.Receipt{TicketSHA: th, Dispatch: "ctx_" + src, Task: "task_" + src, Run: route.Run, Workspace: "repo::/work/openreview-" + id, State: "ready"})
-		body, _ := json.Marshal(request{id, ticket.BaseSHA, map[string]string{"x.go": src}})
+		req := request{id, ticket.BaseSHA, map[string]string{"x.go": src}, []string{"unlisted.go"}}
+		denied, _ := json.Marshal(req)
+		test := httptest.NewRecorder()
+		s.ServeHTTP(test, httptest.NewRequestWithContext(ctx, "POST", "/propose", bytes.NewReader(denied)))
+		if test.Code != 403 {
+			t.Fatal("unlisted creation not refused", test.Code)
+		}
+		req.Create = nil
+		if src == "two" {
+			req.Create = []string{"new.go"}
+		}
+		body, _ := json.Marshal(req)
 		go func() {
 			w := httptest.NewRecorder()
 			s.ServeHTTP(w, httptest.NewRequestWithContext(ctx, "POST", "/propose", bytes.NewReader(body)))
-			result <- w.Code == 200 && strings.Contains(w.Body.String(), `"before":"`+src+`"`)
+			result <- w.Code == 200 && strings.Contains(w.Body.String(), `"path":"new.go"`) == (src == "two") && strings.Contains(w.Body.String(), `"before":"`+src+`"`)
 		}()
 	}
 	for range 2 {
@@ -175,13 +190,13 @@ func TestConcurrentNativeProposals(t *testing.T) {
 	if calls.Load() != 2 {
 		t.Fatal(calls.Load())
 	}
-	if control.claims.Load() != 2 || control.binds.Load() != 4 || control.completed.Load() != 2 {
+	if control.claims.Load() != 2 || control.binds.Load() != 4 || control.completed.Load() != 2 || control.usage.Load() != 2 {
 		t.Fatal("missing lifecycle receipts")
 	}
 	t.Log("two native dispatches overlapped on one isolated stdio peer and returned separate edits")
 }
 
-type mockProposalControl struct{ claims, binds, completed atomic.Int32 }
+type mockProposalControl struct{ claims, binds, completed, usage atomic.Int32 }
 
 func (m *mockProposalControl) ClaimProposal(_ context.Context, _, _ uuid.UUID, _ string) error {
 	m.claims.Add(1)
@@ -196,4 +211,110 @@ func (m *mockProposalControl) FinishProposal(_ context.Context, _, _ uuid.UUID, 
 		m.completed.Add(1)
 	}
 	return nil
+}
+
+func TestThreadWorkerEdits(t *testing.T) {
+	id, op := uuid.NewString(), uuid.NewString()
+	root := filepath.Join(t.TempDir(), "openreview-"+id)
+	if e := os.Mkdir(root, 0700); e != nil {
+		t.Fatal(e)
+	}
+	git := func(args ...string) string {
+		raw, e := workerGit(t.Context(), root, nil, args...)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return strings.TrimSpace(string(raw))
+	}
+	git("init", "-q", "--template=")
+	f := filepath.Join(root, "file.go")
+	if err := os.WriteFile(f, []byte("before\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "file.go")
+	git("-c", "user.name=Local", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+	base := git("rev-parse", "HEAD")
+	files := map[string]string{"file.go": "before\n"}
+	text := fmt.Sprintf(`{"operation":%q,"edits":[{"path":"file.go","before":"before","after":"after"}]}`, op)
+	if implement(root, uuid.NewString(), base, op, files, text) == nil || implement(root, id, base, op, files, strings.Replace(text, "file.go", "../escape.go", 1)) == nil {
+		t.Fatal("out of scope")
+	}
+	extra := filepath.Join(root, "untracked.go")
+	if e := os.WriteFile(extra, []byte("pending"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	if implement(root, id, base, op, files, text) == nil {
+		t.Fatal("accepted untracked changes")
+	}
+	if e := os.Remove(extra); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.WriteFile(f, []byte("staged\n"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	git("add", "file.go")
+	if e := os.WriteFile(f, []byte(files["file.go"]), 0600); e != nil {
+		t.Fatal(e)
+	}
+	if implement(root, id, base, op, files, text) == nil {
+		t.Fatal("accepted conflicting index")
+	}
+	git("restore", "--staged", "file.go")
+	if e := implement(root, id, base, op, files, text); e != nil {
+		t.Fatal(e)
+	}
+	if !strings.Contains(git("diff"), "+after") || git("rev-parse", "HEAD") != base || implement(root, id, base, op, files, text) == nil {
+		t.Fatal("context drift or duplicate write")
+	}
+}
+
+func (m *mockProposalControl) RecordProposalUsage(_ context.Context, _, _ uuid.UUID, model string, tokens int64) error {
+	if tokens == 128 && model == "fixture" {
+		m.usage.Add(1)
+	}
+	return nil
+}
+
+func TestThreadBatchAndCreate(t *testing.T) {
+	id, op := uuid.NewString(), uuid.NewString()
+	root := filepath.Join(t.TempDir(), "openreview-"+id)
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	git := func(args ...string) string {
+		raw, e := workerGit(t.Context(), root, nil, args...)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return strings.TrimSpace(string(raw))
+	}
+	git("init", "-q", "--template=")
+	files := map[string]string{"file.go": "first middle last\n"}
+	if err := os.WriteFile(filepath.Join(root, "file.go"), []byte(files["file.go"]), 0600); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "file.go")
+	git("-c", "user.name=Local", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+	base := git("rev-parse", "HEAD")
+	raw := fmt.Sprintf(`{"operation":%q,"edits":[{"path":"file.go","before":"last","after":"new end"},{"path":"file.go","before":"first","after":"last"},{"path":"pkg/add.go","before":"","after":"package pkg\n"}]}`, op)
+	run := func(s string, names ...string) error { return implement(root, id, base, op, files, s, names...) }
+	if run(raw) == nil || run(raw, "file.go") == nil || run(strings.Replace(raw, `"first"`, `"middle last"`, 1), "pkg/add.go") == nil || git("status", "--porcelain") != "" {
+		t.Fatal("accepted invalid batch or partially changed workspace")
+	}
+	only := fmt.Sprintf(`{"operation":%q,"edits":[{"path":"pkg/add.go","before":"","after":"package pkg\n"}]}`, op)
+	if e := run(only, "pkg/add.go"); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.Remove(filepath.Join(root, "pkg/add.go")); e != nil {
+		t.Fatal(e)
+	}
+	if e := run(raw, "pkg/add.go"); e != nil {
+		t.Fatal(e)
+	}
+	for path, want := range map[string]string{"file.go": "last middle new end\n", "pkg/add.go": "package pkg\n"} {
+		b, e := os.ReadFile(filepath.Join(root, path))
+		if e != nil || string(b) != want {
+			t.Fatalf("%q %v", b, e)
+		}
+	}
 }

@@ -229,7 +229,11 @@ func notificationTitle(event domain.NotificationEvent) string {
 func notificationMessage(event domain.NotificationEvent) string {
 	if n := event.Duty; n != nil {
 		safe := strings.NewReplacer("\n", " ", "\r", " ", "<", "＜", ">", "＞", "@", "＠", "[", "［", "]", "］")
-		action := map[string]string{"route_wait":"检查执行路由","quota_wait":"核对工作区或账号配额","capacity_wait":"核对节点容量","bot_failure":"修复 Bot 连接","bot_offline":"恢复 Bot 心跳","bot_backlog":"检查事件队列","admission_stalled":"检查子单准入","delivery_stalled": "排查投递积压", "stale_report": "核对过期节点报告", "missing_report": "核对缺失节点报告", "pool_unavailable": "恢复节点池容量", "plan": "拟定计划", "approve": "审批计划", "clarify": "澄清需求", "answer": "答复 Orca", "expired": "核对已过期的问题", "handoff": "审批接管", "reconcile": "核对交接", "investigate": "排查阻塞", "accept": "验收交付", "review": "核对检查结果", "merge_check": "核对合并条件", "merge": "核准发布"}[n.Action]
+		action := map[string]string{
+			"review_not_received": "核对 PR / MR 回调与订阅", "analysis_not_observed": "核对平台审查检查",
+			"consumer_missing": "核对审查消息消费", "no_dispatch": "排查审查派发", "relay_wait": "核对审查投递",
+			"publication_failed": "排查审查回写失败", "missing_receipt": "核对审查状态回执", "check_unconfirmed": "确认审查检查状态",
+			"route_wait": "检查执行路由", "quota_wait": "核对工作区或账号配额", "capacity_wait": "核对节点容量", "bot_failure": "修复 Bot 连接", "bot_offline": "恢复 Bot 心跳", "bot_backlog": "检查事件队列", "admission_stalled": "检查子单准入", "delivery_stalled": "排查投递积压", "stale_report": "核对过期节点报告", "missing_report": "核对缺失节点报告", "pool_unavailable": "恢复节点池容量", "plan": "拟定计划", "approve": "审批计划", "clarify": "澄清需求", "answer": "答复 Orca", "expired": "核对已过期的问题", "handoff": "审批接管", "reconcile": "核对交接", "investigate": "排查阻塞", "accept": "验收交付", "review": "核对检查结果", "merge_check": "核对合并条件", "merge": "核准发布"}[n.Action]
 		handler := n.Handler
 		if handler == "" {
 			handler = "缺少合格处理人"

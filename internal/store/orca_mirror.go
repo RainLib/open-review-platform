@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"github.com/RainLib/open-review-platform/internal/worktreesync"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -91,12 +92,12 @@ func SyncOrcaMirror(ctx context.Context, root string, source MirrorSource, local
 		return e
 	}
 	if db != nil {
-		return db.checkPersonalMirror(ctx, source, run)
+		return db.checkPersonalMirror(ctx, source, dir, run)
 	}
 	return nil
 }
 
-func (s *PostgresStore) checkPersonalMirror(ctx context.Context, scope MirrorSource, run mirrorGit) error {
+func (s *PostgresStore) checkPersonalMirror(ctx context.Context, scope MirrorSource, dir string, run mirrorGit) error {
 	rows, e := s.pool.Query(ctx, `SELECT DISTINCT ON (h.id) r.id,h.task_id,r.branch,r.head_sha,b.head_sha,coalesce(t.source_base_sha,'')
  FROM orca_personal_receipts r JOIN agent_handoff_requests h ON h.id=r.handoff_id
  JOIN orca_personal_receipts b ON b.handoff_id=h.id AND b.action='bind' AND b.branch=r.branch
@@ -139,10 +140,17 @@ func (s *PostgresStore) checkPersonalMirror(ctx context.Context, scope MirrorSou
 				}
 			}
 		}
+		var manifest *string
+		if state == "matched" {
+			if snap, err := worktreesync.Capture(ctx, dir, r.base, r.head, false); err == nil {
+				hash := snap.CommittedDigest()
+				manifest = &hash
+			}
+		}
 		_, e = s.pool.Exec(ctx, `WITH prior AS (SELECT id,mirror_state FROM orca_personal_receipts WHERE id=$1 FOR UPDATE),
- checked AS(UPDATE orca_personal_receipts r SET mirror_state=$2,mirror_checked_at=now() FROM prior p WHERE r.id=p.id RETURNING p.mirror_state)
+ checked AS(UPDATE orca_personal_receipts r SET mirror_state=$2,mirror_checked_at=now(),mirror_manifest=$5 FROM prior p WHERE r.id=p.id RETURNING p.mirror_state)
  INSERT INTO orca_operations_events(tenant_id,task_id,object_id,kind,state,actor)
- SELECT $3,$4,$1,'personal',$2,'system:mirror' FROM checked WHERE mirror_state<>$2`, r.id, state, scope.Tenant, r.task)
+ SELECT $3,$4,$1,'personal',$2,'system:mirror' FROM checked WHERE mirror_state<>$2`, r.id, state, scope.Tenant, r.task, manifest)
 		if e != nil {
 			return e
 		}

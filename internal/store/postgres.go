@@ -18,8 +18,9 @@ import (
 )
 
 type PostgresStore struct {
-	parentReader func(context.Context, domain.ReviewJob, string, string) error
-	pool         *pgxpool.Pool
+	handbackLimits HandbackResolver
+	parentReader   func(context.Context, domain.ReviewJob, string, string) error
+	pool           *pgxpool.Pool
 	// Deployment-owned web origins. Adapter callbacks still have to match the
 	// admitted provider, repository and exact PR/MR number.
 	agentDraftURLPolicy domain.AgentDraftURLPolicy

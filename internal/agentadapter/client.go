@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/RainLib/open-review-platform/internal/skillset"
+	"github.com/RainLib/open-review-platform/internal/worktreesync"
 	"io"
 	"net/http"
 	"net/url"
@@ -21,12 +22,13 @@ import (
 // responsible for provisioning its own sandbox and scoped provider access; it
 // is never handed Open Review's provider credential reference or local path.
 type Submission struct {
-	PreferredNode string          `json:"preferred_node,omitempty"`
-	RequiredNode  string          `json:"required_node,omitempty"`
-	RequiredRun   string          `json:"required_run,omitempty"`
-	Skills        skillset.Bundle `json:"skills,omitempty"`
-	AttemptID     string          `json:"attempt_id"`
-	CallbackURL   string          `json:"callback_url"`
+	Snapshot      *worktreesync.Snapshot `json:"worktree_snapshot,omitempty"`
+	PreferredNode string                 `json:"preferred_node,omitempty"`
+	RequiredNode  string                 `json:"required_node,omitempty"`
+	RequiredRun   string                 `json:"required_run,omitempty"`
+	Skills        skillset.Bundle        `json:"skills,omitempty"`
+	AttemptID     string                 `json:"attempt_id"`
+	CallbackURL   string                 `json:"callback_url"`
 	Task          struct {
 		InstallationID        string                           `json:"installation_id"`
 		Provider              domain.Provider                  `json:"provider"`
@@ -113,6 +115,20 @@ func (client *Client) CheckOrcaRoute(ctx context.Context, r domain.OrcaRouteScop
 	return client.probeBody(ctx, "/v1/open-review/readiness/orca-route", data)
 }
 func (client *Client) probeBody(ctx context.Context, path string, body []byte) error {
+	return client.readProbe(ctx, path, body, nil)
+}
+func (client *Client) HandbackLimits(ctx context.Context, r domain.OrcaRouteScope) (worktreesync.Limits, error) {
+	var out worktreesync.Limits
+	data, err := json.Marshal(r)
+	if err == nil {
+		err = client.readProbe(ctx, "/v1/open-review/handback-limits", data, &out)
+	}
+	if err == nil && (!out.Verified || len(out.Allowed) == 0 || out.Files < 1 || out.Bytes < 1 || out.Bytes > 2<<20) {
+		err = fmt.Errorf("invalid handback limits")
+	}
+	return out, err
+}
+func (client *Client) readProbe(ctx context.Context, path string, body []byte, out *worktreesync.Limits) error {
 	if client == nil {
 		return fmt.Errorf("agent adapter client is not configured")
 	}
@@ -129,7 +145,10 @@ func (client *Client) probeBody(ctx context.Context, path string, body []byte) e
 		return fmt.Errorf("probe agent adapter: %w", err)
 	}
 	defer response.Body.Close()
-	if response.StatusCode != http.StatusNoContent {
+	if out != nil && response.StatusCode == http.StatusOK {
+		return json.NewDecoder(io.LimitReader(response.Body, 64<<10)).Decode(out)
+	}
+	if out != nil || response.StatusCode != http.StatusNoContent {
 		return fmt.Errorf("agent adapter probe returned HTTP %d", response.StatusCode)
 	}
 	return nil
@@ -139,7 +158,10 @@ func (client *Client) Submit(ctx context.Context, target domain.AgentTaskAttempt
 	if client == nil || target.Attempt.ID.String() == "" || target.Task.ID.String() == "" || target.Plan.ID.String() == "" || target.Task.SourceState != "ready" || !(domain.AgentTaskSourceSnapshot{BaseRef: target.Task.SourceBaseRef, BaseSHA: target.Task.SourceBaseSHA}).Valid() {
 		return "", fmt.Errorf("agent adapter client submission is invalid")
 	}
-	requestBody := Submission{PreferredNode: target.PreferredNode, RequiredNode: target.RequiredNode, RequiredRun: target.RequiredRun, Skills: target.Skills, AttemptID: target.Attempt.ID.String(), CallbackURL: client.callback}
+	if checkpoint := target.Plan.Sections.PersonalCheckpoint; checkpoint != "" && (target.Snapshot == nil || !strings.Contains(checkpoint, target.Snapshot.Marker())) {
+		return "", fmt.Errorf("missing approved personal snapshot")
+	}
+	requestBody := Submission{Snapshot: target.Snapshot, PreferredNode: target.PreferredNode, RequiredNode: target.RequiredNode, RequiredRun: target.RequiredRun, Skills: target.Skills, AttemptID: target.Attempt.ID.String(), CallbackURL: client.callback}
 	requestBody.Task.InstallationID = target.Task.InstallationID.String()
 	requestBody.Task.Provider = target.Task.Provider
 	requestBody.Task.APIBaseURL = target.Task.APIBaseURL

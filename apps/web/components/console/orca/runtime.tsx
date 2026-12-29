@@ -1,10 +1,12 @@
 "use client";
+import { Manifest } from "./manifest";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { useEffect, useState, type FormEvent } from "react";
 import { Activity, AlarmClock, GitBranch, FlaskConical, RefreshCw, ArrowRight } from "lucide-react";
 import { taskURL } from "@/lib/agent-flow";
 import { Empty, Notice, Tag, useAdmin, useCopy } from "./shared";
+import { Delivery, type DeliveryReport } from "./delivery";
 import "./runtime.css";
 
 type Item = {
@@ -62,6 +64,9 @@ type Binding = {
   candidates: { id: string; version: number; checks: number }[];
 };
 type Incident = {
+  api_base_url?: string;
+  review_number?: number;
+  head_sha?: string;
   published_at?: string;
   consumer_seen_at?: string;
   item_id?: string;
@@ -124,10 +129,14 @@ type Route = {
   }[];
 };
 type Report = {
+  delivery?: DeliveryReport;
   waiting?: {task_id:string;repository:string;reason:string;since_at:string}[];
   proposals?: {attempt_id:string;task_id:string;repository:string;origin_number:number;run_id:string;dispatch_id:string;thread_id:string;turn_id:string;state:string;created_at:string}[];
+  collaborations?: {task_id:string;repository:string;origin_number:number;run_id:string;node_name?:string;subject:string;version:number;file_count:number;
+    conflicts:number;converged:boolean;personal_at:string;cloud_at?:string;accepting:boolean;online:boolean}[];
   handoffs?: {id:string;task_id:string;repository:string;api_base_url:string;origin_number:number;revision:number;requester:string;member_active:boolean;
-    state:string;receipt?:string;branch?:string;head_sha?:string;mirror?:string;mirror_checked_at?:string;
+    live_repository?:boolean;live_session?:string;live_version?:number;live_files?:number;live_conflicts?:number;live_converged?:boolean;live_personal_at?:string;live_cloud_at?:string;
+    state:string;snapshot_sha256?:string;cloud_requested_at?:string;cloud_plan_id?:string;receipt?:string;branch?:string;head_sha?:string;mirror?:string;mirror_checked_at?:string;
     decision?:string;decision_note?:string;final_note?:string;review_run?:string;review_number?:number;
     reviews:{run:string;number:number;review:string;gate?:string;ci?:string;checked?:string}[]}[];
   instances?: {
@@ -201,6 +210,18 @@ function statusLabel(value: string, tr: ReturnType<typeof useCopy>) {
     proposal_instance: "建议池调度",
     handoff_reassign: "改派交接",
     handoff_end: "终止交接",
+    repo_open: "开启仓库同步",
+    worker_join: "加入 Worker 协同编辑",
+    watch_review: "核对冲突内容",
+    watch_abort: "中止协同并阻止交付",
+    watch_open: "开启工作树同步",
+    watch_join: "云端工作树已接入",
+    watch_conflict: "工作树出现冲突",
+    watch_resolved: "工作树冲突减少",
+    watch_stop: "停止工作树同步",
+    handback: "申请交回云端",
+    handoff_cloud: "已交回云端",
+    cloud: "已交回云端",
     handoff_return: "退回修改",
     handoff_accept: "验收归档",
     reconciling: "待核对交接",
@@ -275,6 +296,7 @@ export function Runtime({ org }: { org: string }) {
     tr = useCopy(),
     q = useSearchParams();
   const tabs = [
+    ["delivery", Activity, tr("交付与接入", "Delivery & setup")],
     ["health", AlarmClock, tr("告警与配额", "Health & limits")],
     ["events", Activity, tr("执行事件", "Live events")],
     ["handoffs", Activity, tr("交接与验收", "Handoffs")],
@@ -286,7 +308,7 @@ export function Runtime({ org }: { org: string }) {
   const section = tabs.find(([key]) => key === q.get("section"))?.[0] ?? "health";
   const base = taskURL(org, "") + "?view=runtime&section=";
   const query = new URLSearchParams({ section });
-  for (const key of ["offset", "before", "task", "plan"]) {
+  for (const key of ["offset", "before", "task", "plan", "incident"]) {
     const value = q.get(key);
     if (value) query.set(key, value);
   }
@@ -437,6 +459,14 @@ function Section({
   const more = query.toString();
   const size = section === "health" ? 50 : section === "plans" ? 20 : 50;
   const actions: Record<string, string> = {
+    review_not_received: tr("未收到预期 PR / MR，请核对 Bot 订阅及平台投递","Expected PR / MR missing. Verify webhook delivery."),
+    analysis_not_observed: tr("平台未返回预期 Analysis 检查，请核对 App 与回写权限","Expected Analysis check missing. Verify app permissions."),
+    consumer_missing: tr("审查消息无人消费，可在交付与接入中核对重投","Review not consumed. Inspect Delivery & setup."),
+    no_dispatch: tr("审查尚无派发消息","No dispatch message"),
+    relay_wait: tr("审查等待消息投递","Waiting for review relay"),
+    publication_failed: tr("平台回写失败","Publication failed"),
+    missing_receipt: tr("缺少检查回执","Missing status receipt"),
+    check_unconfirmed: tr("尚未确认检查回执","Unconfirmed status receipt"),
     lease_expired: tr("执行租约已过期，等待回收并核对原作业", "Lease expired. Reconcile the original job."),
     missing_report: tr("尚未收到节点报告", "No node report received"),
     pool_unavailable: tr("节点池没有可用节点", "No available nodes"),
@@ -479,8 +509,10 @@ function Section({
     data?.bindings?.length ??
     data?.routes?.length ??
     Math.max(
+      ...(["reviews","setup","stages","releases","bridges","watches","merges"] as const).map(k=>data?.delivery?.[k].length??0),
       data?.threads?.length ?? 0,
       data?.instances?.length ?? 0,
+      data?.collaborations?.length ?? 0,
       data?.handoffs?.length ?? 0,
       data?.waiting?.length ?? 0,
       data?.proposals?.length ?? 0,
@@ -551,11 +583,26 @@ function Section({
           <Link href={events(w.task_id)}>{tr("定位事件","Inspect")}</Link>
         </div>
       ))}
-      {data?.handoffs?.length===0 && <Empty>{tr("没有交接记录","No handoffs")}</Empty>}
+      {data?.delivery && <Delivery focused={query.has("incident")} d={data.delivery} org={org} launch={launch} />}
+      {data?.collaborations?.map(c=><article className="oq-panel oq-stack" key={c.task_id}>
+        <div className="oq-between">
+          <strong>{c.repository} #{c.origin_number} · {c.subject}</strong>
+          <Tag tone={c.conflicts||!c.online ? "red" : c.converged ? "green" : "gold"}>
+            {!c.online ? tr("节点失联","Node offline") : c.conflicts ? tr("同步冲突","Sync conflicts")+" · "+c.conflicts : c.converged ? tr("上次核对一致","Last check matched") : tr("等待双端确认","Awaiting confirmation")}
+          </Tag>
+        </div>
+        <strong>{tr("Worker 协同编辑","Worker collaboration")} · v{c.version} · {c.file_count} {tr("个变更文件","changed files")}</strong>
+        <small>{c.run_id} · {c.node_name||tr("本机节点","Local node")}</small>
+        <small>{tr("个人端最后联系","Last personal contact")} · {new Date(c.personal_at).toLocaleString(locale)}
+          {" · "}{tr("Worker 最后联系","Last Worker contact")} · {c.cloud_at ? new Date(c.cloud_at).toLocaleString(locale) : tr("等待首次同步","Awaiting first sync")}</small>
+        <p>{!c.accepting ? tr("Worker 已结束，等待核对并停止同步后校验候选补丁。","Worker finished. Confirm and stop sync before patch verification.") : c.conflicts ? tr("两端副本均已保留，请开发者核对并解决冲突。","Both copies are retained. Resolve the conflict in the developer terminal.") : tr("协同期间暂停候选补丁交付。","Candidate delivery is paused during collaboration.")}</p>
+        <div className="or-actions"><Link href={task(c.task_id)}>{tr("核对任务","Inspect task")}</Link><Link href={events(c.task_id)}>{tr("查看事件","Inspect")}</Link></div>
+      </article>)}
+      {data?.handoffs?.length===0 && !data?.collaborations?.length && <Empty>{tr("没有交接记录","No handoffs")}</Empty>}
       {data?.handoffs?.map(h=>{
         const active=h.state==="reconciling"||h.state==="ready";
         const cmd={task:h.task_id,id:h.id,revision:h.revision,phase:h.state,receipt:h.receipt||undefined};
-        const canReview=h.state==="ready" && h.receipt && !h.decision;
+        const canReview=!h.live_session && h.state==="ready" && h.receipt && !h.decision;
         return <article className="oq-panel oq-stack" key={h.id}>
           <div className="oq-between">
             <strong>{h.repository} #{h.origin_number} · {h.requester}</strong>
@@ -565,6 +612,21 @@ function Section({
           {h.head_sha && <div><strong>{h.branch} · {h.head_sha.slice(0,12)}</strong>
             <small>{statusLabel(h.mirror||"pending",tr)} {h.mirror_checked_at && new Date(h.mirror_checked_at).toLocaleString(locale)}</small></div>}
           {h.decision==="returned" && <p>{tr("已退回修改","Changes requested")} · {h.decision_note}</p>}
+          {h.live_session && <div className="oq-stack">
+            <div className="oq-between">
+              <strong>{h.live_repository ? tr("仓库自动同步","Repository sync") : tr("工作树实时同步","Live worktree sync")} · v{h.live_version} · {h.live_files} {tr("个文件","files")}</strong>
+              <Tag tone={h.live_conflicts ? "red" : h.live_converged ? "green" : "gold"}>
+                {h.live_conflicts ? tr("同步冲突","Sync conflicts")+" · "+h.live_conflicts : h.live_converged ? tr("上次核对一致","Last check matched") : tr("等待双端确认","Awaiting confirmation")}
+              </Tag>
+            </div>
+            <small>{tr("个人端最后联系","Last personal contact")} · {h.live_personal_at && new Date(h.live_personal_at).toLocaleString(locale)}
+              {" · "}{tr("云端最后联系","Last cloud contact")} · {h.live_cloud_at ? new Date(h.live_cloud_at).toLocaleString(locale) : tr("尚未接入","Not connected")}</small>
+            <small>{h.live_conflicts ? tr("请开发者在两端核对冲突文件，保留所需修改后再停止同步。","Compare both copies and keep the intended edits before stopping sync.") : tr("请开发者停止同步后再回传提交和验收。","Stop sync before reporting a commit and verifying it.")}</small>
+          </div>}
+          {h.snapshot_sha256 && <small>{tr("工作树快照已接收","Worktree snapshot received")} · SHA-256 {h.snapshot_sha256.slice(0,16)}</small>}
+          {h.snapshot_sha256 && h.receipt && <Manifest key={org+h.receipt+h.snapshot_sha256} org={org} task={h.task_id} receipt={h.receipt} digest={h.snapshot_sha256}/>}
+          {h.cloud_requested_at && canReview && <p>{h.snapshot_sha256 ? tr("请确认个人端已停止写入。新计划重新审批后，Orca 将在启动前还原工作树。","Confirm personal editing has stopped. Orca will restore the worktree after plan approval and before launch.") : tr("缺少工作树快照，请退回开发者重新回传。","Snapshot missing. Return to the developer for a new report.")}</p>}
+          {h.cloud_plan_id && <Link href={task(h.task_id)}>{tr("查看回交计划","Inspect return plan")} · {h.cloud_plan_id}</Link>}
           {h.final_note && <p>{h.final_note}</p>}
           {h.review_run && <Link href={"/"+encodeURIComponent(org)+"/reviews/"+h.review_run}>PR / MR #{h.review_number} · {tr("验收记录","Accepted review")}</Link>}
           {canReview && !h.reviews.length && <small>{tr("尚未找到当前分支与提交对应的 Review。","No current review for this branch and commit.")}</small>}
@@ -580,6 +642,8 @@ function Section({
           <div className="or-actions">
             <Link href={task(h.task_id)}>{tr("核对任务","Inspect task")}</Link>
             <Link href={events(h.task_id)}>{tr("查看事件","Inspect")}</Link>
+            {canReview && h.cloud_requested_at && <button className="oq-btn" disabled={!h.member_active || !h.snapshot_sha256 || h.mirror!=="matched"}
+              onClick={()=>launch({...cmd,action:"handoff_cloud",fingerprint:h.head_sha},tr("确认停止个人写入并创建新的 Orca 待审计划","Confirm personal writes stopped and create a new Orca plan for approval")+" · "+h.branch+" · "+h.head_sha)}>{tr("交回云端","Return to cloud")}</button>}
             {canReview && <button className="oq-btn" onClick={()=>launch({...cmd,action:"handoff_return"},tr("退回修改","Request changes"))}>{tr("退回修改","Request changes")}</button>}
             {active && <button className="oq-btn" onClick={()=>launch({...cmd,action:"handoff_end"},tr("终止交接，保持自动任务停止","End handoff and keep automation stopped"))}>{tr("终止交接","End handoff")}</button>}
           </div>
@@ -760,10 +824,12 @@ function Section({
                       : actions[a.kind] || a.kind}</b>
                     {a.item_id && <small>{a.item_id} · {tr("代次", "Generation")} {a.generation}</small>}
                     <small>
-                      {a.repository || a.object_id} · {new Date(a.since_at).toLocaleString(locale)}
+                      {a.repository || a.object_id}{a.review_number ? " #" + a.review_number : ""} · {new Date(a.since_at).toLocaleString(locale)}
                     </small>
+                    {a.api_base_url && <small>{a.api_base_url} · {a.head_sha?.slice(0, 12)}</small>}
                   </div>
                   <div className="or-actions">
+                    {a.review_number && <Link href={base + "delivery&incident=" + a.object_id}>{tr("定位投递", "Inspect delivery")}</Link>}
                     {a.kind.startsWith("bot_") && <Link href={taskURL(org,"")+"?view=bots"}>{tr("Bot 连接","Bot connections")}</Link>}
                     {a.task_id && <Link href={events(a.task_id)}>{tr("定位事件", "Inspect")}</Link>}
                     {(a.plan_id || a.kind === "item_failed") && (

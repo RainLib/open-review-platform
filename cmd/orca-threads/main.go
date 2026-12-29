@@ -29,6 +29,7 @@ import (
 type request struct {
 	Attempt, Base string
 	Files         map[string]string
+	Create        []string
 }
 type proposalControl interface {
 	ClaimProposal(context.Context, uuid.UUID, uuid.UUID, string) error
@@ -36,17 +37,18 @@ type proposalControl interface {
 	FinishProposal(context.Context, uuid.UUID, uuid.UUID, bool) error
 }
 type service struct {
-	q        *orcafleet.Queue
-	pool     *agentnode.Pool
-	allowed  map[string]bool
-	slots    chan struct{}
-	db       proposalControl
-	instance uuid.UUID
+	q         *orcafleet.Queue
+	pool      *agentnode.Pool
+	allowed   map[string]bool
+	slots     chan struct{}
+	db        proposalControl
+	instance  uuid.UUID
+	creatable map[string]bool
 }
 
 func (s *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var in request
-	if r.Method != "POST" || r.URL.Path != "/propose" || json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10)).Decode(&in) != nil || len(in.Files) == 0 {
+	if r.Method != "POST" || r.URL.Path != "/propose" || json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10)).Decode(&in) != nil || len(in.Files) == 0 || len(in.Files)+len(in.Create) > 32 {
 		w.WriteHeader(400)
 		return
 	}
@@ -56,8 +58,16 @@ func (s *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	seen := map[string]bool{}
+	for _, path := range in.Create {
+		if !s.creatable[path] || seen[path] {
+			w.WriteHeader(403)
+			return
+		}
+		seen[path] = true
+	}
 	p, e := s.q.Proposal(in.Attempt)
-	if e != nil || p.Ticket.BaseSHA != in.Base {
+	if e != nil || p.Ticket.StartSHA() != in.Base {
 		w.WriteHeader(409)
 		return
 	}
@@ -86,7 +96,7 @@ func (s *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	op := uuid.NewString()
-	plan, e := json.Marshal(map[string]any{"operation": op, "requirements": p.Ticket.Plan + p.Ticket.Skills.Prompt(), "files": in.Files, "criteria": p.Ticket.Criteria, "diagnostics": p.Ticket.Diagnostics, "plan_sha256": p.Ticket.PlanSHA})
+	plan, e := json.Marshal(map[string]any{"operation": op, "requirements": p.Ticket.Plan + p.Ticket.Skills.Prompt(), "files": in.Files, "create": in.Create, "criteria": p.Ticket.Criteria, "diagnostics": p.Ticket.Diagnostics, "plan_sha256": p.Ticket.PlanSHA})
 	if e != nil || len(plan) > 128<<10 {
 		w.WriteHeader(413)
 		return
@@ -116,8 +126,21 @@ func (s *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return s.db.BindProposal(ctx, s.instance, attempt, thread, turn)
 	}
-	state, text := s.pool.Run(ctx, j, bind)
-	if state != "completed" || p.Live() != nil || ctx.Err() != nil || !agentadapter.ValidProposal(in.Files, op, text) {
+	metered := ctx
+	if recorder, ok := s.db.(interface {
+		RecordProposalUsage(context.Context, uuid.UUID, uuid.UUID, string, int64) error
+	}); ok {
+		metered = agentnode.WithUsage(ctx, func(model string, tokens int64) {
+			write, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			if recorder.RecordProposalUsage(write, s.instance, attempt, model, tokens) != nil {
+				log.Print("proposal usage unavailable")
+			}
+		})
+	}
+	state, text := s.pool.Run(metered, j, bind)
+	_, validation := agentadapter.ProposalBatch(in.Files, in.Create, op, text)
+	if state != "completed" || p.Live() != nil || ctx.Err() != nil || validation != nil {
 		w.WriteHeader(409)
 		return
 	}
@@ -127,6 +150,7 @@ func (s *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	finished = true
+	w.Header().Set("X-Orca-Operation", op)
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = io.WriteString(w, text)
 }
@@ -137,11 +161,12 @@ func main() {
 }
 func run() error {
 	if len(os.Args) < 2 {
-		return errors.New("use serve or propose")
+		return errors.New("use serve, propose or implement")
 	}
 	f := flag.NewFlagSet("threads", flag.ContinueOnError)
 	addr := f.String("socket", "/run/openreview/proposals.sock", "private Unix socket")
 	files := f.String("files", "", "exact source paths")
+	additions := f.String("create", "", "explicit comma-separated new source paths")
 	attempt := f.String("attempt", "", "approved attempt")
 	base := f.String("base", "", "frozen SHA")
 	route := f.String("route", "", "route profile")
@@ -163,7 +188,21 @@ func run() error {
 		}
 		allowed[path] = true
 	}
-	if os.Args[1] == "propose" {
+	var create []string
+	creatable := map[string]bool{}
+	if *additions != "" {
+		create = strings.Split(*additions, ",")
+		if len(paths)+len(create) > 32 {
+			return errors.New("too many paths")
+		}
+		for _, path := range create {
+			if !agentadapter.ProposalSource(path) || allowed[path] || creatable[path] {
+				return errors.New("invalid creation path")
+			}
+			creatable[path] = true
+		}
+	}
+	if os.Args[1] == "propose" || os.Args[1] == "implement" {
 		head, err := exec.Command("git", "rev-parse", "HEAD").Output()
 		if err != nil || strings.TrimSpace(string(head)) != *base {
 			return errors.New("worktree base changed")
@@ -172,7 +211,14 @@ func run() error {
 		if e != nil {
 			return e
 		}
-		b, e := json.Marshal(request{*attempt, *base, m})
+		dir, e := os.Getwd()
+		if e != nil {
+			return e
+		}
+		if os.Args[1] == "implement" && workerReady(context.Background(), dir, *attempt, *base, m, create...) != nil {
+			return errWorktree
+		}
+		b, e := json.Marshal(request{*attempt, *base, m, create})
 		if e != nil {
 			return e
 		}
@@ -186,6 +232,13 @@ func run() error {
 		defer resp.Body.Close()
 		if resp.StatusCode != 200 {
 			return fmt.Errorf("no proposal, HTTP %d", resp.StatusCode)
+		}
+		if os.Args[1] == "implement" {
+			raw, err := io.ReadAll(io.LimitReader(resp.Body, 16385))
+			if err != nil || len(raw) > 16384 {
+				return errWorktree
+			}
+			return implement(dir, *attempt, *base, resp.Header.Get("X-Orca-Operation"), m, string(raw), create...)
 		}
 		_, err = io.Copy(os.Stdout, io.LimitReader(resp.Body, 16384))
 		return err
@@ -243,7 +296,7 @@ func run() error {
 		defer stop()
 		_ = db.ProposalHeartbeat(ctx, host.ID, true)
 	}()
-	srv := http.Server{Handler: &service{q, pool, allowed, make(chan struct{}, *cap), db, host.ID}, ReadTimeout: 10 * time.Second, WriteTimeout: 2 * time.Minute}
+	srv := http.Server{Handler: &service{q, pool, allowed, make(chan struct{}, *cap), db, host.ID, creatable}, ReadTimeout: 10 * time.Second, WriteTimeout: 2 * time.Minute}
 	done := make(chan struct{})
 	defer close(done)
 	go func() {

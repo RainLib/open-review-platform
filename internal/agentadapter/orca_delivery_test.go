@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -159,6 +160,30 @@ esac
 			t.Fatalf("fixture readiness timed out: %v", q.Ready())
 		case <-time.After(20 * time.Millisecond):
 		}
+	}
+	if fleet && s.Task.OriginKind == "issue" {
+		const secret = "0123456789abcdef0123456789abcdef"
+		service, e := NewService(ServiceConfig{Secret: secret, CallbackURL: "https://example.invalid/events", StartGateURL: "https://example.invalid/starts", Executor: p, ReceiptDir: t.TempDir()})
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer service.Close()
+		server := httptest.NewServer(service.Handler())
+		defer server.Close()
+		probe, e := NewClient(server.URL, secret, server.URL, time.Second, true)
+		if e != nil {
+			t.Fatal(e)
+		}
+		scope := domain.OrcaRouteScope{Installation: uuid.MustParse(route.Installation), Provider: route.Provider, Repository: route.Name, APIBase: route.APIBase, Profile: route.Agent}
+		got, e := probe.HandbackLimits(t.Context(), scope)
+		if e != nil || !got.Verified || len(got.Allowed) != len(p.AllowedPaths) {
+			t.Fatal("signed scope", got, e)
+		}
+		scope.Repository = "wrong/project"
+		if _, e = probe.HandbackLimits(t.Context(), scope); e == nil {
+			t.Fatal("wrong scope exposed")
+		}
+		t.Log("signed execution limits and rejected other project")
 	}
 	other := *s
 	other.Task.InstallationID = uuid.NewString()

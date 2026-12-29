@@ -1,4 +1,5 @@
 // Launched by TestLocalOrcaBrowser with a production build and a private API.
+import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { createServer } from "node:http";
 import assert from "node:assert/strict";
@@ -76,6 +77,70 @@ try {
     await view.locator(".or-overlay").waitFor({ state: "detached" });
   }
   try {
+    if (process.env.ORCA_WATCH_UI) {
+      for (const width of [1440, 390]) {
+        await p.setViewportSize({ width, height: 900 });
+        await open("handoffs");
+        if (process.env.ORCA_COLLAB_UI) {
+          await view.getByText(/Worker 协同编辑 .*1 个变更文件/).waitFor();
+          await view.getByText(/个人端最后联系 .*Worker 最后联系/).waitFor();
+        } else {
+          await view.getByText(/工作树实时同步 .*2 个文件/).waitFor();
+          await view.getByText(/个人端最后联系 .*云端最后联系/).waitFor();
+        }
+        await view.getByText(/同步冲突 .*1/).waitFor();
+        assert.equal(await view.getByRole("button", {name:"核验并归档"}).count(), 0);
+        assert.doesNotMatch(await view.innerText(), /package mine|package theirs|tracked\.go|retry\.go/);
+      }
+      console.log("Live conflict and heartbeat metadata passed on desktop and mobile");
+    } else {
+    if (!process.env.ORCA_TEST_RETURN) {
+      await p.goto(origin + "/xingye/agent-work");
+      await p.waitForLoadState("networkidle");
+      await p.getByText("我的 Orca 设备",{exact:true}).click();
+      await p.getByLabel("设备名称").fill("Waiting for first pulse");
+      await p.getByRole("button",{name:"生成配对码"}).click();
+      const pending = await p.locator("details code").innerText();
+      const redeemed = await fetch(api+"/v1/tenants/xingye/orca-devices",{
+        method:"POST", headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({action:"redeem",code:pending}),
+      });
+      assert.equal(redeemed.status,200);
+      await redeemed.body.cancel();
+      await p.getByRole("button",{name:"刷新设备"}).click();
+      await p.locator("details").getByText("等待客户端确认",{exact:true}).first().waitFor();
+      assert.equal(await p.locator("details code").count(),0);
+      assert.equal(await p.locator("details").getByText("在线",{exact:true}).count(),0);
+      if(process.env.ORCA_SHOTS) await p.screenshot({path:process.env.ORCA_SHOTS+"/devices-confirming.png"});
+      await p.getByRole("button",{name:"撤销设备"}).first().click();
+      await p.getByRole("button",{name:"确认撤销"}).click();
+      await p.getByText("已撤销",{exact:true}).first().waitFor();
+      console.log("Redeemed but unconfirmed device offline, code hidden and pending grant revoked");
+      await p.getByLabel("设备名称").fill("Local Mac");
+      await p.getByRole("button",{name:"生成配对码"}).click();
+      await p.getByText("等待配对",{exact:true}).first().waitFor();
+      const device = (action,input) => spawnSync(process.env.ORCA_TEST_CLI,["desktop",action],{
+        input, timeout:12000,env:{HOME:process.env.ORCA_DEVICE_HOME,PATH:process.env.PATH},
+      }).status;
+      const code=await p.locator("details code").innerText();
+      assert.equal(device("pair",JSON.stringify({api,workspace:"xingye",code})),0);
+      assert.equal(device("pulse"),0);
+      await p.getByRole("button",{name:"刷新设备"}).click();
+      await p.locator("details").getByText("在线",{exact:true}).first().waitFor();
+      assert.equal(await p.locator("details code").count(),0);
+      if(process.env.ORCA_SHOTS) await p.screenshot({path:process.env.ORCA_SHOTS+"/devices-online.png"});
+      await p.setViewportSize({width:390,height:844});
+      assert.equal(await p.evaluate(()=>document.documentElement.scrollWidth-innerWidth),0);
+      if(process.env.ORCA_SHOTS) await p.screenshot({path:process.env.ORCA_SHOTS+"/devices-mobile.png"});
+      await p.getByRole("button",{name:"撤销设备"}).first().click();
+      await p.getByRole("button",{name:"确认撤销"}).click();
+      await p.getByText("已撤销",{exact:true}).nth(1).waitFor();
+      assert.equal(await p.locator("details code").count(),0);
+      assert.equal(device("pulse"),1);
+      await p.setViewportSize({width:1440,height:980});
+      if(process.env.ORCA_SHOTS) await p.screenshot({path:process.env.ORCA_SHOTS+"/devices.png"});
+      console.log("Device pairing and revocation passed");
+    }
     await open("events");
     await view.getByText("run_lab", { exact: false }).first().waitFor();
     await view.getByText("PR / MR #42", { exact: false }).first().waitFor();
@@ -86,9 +151,13 @@ try {
         await view
           .getByText(/employee\/issue-19 .*个人回执，待独立验收/)
           .count(),
-        2,
+        process.env.ORCA_TEST_RETURN ? 3 : 2,
       );
     }
+    await open("delivery");
+    await view.getByText("Review 投递追踪").waitFor();
+    await save("启用自动重投");
+    await save("停用自动重投");
     await open("threads");
     await view.getByText(/thread_lab/).first().waitFor();
     await view.locator("[name=slots]").first().fill("2");
@@ -108,6 +177,21 @@ try {
     await open("health");
     await view.locator("[name=turns]").fill("4");
     await save("保存配额");
+    if (process.env.ORCA_TEST_PERSONAL) {
+      await view.getByRole("link", {name:"定位投递"}).click();
+      await view.getByRole("link",{name:"查看全部投递"}).waitFor();
+      assert.match(p.url(),/incident=[0-9a-f-]{36}/);
+      const trace = view.locator(".or-delivery details[open]");
+      assert.equal(await trace.count(),1);
+      assert.match(await trace.innerText(),/https:\/\/api.github.com · team\/repo #3/);
+      assert.match(await trace.innerText(), /review.run.acknowledged[\s\S]*消费状态 completed[\s\S]*review.run.admitted[\s\S]*消费状态 completed/);
+      assert.equal(await view.getByRole("button",{name:"重投原消息"}).count(),0);
+      if(process.env.ORCA_SHOTS)
+        await p.screenshot({path:process.env.ORCA_SHOTS + "/delivery-focus-1440.png",fullPage:true});
+      await view.getByRole("link",{name:"查看全部投递"}).click();
+      await view.getByText("接入检查",{exact:true}).waitFor();
+      console.log("Health -> exact provider incident -> current delivery -> all deliveries passed");
+    }
     const github = JSON.stringify([
       "github",
       "https://api.github.com",
@@ -256,6 +340,7 @@ try {
     for (const section of [
       "routes",
       "threads",
+      "delivery",
       "handoffs",
       "events",
       "plans",
@@ -265,13 +350,49 @@ try {
       await open(section);
     if(process.env.ORCA_TEST_PERSONAL){
       await open("handoffs");
+      if(process.env.ORCA_TEST_RETURN){
+        await view.getByText(/工作树快照已接收 · SHA-256 [0-9a-f]{16}/).waitFor();
+        await view.getByRole("button",{name:"查看全部回交文件"}).click();
+        await view.getByText("61 个路径 · 62 条变更",{exact:true}).waitFor();
+        await view.getByText("仓库.sql",{exact:true}).waitFor();
+        await view.getByRole("button",{name:"下一页文件"}).click();
+        await view.getByText("51–62 / 62",{exact:true}).waitFor();
+        await view.getByText("retry.go",{exact:true}).waitFor();
+        assert.equal(await p.evaluate(()=>document.documentElement.scrollWidth-innerWidth),0);
+        if(process.env.ORCA_SHOTS) await p.screenshot({path:process.env.ORCA_SHOTS+"/manifest.png",fullPage:true});
+        await view.getByRole("button",{name:"收起文件清单"}).click();
+        await save("交回云端");
+        await view.getByText(/查看回交计划/).waitFor();
+        assert.equal(await view.getByRole("button",{name:"交回云端"}).count(),0);
+        await p.evaluate(()=>window.scrollTo({top:0,behavior:"instant"}));
+        if(process.env.ORCA_SHOTS) await p.screenshot({path:process.env.ORCA_SHOTS + "/cloud-return-390.png",fullPage:true});
+        await view.getByText(/查看回交计划/).click();
+        await p.getByText("开发者申请交回云端",{exact:true}).first().waitFor();
+        await p.getByText("管理员确认回交云端",{exact:true}).first().waitFor();
+        await p.getByRole("link",{name:"审批前核对个人提交"}).click();
+        await p.getByText(/Worktree SHA-256 [a-f0-9]{64}.*Pending edits: 1.*retry.go/).first().waitFor();
+        await p.getByText("个人回交提交",{exact:true}).waitFor();
+        await p.getByRole("button",{name:"查看全部回交文件"}).click();
+        await p.getByText("61 个路径 · 62 条变更",{exact:true}).waitFor();
+        await p.getByRole("button",{name:"收起文件清单"}).click();
+        console.log("Full manifest and pagination verified before and after handback");
+        await p.waitForFunction(()=>{const y=document.getElementById("personal-checkpoint")?.getBoundingClientRect().y;return y>=60 && y<220});
+        if(process.env.ORCA_SHOTS) await p.screenshot({path:process.env.ORCA_SHOTS + "/checkpoint-390.png"});
+        await p.evaluate(()=>window.scrollTo({top:0,behavior:"instant"}));
+        await p.getByText(/Personal handback .*Commit [a-f0-9]{40} on employee\/issue-19/).first().waitFor();
+        assert.equal(await p.evaluate(() => document.documentElement.scrollWidth - innerWidth),0);
+        if(process.env.ORCA_SHOTS) await p.screenshot({path:process.env.ORCA_SHOTS + "/cloud-plan-390.png",fullPage:true});
+        console.log("Personal Issue 19 -> frozen cloud return plan passed");
+      }else{
       await save("核验并归档");
       await view.getByText("已验收归档",{exact:true}).waitFor();
       console.log("Personal Issue 19 -> current PR 3 -> same SHA Review and CI -> archive passed");
+      }
     }
     console.log(
       "Browser -> Next -> Go -> PostgreSQL, desktop and mobile passed",
     );
+    }
   } catch (e) {
     console.error((await p.locator("body").innerText()).slice(0, 700));
     throw e;

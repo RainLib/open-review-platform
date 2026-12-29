@@ -12,6 +12,8 @@ func readOperations(ctx context.Context, tx pgx.Tx, tenant uuid.UUID, in Operati
 	var raw json.RawMessage
 	var err error
 	switch in.Action {
+	case "delivery":
+		err = tx.QueryRow(ctx, deliveryOverview, tenant, in.Offset, optionalID(in.ID)).Scan(&raw)
 	case "handoffs":
 		err = tx.QueryRow(ctx, handoffReport, tenant, in.Offset, optionalID(in.Task)).Scan(&raw)
 	case "routes":
@@ -30,8 +32,8 @@ func readOperations(ctx context.Context, tx pgx.Tx, tenant uuid.UUID, in Operati
    WHERE e.tenant_id=$1 AND ($2=0 OR e.seq<$2) AND ($3::uuid IS NULL OR e.task_id=$3) AND ($4::uuid IS NULL OR e.plan_id=$4)
    ORDER BY e.seq DESC LIMIT 100) x`, tenant, in.Before, optionalID(in.Task), optionalID(in.Plan)).Scan(&raw)
 	case "health":
-		err = tx.QueryRow(ctx, `WITH usage AS (`+tenantUsageSQL+`), incidents AS (SELECT a.*,k.actor,k.acknowledged_at,coalesce(t.repository,i.repository,p.repository,bi.repository_scope) repository,t.revision,t.state,i.plan_id,i.id item_id,i.generation,i.consumer_seen_at,o.published_at
-   FROM orca_open_alerts a LEFT JOIN orca_alert_ack k USING(tenant_id,fingerprint)
+		err = tx.QueryRow(ctx, `WITH usage AS (`+tenantUsageSQL+`), incidents AS (SELECT a.*,k.actor,k.acknowledged_at,coalesce(t.repository,i.repository,p.repository,bi.repository_scope,ri.repository) repository,ri.api_base_url,ri.review_number,ri.head_sha,t.revision,t.state,i.plan_id,i.id item_id,i.generation,i.consumer_seen_at,o.published_at
+   FROM orca_open_alerts a LEFT JOIN orca_review_incidents ri USING(tenant_id,fingerprint) LEFT JOIN orca_alert_ack k USING(tenant_id,fingerprint)
    LEFT JOIN agent_tasks t ON t.id=a.task_id AND t.tenant_id=a.tenant_id
    LEFT JOIN outbox_messages o ON a.kind='delivery_stalled' AND o.id=a.object_id
    LEFT JOIN provider_installations bi ON bi.id=a.object_id AND bi.tenant_id=a.tenant_id

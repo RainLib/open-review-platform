@@ -14,6 +14,7 @@ import (
 
 	"github.com/RainLib/open-review-platform/internal/agentadapter"
 	"github.com/RainLib/open-review-platform/internal/orcafleet"
+	"github.com/RainLib/open-review-platform/internal/store"
 	"github.com/google/uuid"
 )
 
@@ -30,6 +31,10 @@ func runDelivery(ctx context.Context, args []string) error {
 	source := flags.String("source-node", "", "previous fleet node")
 	sha := flags.String("sha", "", "confirmed checkpoint hash")
 	html := flags.Bool("html", false, "render private node snapshot as HTML")
+	ha := flags.Bool("standby", false, "use fenced shared exchange and PostgreSQL election")
+	syncRepo := flags.String("sync-repository", "", "absolute path to this node’s registered Orca Git repository for worktree sync")
+	collab := flags.Bool("collaborate", false, "enable opt-in editing of local Orca worktrees on this trusted bridge")
+	edits := flags.Bool("thread-edits", false, "enable bounded edits in isolated Codex worktrees")
 	proposals := flags.Bool("thread-proposals", false, "offer the node-scoped proposal socket to native Workers")
 	questions := flags.Bool("questions", false, "relay marked Orca business questions")
 	node := flags.String("node", "", "fleet node name")
@@ -144,9 +149,25 @@ func runDelivery(ctx context.Context, args []string) error {
 		fmt.Println("Orca Run and repository confirmed")
 		return nil
 	case "serve":
+		if *collab {
+			if *remote || q.Route().WorktreeRoot != *mount || os.Getenv("CONTROL_DATABASE_URL") == "" {
+				return fmt.Errorf("collaboration requires the local writable route root and a control database")
+			}
+			db, err := store.Open(ctx, os.Getenv("CONTROL_DATABASE_URL"))
+			if err != nil {
+				return err
+			}
+			defer db.Close()
+			c.Collaboration = db
+		}
 		c.Questions = *questions
 		c.ThreadProposals = *proposals
+		c.ThreadEdits = *edits
+		c.SyncRepository = *syncRepo
 		c.Vault = vault
+		if *ha {
+			return standby(ctx, c, q, *mount)
+		}
 		return c.Serve(ctx, q, *mount)
 	case "status", "recover":
 		id, err := uuid.Parse(*attempt)

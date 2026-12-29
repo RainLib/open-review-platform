@@ -124,3 +124,18 @@ func (s *PostgresStore) FinishProposal(ctx context.Context, instance, attempt uu
 	}
 	return nil
 }
+
+// Missing provider usage remains NULL rather than being estimated from a reservation.
+func (s *PostgresStore) RecordProposalUsage(ctx context.Context, instance, attempt uuid.UUID, model string, tokens int64) error {
+	if model == "" || len(model) > 160 || tokens < 0 {
+		return ErrOperationsInput
+	}
+	tag, e := s.pool.Exec(ctx, `UPDATE orca_proposal_turns SET model_name=$3,reported_tokens=$4 WHERE instance_id=$1 AND attempt_id=$2 AND state='running' AND reported_tokens IS NULL`, instance, attempt, model, tokens)
+	if e != nil {
+		return e
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrConflict
+	}
+	return nil
+}

@@ -14,6 +14,8 @@ trap cleanup EXIT
 unset PGHOSTADDR PGSERVICE PGSERVICEFILE PGPASSWORD PGPASSFILE PGDATABASE PGUSER
 export GOPROXY=off GOTOOLCHAIN=local
 export NEXT_TELEMETRY_DISABLED=1 npm_config_offline=true
+unset ORCA_COLLAB_UI ORCA_WATCH_UI
+export ORCA_TEST_RETURN=0
 export ORCA_BROWSER_BUILD="$tmp/web" ORCA_TEST_CLI="$tmp/openreview-orca"
 (cd apps/web && node -p "require.resolve('playwright')")
 mkdir "$tmp/web"
@@ -29,3 +31,29 @@ export CONTROL_DATABASE_URL="$OPEN_REVIEW_TEST_DATABASE_URL" OPEN_REVIEW_TEST_IS
 go run ./cmd/migrate
 go test -count=1 -v -run '^TestLocalOrcaBrowser$' ./internal/api | tee "$tmp/tests"
 grep -q '^--- PASS: TestLocalOrcaBrowser' "$tmp/tests"
+
+if test -n "${ORCA_SHOTS:-}"; then
+ export ORCA_SHOTS="$ORCA_SHOTS/return"
+ mkdir -p "$ORCA_SHOTS"
+fi
+export ORCA_TEST_RETURN=1
+go test -count=1 -v -run '^TestLocalOrcaBrowser$' ./internal/api | tee "$tmp/return"
+grep -q 'signed snapshot transfer and clean isolated worker checkout' "$tmp/return"
+grep -q 'independent approval -> Orca routed attempt' "$tmp/return"
+
+if test -n "${ORCA_SHOTS:-}"; then
+ export ORCA_SHOTS="$(dirname "$ORCA_SHOTS")/watch"
+ mkdir -p "$ORCA_SHOTS"
+fi
+export ORCA_TEST_RETURN=0 ORCA_WATCH_UI=1
+go test -count=1 -v -run '^TestLocalOrcaWatch$' ./internal/api | tee "$tmp/watch"
+grep -q 'Live conflict and heartbeat metadata passed' "$tmp/watch"
+
+if test -n "${ORCA_SHOTS:-}"; then
+ export ORCA_SHOTS="$(dirname "$ORCA_SHOTS")/collaboration"
+ mkdir -p "$ORCA_SHOTS"
+fi
+export ORCA_COLLAB_UI=1
+go test -count=1 -v -run '^TestLocalOrcaCollaboration$' ./internal/api | tee "$tmp/collaboration"
+grep -q 'Live conflict and heartbeat metadata passed' "$tmp/collaboration"
+grep -q 'export freeze and exact verified patch passed' "$tmp/collaboration"

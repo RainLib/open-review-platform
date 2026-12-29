@@ -65,6 +65,7 @@ func (b WorkPlanOrcaBinding) ValidFor(repository AggregateRepository) bool {
 }
 
 type WorkPlanItemInput struct {
+	ReleaseStage       string    `json:"release_stage,omitempty"`
 	Key                string    `json:"key"`
 	Handling           string    `json:"handling,omitempty"`
 	InstallationID     uuid.UUID `json:"installation_id"`
@@ -210,6 +211,11 @@ func NormalizeWorkPlan(input WorkPlanDraft) (WorkPlanDraft, error) {
 		if n.HumanHandled() && n.AssigneeID == "" {
 			return WorkPlanDraft{}, fmt.Errorf("item %s needs an accountable provider assignee for human handling", n.Key)
 		}
+		switch n.ReleaseStage {
+		case "", "accepted", "merged", "built", "published", "deployed":
+		default:
+			return WorkPlanDraft{}, fmt.Errorf("unknown release stage for %s", n.Key)
+		}
 		if !validWorkPlanContextPaths(n.ContextPaths) {
 			return WorkPlanDraft{}, fmt.Errorf("item %s requires unique repository-relative files in context_paths", n.Key)
 		}
@@ -319,7 +325,10 @@ func WorkPlanIssueBody(planID, itemID uuid.UUID, node WorkPlanItemInput, parentU
 		}
 	}
 	if node.HumanHandled() {
-		b.WriteString("\n## Handling\nAssigned for human handling. Open Review cannot currently verify human-produced acceptance evidence for dependent items.\n")
+		b.WriteString("\n## Handling\nAssigned for human handling. Downstream automation requires independent review, current CI and an explicit release.\n")
+	}
+	if node.ReleaseStage != "" {
+		fmt.Fprintf(&b, "\nRequired milestone: %s.\n", node.ReleaseStage)
 	}
 	if len(node.DependsOn) > 0 {
 		fmt.Fprintf(&b, "\n## Dependencies\nBlocked until Open Review verifies acceptance of: %s.\n", strings.Join(node.DependsOn, ", "))

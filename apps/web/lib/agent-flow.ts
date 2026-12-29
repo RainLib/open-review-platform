@@ -71,6 +71,8 @@ const receiptLabels: Record<string, [string, string]> = {
   declined: ["接管申请被拒绝", "Takeover declined"],
   approved: ["接管申请获批", "Takeover approved"],
   confirmed: ["交接核对完成", "Handoff confirmed"],
+  handback: ["开发者申请交回云端", "Cloud return requested"],
+  handoff_cloud: ["管理员确认回交云端", "Cloud return confirmed"],
 };
 
 export function flowLabel(value: string, zh: boolean, status: (value: string) => string) {

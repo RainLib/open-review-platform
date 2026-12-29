@@ -11,6 +11,9 @@ import (
 // Keep the original review run and its intervention. Retry resolves that
 // intervention through the workflow's existing audited retry transaction.
 func (s *PostgresStore) tickResponses(ctx context.Context) error {
+	if e := s.recoverMissedReviews(ctx); e != nil {
+		return e
+	}
 	_, err := s.pool.Exec(ctx, `WITH candidates AS (
  SELECT x.id,coalesce((SELECT m.subject FROM memberships m
  WHERE m.tenant_id=x.tenant_id AND m.active AND m.role IN ('owner','admin','reviewer','rule_admin')
@@ -72,7 +75,10 @@ func (s *PostgresStore) claimResponse(ctx context.Context) (domain.NotificationD
 	notice.ID = item.ID
 	notice.Origin = "incident"
 	notice.URL = "/" + url.PathEscape(item.TenantSlug) + "/agent-work?view=runtime&section=health"
-	if notice.Action == "review" {
+	switch notice.Action {
+	case "review_not_received", "analysis_not_observed", "consumer_missing", "no_dispatch", "relay_wait", "publication_failed", "missing_receipt", "check_unconfirmed":
+		notice.URL = "/" + url.PathEscape(item.TenantSlug) + "/agent-work?view=runtime&section=delivery&incident=" + notice.TaskID.String()
+	case "review":
 		notice.Origin = "review"
 		notice.URL = "/" + url.PathEscape(item.TenantSlug) + "/reviews/" + notice.TaskID.String()
 	}

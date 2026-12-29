@@ -49,6 +49,14 @@ func (s *PostgresStore) loadTaskReceipts(ctx context.Context, d *domain.AgentTas
  (CASE WHEN h.state='declined' THEN 'declined' ELSE 'approved' END,h.decided_at,h.decided_by),
  ('confirmed',h.confirmed_at,h.confirmed_by)) e(kind,at,actor)
  WHERE h.task_id=$1 AND ($2 OR h.requester=$3) AND e.at IS NOT NULL
+ UNION ALL
+ SELECT 'handback',r.id::text,r.cloud_requested_at,r.subject
+ FROM agent_handoff_requests h JOIN orca_personal_receipts r ON r.handoff_id=h.id
+ WHERE h.task_id=$1 AND ($2 OR h.requester=$3) AND r.cloud_requested_at IS NOT NULL
+ UNION ALL
+ SELECT 'handoff_cloud',h.cloud_plan_id::text,h.final_at,h.final_by
+ FROM agent_handoff_requests h
+ WHERE h.task_id=$1 AND ($2 OR h.requester=$3) AND h.state='cloud'
  ORDER BY 3 DESC LIMIT 256`, d.Task.ID, role == "owner" || role == "admin", actor)
 	if err != nil {
 		return err

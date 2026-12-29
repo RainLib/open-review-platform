@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"github.com/RainLib/open-review-platform/internal/skillset"
+	"github.com/RainLib/open-review-platform/internal/worktreesync"
 	"regexp"
 	"sort"
 	"strconv"
@@ -339,6 +340,7 @@ type AgentTaskAttempt struct {
 // isolated adapter. It deliberately omits any provider credential, clone URL,
 // host workspace path, shell argument or unrestricted user prompt.
 type AgentTaskAttemptTarget struct {
+	Snapshot                                 *worktreesync.Snapshot    `json:"-"`
 	RequiredNode, RequiredRun, PreferredNode string                    `json:"-"`
 	Skills                                   skillset.Bundle           `json:"-"`
 	WorkPlanParent                           *WorkPlanAggregateSource  `json:"-"`
@@ -704,6 +706,7 @@ func (input AgentTaskPlanInput) Valid() bool {
 // approval and execution envelope, so these fields cannot disagree with the
 // instructions the coding Agent is allowed to see.
 type AgentTaskPlanSections struct {
+	PersonalCheckpoint string   `json:"personal_checkpoint,omitempty"` // frozen by the control plane
 	SourceRequirements string   `json:"source_requirements,omitempty"`
 	RepositoryEvidence string   `json:"repository_evidence,omitempty"`
 	AcceptanceCriteria []string `json:"acceptance_criteria,omitempty"`
@@ -719,6 +722,9 @@ func (sections AgentTaskPlanSections) Valid() bool {
 		if len(value) > 16000 || strings.ContainsRune(value, 0) {
 			return false
 		}
+	}
+	if len(sections.PersonalCheckpoint) > 8192 || strings.ContainsRune(sections.PersonalCheckpoint, 0) {
+		return false
 	}
 	if len(sections.AcceptanceCriteria) > 20 {
 		return false
@@ -752,6 +758,7 @@ func (sections AgentTaskPlanSections) Normalized() AgentTaskPlanSections {
 		criteria = nil
 	}
 	return AgentTaskPlanSections{
+		PersonalCheckpoint: strings.TrimSpace(sections.PersonalCheckpoint),
 		SourceRequirements: strings.TrimSpace(sections.SourceRequirements),
 		RepositoryEvidence: strings.TrimSpace(sections.RepositoryEvidence), AcceptanceCriteria: criteria,
 		Objective:    strings.TrimSpace(sections.Objective),
@@ -764,8 +771,12 @@ func (sections AgentTaskPlanSections) Normalized() AgentTaskPlanSections {
 
 func (sections AgentTaskPlanSections) Summary() string {
 	normalized := sections.Normalized()
+	var checkpoint string
+	if normalized.PersonalCheckpoint != "" {
+		checkpoint = "\n\n## Personal checkpoint\n" + normalized.PersonalCheckpoint
+	}
 	return "## Objective\n" + normalized.Objective +
-		"\n\n## Scope and impact\n" + normalized.Scope +
+		"\n\n## Scope and impact\n" + normalized.Scope + checkpoint +
 		"\n\n## Verification\n" + normalized.Verification +
 		"\n\n## Risks\n" + normalized.Risks +
 		"\n\n## Unknowns\n" + normalized.Unknowns + normalized.acceptanceSummary() + normalized.sourceSummary()
