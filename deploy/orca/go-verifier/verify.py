@@ -178,9 +178,11 @@ def prepare_modules(base, dest, snapshots, imports, replaced=(), files=()):
             # Resolve relative to the original importer, including Go internal visibility.
             source = root / path
             if source.is_file():
-                source.write_bytes(package_header(source.read_bytes()) + import_lines(approved).encode())
+                source.write_bytes(package_header(source.read_bytes()))
             else:
                 require(not source.exists() and approved, "New Go files require explicit imports")
+            # Seed separately even if a build constraint excludes the original file.
+            if approved:
                 scoped_imports.append((source.parent, approved))
         before = module_bytes(root)
         for n, data in snapshots.items():

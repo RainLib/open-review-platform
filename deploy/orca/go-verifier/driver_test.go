@@ -226,6 +226,38 @@ func TestOnlyExistingFailuresCountAsBaselineEvidence(t *testing.T) {
 	if got := h.baselineTests(job); got.Pass || got.Note != "baseline regression test failed" {
 		t.Fatal(got)
 	}
+	expectIncomplete := func(t *testing.T) {
+		t.Helper()
+		defer func() {
+			if recover() == nil {
+				t.Fatal("incomplete suite accepted as a baseline")
+			}
+		}()
+		h.baselineTests(job)
+	}
+	save(filepath.Join(dir, "second_test.go"), []byte("package main\nimport \"testing\"\nfunc TestSecond(t *testing.T){ panic(\"aborted\") }\n"), 0600)
+	t.Run("panic after assertion", expectIncomplete)
+	must(os.Remove(filepath.Join(dir, "second_test.go")))
+	save(filepath.Join(extra, "broken.go"), []byte("package other\nvar x = undefinedSymbol\n"), 0600)
+	t.Run("build error after failed package", expectIncomplete)
+}
+
+func TestIncompleteTestStream(t *testing.T) {
+	prefix := "{\"Action\":\"start\",\"Package\":\"p\"}\n" +
+		"{\"Action\":\"run\",\"Package\":\"p\",\"Test\":\"TestA\"}\n" +
+		"{\"Action\":\"fail\",\"Package\":\"p\",\"Test\":\"TestA\"}\n"
+	summary := "{\"Action\":\"output\",\"Package\":\"p\",\"Output\":\"FAIL\\n\"}\n"
+	end := "{\"Action\":\"fail\",\"Package\":\"p\"}\n"
+	timeout := "{\"Action\":\"run\",\"Package\":\"p\",\"Test\":\"TestSlow\"}\n" +
+		"{\"Action\":\"output\",\"Package\":\"p\",\"Test\":\"TestSlow\",\"Output\":\"panic: test timed out after 80s\"}\n"
+	if !completedTestFailure([]byte(prefix + summary + end)) {
+		t.Fatal("complete failure rejected")
+	}
+	for _, tail := range []string{timeout + end, timeout + summary + end, summary, end, summary + end + end} {
+		if completedTestFailure([]byte(prefix + tail)) {
+			t.Fatal("partial or interrupted test stream accepted")
+		}
+	}
 }
 
 func TestSharedVerificationBudget(t *testing.T) {

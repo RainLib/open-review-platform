@@ -223,10 +223,67 @@ func (h Harness) testPackage(job goverify.Task, pkg string) Outcome {
 	return Outcome{true, fmt.Sprintf("%s built, gofmt clean, go vet and go test -count=1 passed, %d test(s) from the changed test file ran", pkg, count)}
 }
 
+// Both a failed assertion and an interrupted test process can produce exit
+// code 1 and named fail events. Require the full suite's normal FAIL summary,
+// balanced test events and the package result before accepting the failure.
+func completedTestFailure(out []byte) bool {
+	var pkg string
+	active := map[string]bool{}
+	failedTest, summary, finished := false, false, false
+	for _, line := range bytes.Split(bytes.TrimSpace(out), []byte("\n")) {
+		var ev struct{ Action, Package, Test, Output, FailedBuild string }
+		if finished || json.Unmarshal(line, &ev) != nil || ev.FailedBuild != "" {
+			return false
+		}
+		if ev.Action == "start" && pkg == "" && ev.Package != "" {
+			pkg = ev.Package
+			continue
+		}
+		if pkg == "" || ev.Package != pkg {
+			return false
+		}
+		switch ev.Action {
+		case "output":
+			if strings.HasPrefix(ev.Output, "panic:") || strings.HasPrefix(ev.Output, "fatal error:") {
+				return false
+			}
+			if ev.Test == "" && ev.Output == "FAIL\n" {
+				summary = len(active) == 0 && failedTest
+			}
+		case "run":
+			if summary || ev.Test == "" || active[ev.Test] {
+				return false
+			}
+			active[ev.Test] = true
+		case "pause", "cont":
+			if !active[ev.Test] {
+				return false
+			}
+		case "fail", "pass", "skip":
+			if ev.Test == "" {
+				finished = ev.Action == "fail" && summary && len(active) == 0
+				if !finished {
+					return false
+				}
+			} else {
+				if !active[ev.Test] {
+					return false
+				}
+				delete(active, ev.Test)
+				failedTest = failedTest || ev.Action == "fail"
+			}
+		default:
+			return false
+		}
+	}
+	return finished
+}
+
 // Candidate paths can be absent in the frozen checkout. Only a failing
 // test event (not a build error, missing file, or skipped test) demonstrates
 // a regression here. The operator's behavioral checks run independently.
 func (h Harness) baselineTests(job goverify.Task) Outcome {
+	result := Outcome{true, "no failing tests in the frozen packages"}
 	for _, pkg := range job.Packages() {
 		// The frozen tree may only have subdirectories, docs or sources for
 		// another platform. Only skip absent packages, not malformed sources.
@@ -248,15 +305,10 @@ func (h Harness) baselineTests(job goverify.Task) Outcome {
 		}
 		var exit *exec.ExitError
 		check(errors.As(err, &exit) && exit.ExitCode() == 1)
-		for _, line := range bytes.Split(out, []byte("\n")) {
-			var ev struct{ Action, Test string }
-			if json.Unmarshal(line, &ev) == nil && ev.Action == "fail" && ev.Test != "" {
-				return Outcome{false, "baseline regression test failed"}
-			}
-		}
-		panic("baseline tests did not complete")
+		check(completedTestFailure(out))
+		result = Outcome{false, "baseline regression test failed"}
 	}
-	return Outcome{true, "no failing tests in the frozen packages"}
+	return result
 }
 
 func failed(job goverify.Task, note string) []Outcome {

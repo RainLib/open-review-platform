@@ -237,6 +237,10 @@ class TestOfflineSources(unittest.TestCase):
             verify.prepare_modules(base, self.root / "added", {"go.mod": updated}, [],
                                    [self.files[0] + "=", extra + "=example.com/demo/cmd/internal/keep"],
                                    [*self.files, extra])
+            (base / self.files[0]).write_text("//go:build ignore\n\npackage main\nfunc main() {}\n")
+            verify.prepare_modules(base, self.root / "activated", {"go.mod": updated}, [],
+                                   [self.files[0] + "=example.com/demo/cmd/internal/keep"], self.files)
+        self.assertTrue((self.root / "activated/vendor/example.com/demo/cmd/internal/keep/keep.go").is_file())
         self.assertTrue((self.root / "added/vendor/example.com/demo/cmd/internal/keep/keep.go").is_file())
         self.assertTrue((self.root / "mixed/vendor/example.com/demo/cmd/internal/keep/keep.go").is_file())
         self.assertFalse((self.root / "mixed/vendor/example.org/old").exists())
