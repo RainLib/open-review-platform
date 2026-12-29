@@ -132,6 +132,24 @@ func runDelivery(ctx context.Context, args []string) error {
 	if action == "pause" {
 		return q.Pause()
 	}
+	if action == "check" {
+		// An explicitly empty -profiles must fail validation, unlike an omitted flag.
+		var profilesSet bool
+		flags.Visit(func(f *flag.Flag) {
+			if f.Name == "profiles" {
+				profilesSet = true
+			}
+		})
+		if profilesSet {
+			digest, err := agentadapter.VerificationDigest(*verifier)
+			if err != nil {
+				return fmt.Errorf("cannot read or validate verification profile")
+			}
+			if digest != q.Route().Verifier {
+				return fmt.Errorf("Orca verification binding does not match the selected route")
+			}
+		}
+	}
 	c, err := orcafleet.NewClientForEnvironment(*binary, q.Route().Environment)
 	if err != nil {
 		return err
