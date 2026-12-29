@@ -28,10 +28,18 @@ type Outcome struct {
 	Pass bool
 	Note string
 }
-type Harness struct{ Dir, Tool string }
+type Harness struct {
+	Dir, Tool string
+	ctx       context.Context
+}
+
+// The profile allows 300 seconds for the whole container. Leave time for
+// Docker startup, cleanup and reporting even when a late package times out.
+const verificationBudget = 270 * time.Second
+const budgetExceeded = "shared Go verification time budget exhausted"
 
 func (h Harness) run(exe string, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Second)
+	ctx, cancel := context.WithTimeout(h.ctx, 100*time.Second)
 	defer cancel()
 	c := exec.CommandContext(ctx, exe, args...)
 	c.Dir = h.Dir
@@ -82,6 +90,9 @@ func (h Harness) tests(job goverify.Task) Outcome {
 	var notes []string
 	for _, pkg := range job.Packages() {
 		result := h.testPackage(job, pkg)
+		if h.ctx.Err() != nil {
+			return Outcome{false, budgetExceeded}
+		}
 		if !result.Pass {
 			if len(job.AdditionalPackages) > 0 {
 				result.Note = pkg + ": " + result.Note
@@ -138,6 +149,14 @@ func (h Harness) testPackage(job goverify.Task, pkg string) Outcome {
 			return bad("inactive regression test file")
 		}
 	}
+	// go test reports internal and external tests under the same import path.
+	// A pass for a shared name cannot be attributed to either source file.
+	occurrences := make(map[string]int)
+	for _, file := range slices.Concat(active.TestGoFiles, active.XTestGoFiles) {
+		for _, name := range testNames(filepath.Join(h.Dir, pkg, file)) {
+			occurrences[name]++
+		}
+	}
 	if _, e := h.run("go", "vet", pkg); e != nil {
 		return bad("go vet failed")
 	}
@@ -156,12 +175,12 @@ func (h Harness) testPackage(job goverify.Task, pkg string) Outcome {
 	for _, names := range tests {
 		before := count
 		for _, name := range names {
-			if passed[name] {
+			if passed[name] && occurrences[name] == 1 {
 				count++
 			}
 		}
 		if count == before {
-			return bad("no executed regression test in the changed test file")
+			return bad("missing or ambiguous regression test evidence in the changed test file")
 		}
 	}
 	return Outcome{true, fmt.Sprintf("%s built, gofmt clean, go vet and go test -count=1 passed, %d test(s) from the changed test file ran", pkg, count)}
@@ -176,7 +195,7 @@ func failed(job goverify.Task, note string) []Outcome {
 
 // Never use a candidate manifest to resolve dependencies. Compare it to the
 // reviewed bytes and install the vendor tree produced from those exact bytes.
-func installModules(job goverify.Task, checkout *os.Root, approved, dir string) bool {
+func installModules(ctx context.Context, job goverify.Task, checkout *os.Root, approved, dir string) bool {
 	if len(job.ModuleFiles) == 0 {
 		return true
 	}
@@ -195,11 +214,10 @@ func installModules(job goverify.Task, checkout *os.Root, approved, dir string) 
 	}
 	target := filepath.Join(dir, "vendor")
 	must(os.RemoveAll(target))
-	must(exec.Command("cp", "-R", filepath.Join(approved, "vendor"), target).Run())
-	return true
+	return exec.CommandContext(ctx, "cp", "-R", filepath.Join(approved, "vendor"), target).Run() == nil
 }
 
-func build(job goverify.Task, baseline bool) []Outcome {
+func build(ctx context.Context, job goverify.Task, baseline bool) []Outcome {
 	root, e := os.Getwd()
 	must(e)
 	scratch, e := os.MkdirTemp(root, ".orca-go-")
@@ -207,9 +225,11 @@ func build(job goverify.Task, baseline bool) []Outcome {
 	defer os.RemoveAll(scratch)
 	// The platform provides only a 256 MiB /tmp. Keep the writable cache in the ephemeral checkout.
 	dir := filepath.Join(scratch, "module")
-	must(exec.Command("cp", "-R", "/opt/base", dir).Run())
 	cache := filepath.Join(scratch, "cache")
-	must(exec.Command("cp", "-R", "/opt/cache", cache).Run())
+	if exec.CommandContext(ctx, "cp", "-R", "/opt/base", dir).Run() != nil ||
+		exec.CommandContext(ctx, "cp", "-R", "/opt/cache", cache).Run() != nil {
+		return failed(job, "could not prepare approved source and cache")
+	}
 	must(os.Setenv("GOCACHE", cache))
 	must(os.Setenv("GOTMPDIR", scratch))
 	must(os.Setenv("GOPATH", filepath.Join(scratch, "gopath")))
@@ -220,8 +240,8 @@ func build(job goverify.Task, baseline bool) []Outcome {
 		// The control uses the original manifests, never the candidate snapshot.
 		job.ModuleFiles = nil
 	} else {
-		if !installModules(job, checkout, "/opt/modules", dir) {
-			return failed(job, "module files differ from the approved snapshot")
+		if !installModules(ctx, job, checkout, "/opt/modules", dir) {
+			return failed(job, "could not install the approved module snapshot")
 		}
 		for _, name := range job.Files {
 			if _, ok := job.ModuleFiles[name]; ok {
@@ -242,7 +262,7 @@ func build(job goverify.Task, baseline bool) []Outcome {
 			save(target, src, 0600)
 		}
 	}
-	h := Harness{dir, filepath.Join(scratch, "tool")}
+	h := Harness{Dir: dir, Tool: filepath.Join(scratch, "tool"), ctx: ctx}
 	if _, e := h.run("go", "build", "-trimpath", "-o", h.Tool, job.Package); e != nil {
 		return failed(job, "go build failed")
 	}
@@ -283,7 +303,12 @@ func main() {
 	must(err)
 	baseline := len(os.Args) == 2 && os.Args[1] == "--baseline"
 	check(len(os.Args) == 1 || baseline)
-	results := build(j, baseline)
+	ctx, cancel := context.WithTimeout(context.Background(), verificationBudget)
+	defer cancel()
+	results := build(ctx, j, baseline)
+	if ctx.Err() != nil {
+		results = failed(j, budgetExceeded)
+	}
 	check(len(results) == len(j.Criterion))
 	good := true
 	for i, r := range results {

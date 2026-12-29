@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/RainLib/open-review-platform/internal/goverify"
 )
@@ -52,7 +54,7 @@ func TestRegressionEvidence(t *testing.T) {
 	}
 	writeFile("go.mod", "module example.org/tool\n\ngo 1.25.0\n")
 	writeFile(task.Files[0], "package main\n\nfunc main() {}\n")
-	h := Harness{Dir: dir}
+	h := Harness{Dir: dir, ctx: t.Context()}
 	if h.tests(task).Pass {
 		t.Fatal("missing file accepted")
 	}
@@ -99,7 +101,7 @@ func TestChangedTestsBelongToTheirPackage(t *testing.T) {
 	write("internal/lib/lib.go", "package lib\n")
 	header := "\n\nimport \"testing\"\n\nfunc TestSame(t *testing.T) "
 	write(job.Files[0], "package main"+header+"{}\n")
-	h := Harness{Dir: dir}
+	h := Harness{Dir: dir, ctx: t.Context()}
 	for _, body := range []string{"{ t.Skip() }", "{ t.Fatal() }", "{}"} {
 		write(job.Files[1], "package lib"+header+body+"\n")
 		got := h.tests(job)
@@ -108,6 +110,15 @@ func TestChangedTestsBelongToTheirPackage(t *testing.T) {
 		}
 	}
 	write("internal/lib/old_test.go", "package lib"+header+"{}\n")
+	// go test -json reports both packages under the same import path.
+	write(job.Files[1], "package lib_test"+header+"{ t.Skip() }\n")
+	if got := h.testPackage(job, "./internal/lib"); got.Pass || !strings.Contains(got.Note, "ambiguous") {
+		t.Fatalf("skipped external test credited with an internal pass: %+v", got)
+	}
+	write(job.Files[1], "package lib_test"+strings.Replace(header, "TestSame", "TestExternal", 1)+"{}\n")
+	if got := h.testPackage(job, "./internal/lib"); !got.Pass {
+		t.Fatal(got)
+	}
 	write(job.Files[1], "//go:build excluded\n\npackage lib"+header+"{}\n")
 	if got := h.tests(job); got.Pass || !strings.Contains(got.Note, "inactive regression") {
 		t.Fatal(got)
@@ -140,18 +151,18 @@ func TestApprovedModuleOverlay(t *testing.T) {
 		file := filepath.Join(checkout, name)
 		data := get(file)
 		save(file, []byte("unexpected"), 0600)
-		if installModules(job, root, approved, target) {
+		if installModules(t.Context(), job, root, approved, target) {
 			t.Fatal("accepted a modified manifest")
 		}
 		if err := os.Remove(file); err != nil {
 			t.Fatal(err)
 		}
-		if installModules(job, root, approved, target) {
+		if installModules(t.Context(), job, root, approved, target) {
 			t.Fatal("accepted a missing manifest")
 		}
 		save(file, data, 0600)
 	}
-	if !installModules(job, root, approved, target) {
+	if !installModules(t.Context(), job, root, approved, target) {
 		t.Fatal("approved module overlay was rejected")
 	}
 	if _, err := os.Stat(filepath.Join(target, "vendor/stale")); !os.IsNotExist(err) {
@@ -159,5 +170,18 @@ func TestApprovedModuleOverlay(t *testing.T) {
 	}
 	if string(get(filepath.Join(target, "vendor/modules.txt"))) != "new" {
 		t.Fatal("missing vendor")
+	}
+}
+
+func TestSharedVerificationBudget(t *testing.T) {
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	h := Harness{Dir: t.TempDir(), ctx: ctx}
+	if _, err := h.run("go", "version"); err != context.DeadlineExceeded {
+		t.Fatalf("expired budget started command: %v", err)
+	}
+	job := goverify.Task{Package: "./cmd/demo", AdditionalPackages: []string{"./internal/next"}}
+	if got := h.tests(job); got.Pass || got.Note != budgetExceeded {
+		t.Fatalf("missing timeout evidence: %+v", got)
 	}
 }

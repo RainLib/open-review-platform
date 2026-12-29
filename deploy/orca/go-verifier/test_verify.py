@@ -1,5 +1,9 @@
 from pathlib import Path
+import os
 import stat
+import subprocess
+from unittest.mock import patch
+import zipfile
 import tempfile
 import unittest
 
@@ -130,14 +134,44 @@ class TestOfflineSources(unittest.TestCase):
         source.write_text('package main\nimport _ "example.org/old"\nfunc main() {}\n')
         before = source.read_bytes()
         delta = {"go.mod": next_mod}
-        verify.prepare_modules(base, self.root / "without", delta, [], [self.files[0]], self.files)
+        with self.assertRaisesRegex(SystemExit, "retained and new external imports"):
+            verify.prepare_modules(base, self.root / "missing", delta, [], [self.files[0]], self.files)
+        replacement = [self.files[0] + "="]
+        verify.prepare_modules(base, self.root / "without", delta, [], replacement, self.files)
         self.assertEqual(source.read_bytes(), before)
         self.assertEqual((self.root / "without/go.mod").read_bytes(), next_mod)
         self.assertFalse((self.root / "without/vendor/example.org/old").exists())
         with self.assertRaisesRegex(SystemExit, "changed Go file"):
-            verify.prepare_modules(base, self.root / "other", delta, [], [self.files[0]], [])
+            verify.prepare_modules(base, self.root / "other", delta, [], replacement, [])
         with self.assertRaisesRegex(SystemExit, "reviewed module change"):
             verify.prepare_modules(base, self.root / "code", {}, [], [self.files[0]], self.files)
+
+    def test_replaced_file_keeps_its_only_retained_import(self):
+        # Build a local file proxy and cache so this exercises actual offline vendoring.
+        proxy = self.root / "proxy"
+        version = proxy / "example.org/keep/@v"
+        version.mkdir(parents=True)
+        module = "module example.org/keep\n\ngo 1.23.0\n"
+        (version / "v1.0.0.mod").write_text(module)
+        (version / "v1.0.0.info").write_text('{"Version":"v1.0.0","Time":"2025-02-01T00:00:00Z"}')
+        with zipfile.ZipFile(version / "v1.0.0.zip", "w") as archive:
+            archive.writestr("example.org/keep@v1.0.0/go.mod", module)
+            archive.writestr("example.org/keep@v1.0.0/keep.go", "package keep\n")
+        base = self.root / "base"
+        verify.export_base(self.repo, self.base, base)
+        updated = (base / "go.mod").read_bytes() + b"require example.org/keep v1.0.0\n"
+        (base / "go.mod").write_bytes(updated)
+        with patch.dict(os.environ, GOMODCACHE=str(self.root / "cache"), GOFLAGS="", GOENV="off",
+                        GOTOOLCHAIN="local", GOPROXY=proxy.as_uri(), GOSUMDB="off", GOWORK="off",
+                        GONOPROXY="none", GOVCS="*:off"):
+            subprocess.run(["go", "mod", "download", "example.org/keep"], cwd=base, check=True)
+            (base / "go.mod").write_bytes(updated + b"require example.org/old v1.0.0\n")
+            (base / self.files[0]).write_text(
+                'package main\nimport _ "example.org/old"\nimport _ "example.org/keep"\nfunc main() {}\n')
+            verify.prepare_modules(base, self.root / "mixed", {"go.mod": updated}, [],
+                                   [self.files[0] + "=example.org/keep"], self.files)
+        self.assertTrue((self.root / "mixed/vendor/example.org/keep/keep.go").is_file())
+        self.assertFalse((self.root / "mixed/vendor/example.org/old").exists())
 
     def test_unexpected_files_and_empty_import_scope(self):
         with self.assertRaises(SystemExit):

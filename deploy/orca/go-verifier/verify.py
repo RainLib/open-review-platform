@@ -137,7 +137,12 @@ def prepare_modules(base, dest, snapshots, imports, replaced=(), files=()):
         # An old source file may still import a package removed by the new
         # graph. Omit only its old imports from dependency discovery. The
         # control and the compilation checkout both keep the original tree.
-        for name in replaced:
+        approved_imports = list(imports)
+        for spec in replaced:
+            name, sep, packages = spec.partition("=")
+            require(sep, "Declare all retained and new external imports as FILE=IMPORT,... or FILE=")
+            if packages:
+                approved_imports.extend(packages.split(","))
             path = Path(name)
             require(name in files and not path.is_absolute() and ".." not in path.parts
                     and path.suffix == ".go" and (root / path).is_file(),
@@ -148,7 +153,7 @@ def prepare_modules(base, dest, snapshots, imports, replaced=(), files=()):
             require(before.get(n) != data, "Declared module file did not change")
             (root / n).write_bytes(data)
             (dest / n).write_bytes(data)
-        module = vendor(root, imports)
+        module = vendor(root, approved_imports)
         prior = json.loads(output("go", "mod", "edit", "-json", cwd=base,
                                   env=dict(os.environ, GOENV="off", GOFLAGS="", GOWORK="off", GOTOOLCHAIN="local")))
         require(module["Module"] == prior["Module"], "Cannot change the module identity")
@@ -298,8 +303,8 @@ def main():
     create.add_argument("--module-dir", type=Path, help="Private directory of reviewed changed manifests")
     create.add_argument("--import", dest="imports", action="append", default=[],
                         help="Additional approved third-party import to vendor offline (repeatable)")
-    create.add_argument("--replace-imports-from", action="append", default=[], metavar="FILE",
-                        help="Ignore old imports in a changed file when vendoring a removed dependency")
+    create.add_argument("--replace-imports-from", action="append", default=[], metavar="FILE=IMPORT,...",
+                        help="Replace old imports with all reviewed retained/new external imports (FILE= for none)")
     create.add_argument("--provider", choices=["github", "gitlab"], required=True)
     create.add_argument("--api-base-url", required=True)
     create.add_argument("--toolchain", required=True)
