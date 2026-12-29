@@ -1,6 +1,9 @@
 ARG TOOLCHAIN
 FROM ${TOOLCHAIN}
 ENV GOENV=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOWORK=off CGO_ENABLED=0 GOMAXPROCS=2 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+# Match verify.offline_env: use toolchain defaults even if the base image sets features.
+ENV GO386="" GOAMD64="" GOARM="" GOARM64="" GOMIPS="" GOMIPS64="" \
+    GOPPC64="" GORISCV64="" GOWASM="" GOEXPERIMENT=""
 # Compile the trusted entry point separately from the module under review.
 COPY task.go /opt/check/internal/goverify/
 COPY driver.go oracle.go /opt/check/

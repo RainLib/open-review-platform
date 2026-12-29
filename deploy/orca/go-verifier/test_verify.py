@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import os
+import shlex
 import stat
 import subprocess
 from types import SimpleNamespace
@@ -10,6 +11,11 @@ import tempfile
 import unittest
 
 import verify
+
+
+FEATURE_OVERRIDES = dict(GO386="softfloat", GOAMD64="v3", GOARM="6", GOARM64="v8.1",
+                         GOMIPS="softfloat", GOMIPS64="softfloat", GOPPC64="power9",
+                         GORISCV64="rva22u64", GOWASM="satconv", GOEXPERIMENT="arenas")
 
 
 class TestOfflineSources(unittest.TestCase):
@@ -248,6 +254,37 @@ class TestOfflineSources(unittest.TestCase):
                         self.assertNotEqual(result.returncode, 0)
                         self.assertIn("build constraints exclude all Go files", result.stderr)
 
+    def test_image_uses_default_go_features_throughout(self):
+        with patch.dict(os.environ, FEATURE_OVERRIDES):
+            host = verify.offline_env(dict(Os="linux", Architecture="arm64"))
+        self.assertFalse(FEATURE_OVERRIDES.keys() & host.keys())
+
+        # Apply only literal ENV assignments, never the Dockerfile's shell commands.
+        image = FEATURE_OVERRIDES.copy()
+        dockerfile = (verify.ROOT / "Dockerfile").read_text().replace("\\\n", "")
+        runs = []
+        for line in dockerfile.splitlines():
+            if line.startswith("ENV "):
+                image.update(item.split("=", 1) for item in shlex.split(line[4:]))
+            elif line.startswith("RUN "):
+                runs.append(image.copy())
+        self.assertTrue(runs)
+        for stage, env in [*enumerate(runs, 1), ("runtime", image)]:
+            with self.subTest(stage=stage):
+                self.assertEqual({key: env.get(key) for key in FEATURE_OVERRIDES},
+                                 dict.fromkeys(FEATURE_OVERRIDES, ""))
+        self.assertEqual(image["GOFLAGS"], "-mod=vendor -buildvcs=false")
+
+        package = self.repo / "cmd/demo"
+        for name, tag in (("cpu", "arm64.v8.1"), ("experiment", "goexperiment.arenas")):
+            (package / f"{name}.go").write_text(f"//go:build {tag}\n\npackage main\n")
+            (package / f"no_{name}.go").write_text(f"//go:build !{tag}\n\npackage main\n")
+        image_features = {key: image[key] for key in FEATURE_OVERRIDES}
+        for env in (host, {**host, **image_features}):
+            files = verify.output("go", "list", "-f", "{{.GoFiles}}", "./cmd/demo",
+                                  cwd=self.repo, env=env)
+            self.assertEqual(files.strip(), b"[main.go no_cpu.go no_experiment.go]")
+
     def test_build_prepares_both_modules_for_pinned_toolchain(self):
         name = "example.org/target"
         proxy = self.file_proxy(name, "//go:build linux && amd64 && !cgo\n\npackage target\n")
@@ -275,9 +312,7 @@ class TestOfflineSources(unittest.TestCase):
                     commands.append((cmd, kwargs["env"].copy()))
                 return run(cmd, **kwargs)
 
-            features = dict(GO386="softfloat", GOAMD64="v3", GOARM="6", GOARM64="v8.1",
-                            GOMIPS="softfloat", GOMIPS64="softfloat", GOPPC64="power9",
-                            GORISCV64="rva22u64", GOWASM="satconv", GOEXPERIMENT="invalidexperiment")
+            features = dict(FEATURE_OVERRIDES, GOEXPERIMENT="invalidexperiment")
             with patch.dict(os.environ, features), \
                     patch.object(verify, "image_info", return_value=pinned), patch.object(verify, "digest"), \
                     patch.object(subprocess, "run", side_effect=run_until_docker):
