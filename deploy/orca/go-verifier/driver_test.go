@@ -185,14 +185,39 @@ func TestApprovedModuleOverlay(t *testing.T) {
 }
 
 func TestInheritedOutputPipeIsAnInfrastructureError(t *testing.T) {
+	for _, exit := range []string{"0", "1"} {
+		t.Run("exit"+exit, func(t *testing.T) {
+			t.Parallel()
+			h := Harness{Dir: t.TempDir(), ctx: t.Context()}
+			defer func() {
+				if recover() != "verification output pipe timed out" {
+					t.Fatal("incomplete output must abort even for a nonzero exit")
+				}
+			}()
+			_, _ = h.run("sh", "-c", "sleep 4 & exit "+exit)
+		})
+	}
+}
+
+func TestOnlyExistingFailuresCountAsBaselineEvidence(t *testing.T) {
+	t.Setenv("GOWORK", "off")
+	t.Setenv("GOTOOLCHAIN", "local")
+	t.Setenv("GOPROXY", "off")
+	t.Setenv("GOFLAGS", "-mod=vendor")
 	h := Harness{Dir: t.TempDir(), ctx: t.Context()}
-	defer func() {
-		if recover() != "verification command or output pipe timed out" {
-			t.Fatal("unclosed descendant output must abort the verification")
-		}
-	}()
-	// The shell exits successfully but the child holds the pipe past WaitDelay.
-	_, _ = h.run("sh", "-c", "sleep 4 &")
+	job := goverify.Task{Package: "./cmd/tool", AdditionalPackages: []string{"./internal/new"},
+		Files: []string{"cmd/tool/new_test.go", "internal/new/lib_test.go"}}
+	save(filepath.Join(h.Dir, "go.mod"), []byte("module example.org/tool\n\ngo 1.25.0\n"), 0600)
+	dir := filepath.Join(h.Dir, "cmd/tool")
+	must(os.MkdirAll(dir, 0700))
+	save(filepath.Join(dir, "main.go"), []byte("package main\nfunc main() {}\n"), 0600)
+	if got := h.baselineTests(job); !got.Pass {
+		t.Fatalf("candidate-only files were counted as failing tests: %+v", got)
+	}
+	save(filepath.Join(dir, "existing_test.go"), []byte("package main\nimport \"testing\"\nfunc TestOld(t *testing.T) { t.Fail() }\n"), 0600)
+	if got := h.baselineTests(job); got.Pass || got.Note != "baseline regression test failed" {
+		t.Fatal(got)
+	}
 }
 
 func TestSharedVerificationBudget(t *testing.T) {

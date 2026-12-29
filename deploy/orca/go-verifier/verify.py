@@ -110,19 +110,21 @@ def package_header(source):
     return source[:name.end()] + b"\n"
 
 
-def vendor(dest, imports=()):
+def vendor(dest, imports=(), scoped_imports=()):
     env = offline_env()
     module = json.loads(output("go", "mod", "edit", "-json", env=env, cwd=dest))
     require(all(r["New"].get("Version") for r in module.get("Replace") or []),
             "Local module replacements are outside the frozen source")
     # Verify the operator's local cache before copying dependency sources.
     subprocess.run(["go", "mod", "verify"], cwd=dest, env=env, check=True, stdout=subprocess.DEVNULL)
-    if imports:
-        # Only the operator supplies import paths. Force the offline resolver
-        # to include packages not yet imported by the frozen source.
-        seed = Path(tempfile.mkdtemp(prefix="orcaverifierimports", dir=dest))
-        (seed / "deps.go").write_text("package seed\n" + import_lines(imports))
-        subprocess.run(["go", "list", "-mod=readonly", "-deps", "./" + seed.name],
+    # Keep new importers within their approved package's visibility scope.
+    for parent, packages in [(dest, imports), *scoped_imports]:
+        if not packages:
+            continue
+        parent.mkdir(parents=True, exist_ok=True)
+        seed = Path(tempfile.mkdtemp(prefix="orcaverifierimports", dir=parent))
+        (seed / "deps.go").write_text("package seed\n" + import_lines(packages))
+        subprocess.run(["go", "list", "-mod=readonly", "-deps", "./" + seed.relative_to(dest).as_posix()],
                        cwd=dest, env=env, check=True, stdout=subprocess.DEVNULL)
     subprocess.run(["go", "mod", "vendor"], cwd=dest, env=env, check=True)
     return module
@@ -159,6 +161,7 @@ def prepare_modules(base, dest, snapshots, imports, replaced=(), files=()):
         # An old source file may still import a package removed by the new
         # graph. Omit only its old imports from dependency discovery. The
         # control and the compilation checkout both keep the original tree.
+        scoped_imports = []
         import_count = len(imports)
         seen = set()
         for spec in replaced:
@@ -169,18 +172,22 @@ def prepare_modules(base, dest, snapshots, imports, replaced=(), files=()):
             require(import_count <= 128, "Too many dependency imports")
             path = Path(name)
             require(name in files and name not in seen and not path.is_absolute() and ".." not in path.parts
-                    and path.suffix == ".go" and (root / path).is_file(),
-                    "Expected a changed Go file from the base")
+                    and path.suffix == ".go" and path.as_posix() == name,
+                    "Expected a declared changed Go file")
             seen.add(name)
             # Resolve relative to the original importer, including Go internal visibility.
             source = root / path
-            source.write_bytes(package_header(source.read_bytes()) + import_lines(approved).encode())
+            if source.is_file():
+                source.write_bytes(package_header(source.read_bytes()) + import_lines(approved).encode())
+            else:
+                require(not source.exists() and approved, "New Go files require explicit imports")
+                scoped_imports.append((source.parent, approved))
         before = module_bytes(root)
         for n, data in snapshots.items():
             require(before.get(n) != data, "Declared module file did not change")
             (root / n).write_bytes(data)
             (dest / n).write_bytes(data)
-        module = vendor(root, imports)
+        module = vendor(root, imports, scoped_imports)
         prior = json.loads(output("go", "mod", "edit", "-json", cwd=base,
                                   env=dict(os.environ, GOENV="off", GOFLAGS="", GOWORK="off", GOTOOLCHAIN="local")))
         require(module["Module"] == prior["Module"], "Cannot change the module identity")
@@ -345,7 +352,7 @@ def main():
     create.add_argument("--import", dest="imports", action="append", default=[],
                         help="Additional approved third-party import to vendor offline (repeatable)")
     create.add_argument("--replace-imports-from", action="append", default=[], metavar="FILE=IMPORT,...",
-                        help="Replace old imports with all reviewed retained/new external imports (FILE= for none)")
+                        help="Declare external imports for a changed or new file (FILE= clears old imports)")
     create.add_argument("--provider", choices=["github", "gitlab"], required=True)
     create.add_argument("--api-base-url", required=True)
     create.add_argument("--toolchain", required=True)

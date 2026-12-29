@@ -226,6 +226,11 @@ class TestOfflineSources(unittest.TestCase):
                 'package main\nimport _ "example.org/old"\nimport _ "example.com/demo/cmd/internal/keep"\nfunc main() {}\n')
             verify.prepare_modules(base, self.root / "mixed", {"go.mod": updated}, ["fmt"],
                                    [self.files[0] + "=example.com/demo/cmd/internal/keep"], self.files)
+            extra = "cmd/demo/added.go"
+            verify.prepare_modules(base, self.root / "added", {"go.mod": updated}, [],
+                                   [self.files[0] + "=", extra + "=example.com/demo/cmd/internal/keep"],
+                                   [*self.files, extra])
+        self.assertTrue((self.root / "added/vendor/example.com/demo/cmd/internal/keep/keep.go").is_file())
         self.assertTrue((self.root / "mixed/vendor/example.com/demo/cmd/internal/keep/keep.go").is_file())
         self.assertFalse((self.root / "mixed/vendor/example.org/old").exists())
 

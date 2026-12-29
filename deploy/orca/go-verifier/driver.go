@@ -43,28 +43,47 @@ func (h Harness) run(exe string, args ...string) ([]byte, error) {
 	defer cancel()
 	c := exec.CommandContext(ctx, exe, args...)
 	c.Dir = h.Dir
-	// Discard untrusted diagnostics. Only the supervisor emits criterion records.
-	c.Stderr = io.Discard
+	// An os/exec exit error takes precedence over ErrWaitDelay. Own the
+	// stdout pipe so an outstanding descendant cannot mask a drain timeout
+	// with a nonzero exit. Stderr is discarded by the nil Stderr default.
 	c.WaitDelay = 2 * time.Second
-	var b bytes.Buffer
-	c.Stdout = limited{&b}
-	err := c.Run()
-	// A supervisor timeout is not a command result, including for an oracle
-	// that expects the candidate command to return a non-zero exit status.
-	if errors.Is(err, exec.ErrWaitDelay) || (ctx.Err() != nil && h.ctx.Err() == nil) {
-		panic("verification command or output pipe timed out")
+	reader, writer, err := os.Pipe()
+	must(err)
+	defer reader.Close()
+	c.Stdout = writer
+	err = c.Start()
+	writer.Close()
+	if err != nil {
+		if h.ctx.Err() != nil {
+			return nil, h.ctx.Err()
+		}
+		panic("verification command could not start")
 	}
-	return b.Bytes(), err
+	const limit = 2 << 20
+	type output struct {
+		data []byte
+		err  error
+	}
+	done := make(chan output, 1)
+	go func() {
+		data, err := io.ReadAll(io.LimitReader(reader, limit+1))
+		reader.Close()
+		done <- output{data, err}
+	}()
+	err = c.Wait()
+	if ctx.Err() != nil && h.ctx.Err() == nil {
+		panic("verification command timed out")
+	}
+	select {
+	case out := <-done:
+		must(out.err)
+		check(len(out.data) <= limit)
+		return out.data, err
+	case <-time.After(c.WaitDelay):
+		panic("verification output pipe timed out")
+	}
 }
 
-type limited struct{ Buffer *bytes.Buffer }
-
-func (b limited) Write(p []byte) (int, error) {
-	if len(p)+b.Buffer.Len() > 2<<20 {
-		return 0, errors.New("check output exceeds limit")
-	}
-	return b.Buffer.Write(p)
-}
 func check(b bool) {
 	if !b {
 		panic("task contract could not be verified")
@@ -202,6 +221,34 @@ func (h Harness) testPackage(job goverify.Task, pkg string) Outcome {
 	}
 	return Outcome{true, fmt.Sprintf("%s built, gofmt clean, go vet and go test -count=1 passed, %d test(s) from the changed test file ran", pkg, count)}
 }
+
+// Candidate paths can be absent in the frozen checkout. Only a failing
+// test event (not a build error, missing file, or skipped test) demonstrates
+// a regression here. The operator's behavioral checks run independently.
+func (h Harness) baselineTests(job goverify.Task) Outcome {
+	for _, pkg := range job.Packages() {
+		if _, err := os.Stat(filepath.Join(h.Dir, pkg)); os.IsNotExist(err) {
+			continue
+		} else {
+			must(err)
+		}
+		out, err := h.run("go", "test", "-json", "-count=1", "-timeout=80s", pkg)
+		if err == nil {
+			continue
+		}
+		var exit *exec.ExitError
+		check(errors.As(err, &exit) && exit.ExitCode() == 1)
+		for _, line := range bytes.Split(out, []byte("\n")) {
+			var ev struct{ Action, Test string }
+			if json.Unmarshal(line, &ev) == nil && ev.Action == "fail" && ev.Test != "" {
+				return Outcome{false, "baseline regression test failed"}
+			}
+		}
+		panic("baseline tests did not complete")
+	}
+	return Outcome{true, "no failing tests in the frozen packages"}
+}
+
 func failed(job goverify.Task, note string) []Outcome {
 	list := make([]Outcome, len(job.Criterion))
 	for i := range list {
@@ -285,9 +332,15 @@ func build(ctx context.Context, job goverify.Task, baseline bool) []Outcome {
 	}
 	h := Harness{Dir: dir, Tool: filepath.Join(scratch, "tool"), ctx: ctx}
 	if _, e := h.run("go", "build", "-trimpath", "-o", h.Tool, job.Package); e != nil {
+		if baseline {
+			panic("control failed to build")
+		}
 		return failed(job, "go build failed")
 	}
 	results := h.oracle(scratch)
+	if baseline {
+		return append(results, h.baselineTests(job))
+	}
 	return append(results, h.tests(job))
 }
 
