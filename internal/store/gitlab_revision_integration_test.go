@@ -79,11 +79,53 @@ func TestBindGitLabReviewBaseRequiresCurrentClaimAndRun(t *testing.T) {
 	exec(`UPDATE review_jobs SET locked_until=now()-interval '1 second' WHERE id=$1`, job.ID)
 	reject()
 	exec(`UPDATE review_jobs SET locked_until=now()+interval '2 minutes' WHERE id=$1`, job.ID)
-	// Both run-side rejections must roll back the job-side write.
+	// A stale or cancelled run must leave both stored bases empty.
 	exec(`UPDATE review_requests SET current_run_id=NULL WHERE current_run_id=$1`, run.ID)
 	reject()
 	exec(`UPDATE review_requests SET current_run_id=$1 WHERE id=$2`, run.ID, run.RequestID)
-	exec(`UPDATE review_runs SET cancel_requested_at=now() WHERE id=$1`, run.ID)
+	t.Run("concurrent cancellation can still lock the job", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		tx, err := db.pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(context.Background()) }()
+		// Hold the run lock as cancelRun does, and wait for binding to block
+		// on it before trying the second lock. NOWAIT catches a lock inversion.
+		if _, err := tx.Exec(ctx, `UPDATE review_runs SET cancel_requested_at=now() WHERE id=$1`, run.ID); err != nil {
+			t.Fatal(err)
+		}
+		result := make(chan error, 1)
+		go func() { result <- db.BindGitLabReviewBase(ctx, *job, run.ID, worker, base) }()
+		for {
+			var blocked bool
+			err := db.pool.QueryRow(ctx, `SELECT EXISTS (
+				SELECT 1 FROM pg_stat_activity WHERE datname=current_database()
+				AND $1::int=ANY(pg_blocking_pids(pid)))`, int32(tx.Conn().PgConn().PID())).Scan(&blocked)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if blocked {
+				break
+			}
+			select {
+			case err := <-result:
+				t.Fatalf("binding did not wait for cancellation: %v", err)
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+		if _, err := tx.Exec(ctx, `SELECT id FROM review_jobs WHERE id=$1 FOR UPDATE NOWAIT`, job.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-result; !errors.Is(err, ErrJobClaimLost) {
+			t.Fatalf("concurrent cancellation: %v", err)
+		}
+	})
+	assertBase("")
 	reject()
 	exec(`UPDATE review_runs SET cancel_requested_at=NULL WHERE id=$1`, run.ID)
 	if err := db.BindGitLabReviewBase(ctx, *job, run.ID, worker, base); err != nil {
