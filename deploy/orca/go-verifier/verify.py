@@ -115,6 +115,36 @@ def offline_env(pinned):
     return env
 
 
+def cleanup_timed_out_probe(cid):
+    try:
+        match = re.fullmatch(rb"([a-f0-9]{64})\n?", cid.read_bytes()) if cid.is_file() else None
+    except OSError:
+        match = None
+    require(match, "Toolchain probe timed out and could not confirm cleanup without a valid container ID")
+    container = match[1].decode("ascii")
+    try:
+        removal = subprocess.run(["docker", "rm", "--force", container], timeout=15,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if removal.returncode == 0:
+            return
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    # --rm may have won the race. Only a successful, empty listing confirms absence.
+    try:
+        listing = subprocess.run(["docker", "container", "ls", "-a", "--no-trunc", "--quiet",
+                                  "--filter", f"id={container}"], timeout=15,
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        if listing.returncode == 0:
+            if listing.stdout == b"":
+                return
+            if listing.stdout.splitlines() == [match[1]]:
+                raise SystemExit(f"Toolchain probe timed out and failed to remove container {container}")
+    except (OSError, subprocess.SubprocessError):
+        pass
+    raise SystemExit(f"Toolchain probe timed out and could not confirm cleanup of container {container}")
+
+
 def probe_toolchain(image, stage, fields):
     # Match the Dockerfile's first build step, including resets of inherited image ENV.
     settings = ["HOME=/tmp", "GOENV=off", "GOTOOLCHAIN=local", "GOPROXY=off", "GOSUMDB=off",
@@ -130,10 +160,7 @@ def probe_toolchain(image, stage, fields):
         return output(*cmd, timeout=30)
     except subprocess.TimeoutExpired:
         # Killing the Docker client alone may leave the container running.
-        container = cid.read_text().strip() if cid.is_file() else ""
-        if re.fullmatch("[a-f0-9]{64}", container):
-            subprocess.run(["docker", "rm", "--force", container], timeout=15,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        cleanup_timed_out_probe(cid)
         raise
 
 

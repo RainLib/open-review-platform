@@ -353,6 +353,51 @@ class TestOfflineSources(unittest.TestCase):
             "--pids-limit=64", "--memory=256m", "--cpus=1", "--tmpfs=/tmp:rw,nosuid,size=67108864",
             "--workdir=/tmp", *(f"--env={k}={v}" for k, v in settings.items())])
 
+    def test_probe_timeout_cleanup(self):
+        container = "ab12" * 16
+        (self.root / "probe.id").write_text(container + "\n")
+        removed = subprocess.CompletedProcess([], 0)
+        failed = subprocess.CompletedProcess([], 1, b"", b"untrusted")
+        absent = subprocess.CompletedProcess([], 0, b"")
+        present = subprocess.CompletedProcess([], 0, (container + "\n").encode())
+        timeout = subprocess.TimeoutExpired("docker", 15)
+        denied = OSError("untrusted")
+        original = "Cannot verify toolchain CPU settings for amd64"
+        remains = f"Toolchain probe timed out and failed to remove container {container}"
+        unknown = f"Toolchain probe timed out and could not confirm cleanup of container {container}"
+        for replies, message in (
+                ([removed], original), ([failed, absent], original), ([failed, present], remains),
+                ([timeout, absent], original), ([denied, present], remains),
+                ([failed, failed], unknown), ([failed, timeout], unknown), ([failed, denied], unknown),
+                ([failed, subprocess.CompletedProcess([], 0, b"untrusted")], unknown)):
+            probe_timeout = subprocess.TimeoutExpired("docker", 30)
+            with self.subTest(replies=replies), patch.object(verify, "output", side_effect=probe_timeout), \
+                    patch.object(subprocess, "run", side_effect=replies) as run:
+                with self.assertRaises(SystemExit) as error:
+                    verify.align_cpu(self.env, IMAGE_ID, self.root)
+                self.assertEqual(str(error.exception), message)
+                if message == original:
+                    self.assertIs(error.exception.__cause__, probe_timeout)
+                self.assertEqual(run.call_count, len(replies))
+                run.assert_any_call(["docker", "rm", "--force", container], timeout=15,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if len(replies) == 2:
+                    run.assert_called_with(["docker", "container", "ls", "-a", "--no-trunc", "--quiet",
+                                            "--filter", f"id={container}"], timeout=15,
+                                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def test_probe_timeout_without_valid_container_id(self):
+        for raw in (None, b"", b"a" * 63, b"a" * 65, b"A" * 64, b"\xff", b"a" * 64 + b"\nuntrusted"):
+            if raw is not None:
+                (self.root / "probe.id").write_bytes(raw)
+            with self.subTest(raw=raw), patch.object(subprocess, "run") as run, \
+                    patch.object(verify, "output", side_effect=subprocess.TimeoutExpired("docker", 30)):
+                with self.assertRaises(SystemExit) as error:
+                    verify.align_cpu(self.env, IMAGE_ID, self.root)
+                run.assert_not_called()
+                self.assertEqual(str(error.exception),
+                                 "Toolchain probe timed out and could not confirm cleanup without a valid container ID")
+
     def build_args(self, reviewed=None, name=None):
         files = [*self.files, "go.mod", "go.sum"] if reviewed else self.files
         task = dict(self.task, files=files, package="./cmd/demo", repository="team/demo", criterion=["Check tool"])
