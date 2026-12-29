@@ -14,6 +14,24 @@ ROOT = Path(__file__).resolve().parent
 IMAGE = r"sha256:[a-f0-9]{64}"
 COMMIT = r"[a-f0-9]{40}"
 LABEL = "org.opencontainers.image.revision"
+CPU_KEYS = {
+    "386": "GO386", "amd64": "GOAMD64", "arm": "GOARM", "arm64": "GOARM64",
+    "mips": "GOMIPS", "mipsle": "GOMIPS", "mips64": "GOMIPS64", "mips64le": "GOMIPS64",
+    "ppc64": "GOPPC64", "ppc64le": "GOPPC64", "riscv64": "GORISCV64", "wasm": "GOWASM",
+    "loong64": None, "s390x": None,
+}
+CPU_VALUES = {
+    "GO386": r"sse2|softfloat",
+    "GOAMD64": r"v[1-4]",
+    "GOARM": r"[5-7](?:,(?:soft|hard)float)?",
+    "GOARM64": r"v(?:8\.[0-9]|9\.[0-5])(?:,lse(?:,crypto)?|,crypto(?:,lse)?)?",
+    "GOMIPS": r"(?:soft|hard)float",
+    "GOMIPS64": r"(?:soft|hard)float",
+    "GOPPC64": r"power(?:8|9|10)",
+    "GORISCV64": r"rva(?:20|22|23)u64",
+    "GOWASM": r"(?:satconv(?:,signext)?|signext(?:,satconv)?)?",
+}
+FEATURE_KEYS = (*CPU_VALUES, "GOEXPERIMENT")
 
 
 def require(condition, reason):
@@ -48,7 +66,7 @@ def write_profile(path, entry):
         f.write(encoded({"version": 1, "entries": [entry]}) + b"\n")
 
 
-def export_base(repo, base, dest):
+def export_base(env, repo, base, dest):
     # Copy regular Git blobs by object ID. Ignore working-tree contents,
     # archive attributes, local checkout filters and untracked files.
     listing = git(repo, "ls-tree", "-rz", base, "--", "go.mod", "go.sum", "cmd", "internal", "pkg")
@@ -74,7 +92,7 @@ def export_base(repo, base, dest):
         proc.stdin.close()
         require(proc.wait() == 0, "Base export failed")
     manifests = module_bytes(dest)
-    vendor(dest)
+    vendor(env, dest)
     require(module_bytes(dest) == manifests, "Vendoring changed the frozen base")
 
 
@@ -82,9 +100,97 @@ def module_bytes(root):
     return {n: (root / n).read_bytes() for n in ("go.mod", "go.sum") if (root / n).is_file()}
 
 
-def offline_env():
-    return dict(os.environ, GOENV="off", GOFLAGS="", GOWORK="off", GOPROXY="off",
-                GOSUMDB="off", GONOPROXY="none", GOTOOLCHAIN="local", GOVCS="*:off")
+def offline_env(pinned):
+    goos, goarch = pinned.get("Os"), pinned.get("Architecture")
+    require(all(isinstance(s, str) and re.fullmatch("[a-z0-9]+", s) for s in (goos, goarch)),
+            "Missing or invalid toolchain image Os or Architecture")
+    env = dict(os.environ, GOENV="off", GOFLAGS="", GOWORK="off", GOPROXY="off",
+               GOSUMDB="off", GONOPROXY="none", GOTOOLCHAIN="local", GOVCS="*:off",
+               GOOS=goos, GOARCH=goarch, CGO_ENABLED="0")
+    # Ignore host overrides even during target validation.
+    for key in FEATURE_KEYS:
+        env.pop(key, None)
+    targets = output("go", "tool", "dist", "list", env=env).decode().splitlines()
+    require(f"{goos}/{goarch}" in targets, "Unsupported toolchain image Os/Architecture")
+    return env
+
+
+def cleanup_timed_out_probe(cid):
+    try:
+        match = re.fullmatch(rb"([a-f0-9]{64})\n?", cid.read_bytes()) if cid.is_file() else None
+    except OSError:
+        match = None
+    require(match, "Toolchain probe timed out and could not confirm cleanup without a valid container ID")
+    container = match[1].decode("ascii")
+    try:
+        removal = subprocess.run(["docker", "rm", "--force", container], timeout=15,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if removal.returncode == 0:
+            return
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    # --rm may have won the race. Only a successful, empty listing confirms absence.
+    try:
+        listing = subprocess.run(["docker", "container", "ls", "-a", "--no-trunc", "--quiet",
+                                  "--filter", f"id={container}"], timeout=15,
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        if listing.returncode == 0:
+            if listing.stdout == b"":
+                return
+            if listing.stdout.splitlines() == [match[1]]:
+                raise SystemExit(f"Toolchain probe timed out and failed to remove container {container}")
+    except (OSError, subprocess.SubprocessError):
+        pass
+    raise SystemExit(f"Toolchain probe timed out and could not confirm cleanup of container {container}")
+
+
+def probe_toolchain(image, stage, fields):
+    # Match the Dockerfile's first build step, including resets of inherited image ENV.
+    settings = ["HOME=/tmp", "GOENV=off", "GOTOOLCHAIN=local", "GOPROXY=off", "GOSUMDB=off",
+                "GOWORK=off", "CGO_ENABLED=0", "GOMAXPROCS=2", "GOOS=", "GOARCH=", "GOFLAGS="]
+    settings.extend(key + "=" for key in FEATURE_KEYS)
+    cid = stage / "probe.id"
+    cmd = ["docker", "run", "--pull=never", "--rm", "--cidfile", cid, "--network=none", "--read-only",
+           "--cap-drop=ALL", "--user=10002:10002", "--security-opt=no-new-privileges:true",
+           "--pids-limit=64", "--memory=256m", "--cpus=1", "--tmpfs=/tmp:rw,nosuid,size=67108864",
+           "--workdir=/tmp", *("--env=" + setting for setting in settings),
+           "--entrypoint", "go", image, "env", *fields]
+    try:
+        return output(*cmd, timeout=30)
+    except subprocess.TimeoutExpired:
+        # Killing the Docker client alone may leave the container running.
+        cleanup_timed_out_probe(cid)
+        raise
+
+
+def align_cpu(env, image, stage):
+    arch = env["GOARCH"]
+    require(arch in CPU_KEYS, "Unknown toolchain CPU selector")
+    key = CPU_KEYS[arch]
+    target = [env["GOOS"], arch]
+    fields = ["GOOS", "GOARCH"] + ([key] if key else [])
+
+    def cpu_value(raw):
+        # Positional output only. No environment names come from the image.
+        values = raw.decode("ascii").split("\n")
+        require(len(values) == len(fields) + 1 and values[-1] == "", "Invalid toolchain probe output")
+        require(values[:2] == target, "Native Go target differs from toolchain image")
+        if key:
+            require(re.fullmatch(CPU_VALUES[key], values[2]), f"Invalid toolchain {key}")
+            return values[2]
+
+    def local_value(settings):
+        return cpu_value(output("go", "env", *fields, cwd=stage, env=settings, timeout=15))
+
+    try:
+        native = cpu_value(probe_toolchain(image, stage, fields))
+        if key and local_value(env) != native:
+            env = {**env, key: native}
+            require(local_value(env) == native, f"Local Go cannot match toolchain {key}")
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError) as exc:
+        raise SystemExit(f"Cannot verify toolchain CPU settings for {arch}") from exc
+    return env
 
 
 def import_lines(imports):
@@ -110,8 +216,7 @@ def package_header(source):
     return source[:name.end()] + b"\n"
 
 
-def vendor(dest, imports=(), scoped_imports=()):
-    env = offline_env()
+def vendor(env, dest, imports=(), scoped_imports=()):
     module = json.loads(output("go", "mod", "edit", "-json", env=env, cwd=dest))
     require(all(r["New"].get("Version") for r in module.get("Replace") or []),
             "Local module replacements are outside the frozen source")
@@ -149,7 +254,7 @@ def bind_modules(task, directory, imports):
     return snapshots
 
 
-def prepare_modules(base, dest, snapshots, imports, replaced=(), files=()):
+def prepare_modules(env, base, dest, snapshots, imports, replaced=(), files=()):
     dest.mkdir()
     (dest / ".keep").touch()
     if not snapshots:
@@ -189,9 +294,8 @@ def prepare_modules(base, dest, snapshots, imports, replaced=(), files=()):
             require(before.get(n) != data, "Declared module file did not change")
             (root / n).write_bytes(data)
             (dest / n).write_bytes(data)
-        module = vendor(root, imports, scoped_imports)
-        prior = json.loads(output("go", "mod", "edit", "-json", cwd=base,
-                                  env=dict(os.environ, GOENV="off", GOFLAGS="", GOWORK="off", GOTOOLCHAIN="local")))
+        module = vendor(env, root, imports, scoped_imports)
+        prior = json.loads(output("go", "mod", "edit", "-json", cwd=base, env=env))
         require(module["Module"] == prior["Module"], "Cannot change the module identity")
         require(module_bytes(root) == {**before, **snapshots}, "Incomplete module snapshot")
         tree = root / "vendor"
@@ -219,16 +323,18 @@ def build(args, stage):
             "Use an explicit local toolchain tag")
     pinned = image_info(args.toolchain)
     require(pinned["Id"] == args.toolchain_id, "Unexpected local toolchain")
+    env = offline_env(pinned)
     entry = dict(provider=args.provider, api_base_url=args.api_base_url, repository=task["repository"],
                  image_id=args.toolchain_id, argv=["/verify-go"], criterion_report_required=True,
                  timeout_seconds=300, go_task=task)
     # Use the platform validator before using any task fields in git or Docker.
     write_profile(stage / "validation.json", entry)
     digest(args.cli, stage / "validation.json")
+    env = align_cpu(env, args.toolchain_id, stage)
     context = stage / "build"
     context.mkdir()
-    export_base(args.repo, task["base"], context / "base")
-    prepare_modules(context / "base", context / "modules", snapshots, args.imports,
+    export_base(env, args.repo, task["base"], context / "base")
+    prepare_modules(env, context / "base", context / "modules", snapshots, args.imports,
                     args.replace_imports_from, task["files"])
     schema = ROOT / "task.go"
     if not schema.exists():

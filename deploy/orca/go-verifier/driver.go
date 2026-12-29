@@ -244,7 +244,9 @@ func completedTestFailure(out []byte) bool {
 		}
 		switch ev.Action {
 		case "output":
-			if strings.HasPrefix(ev.Output, "panic:") || strings.HasPrefix(ev.Output, "fatal error:") {
+			// A test can print captured diagnostics before the suite finishes.
+			// A crash in TestMain after m.Run still invalidates its FAIL summary.
+			if summary && (strings.HasPrefix(ev.Output, "panic:") || strings.HasPrefix(ev.Output, "fatal error:")) {
 				return false
 			}
 			if ev.Test == "" && ev.Output == "FAIL\n" {

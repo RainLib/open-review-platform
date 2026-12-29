@@ -222,6 +222,18 @@ func TestOnlyExistingFailuresCountAsBaselineEvidence(t *testing.T) {
 	if got := h.baselineTests(job); !got.Pass {
 		t.Fatalf("directory without buildable files counted as a failure: %+v", got)
 	}
+	for _, diagnostic := range []string{"panic: sample", "fatal error: sample"} {
+		t.Run(diagnostic, func(t *testing.T) {
+			src := fmt.Sprintf(`package main
+import ("fmt"; "testing")
+func TestOld(t *testing.T) { fmt.Println(%q); t.Fail() }
+`, diagnostic)
+			save(filepath.Join(dir, "existing_test.go"), []byte(src), 0600)
+			if got := h.baselineTests(job); got.Pass || got.Note != "baseline regression test failed" {
+				t.Fatal(got)
+			}
+		})
+	}
 	save(filepath.Join(dir, "existing_test.go"), []byte("package main\nimport \"testing\"\nfunc TestOld(t *testing.T) { t.Fail() }\n"), 0600)
 	if got := h.baselineTests(job); got.Pass || got.Note != "baseline regression test failed" {
 		t.Fatal(got)
@@ -235,9 +247,21 @@ func TestOnlyExistingFailuresCountAsBaselineEvidence(t *testing.T) {
 		}()
 		h.baselineTests(job)
 	}
-	save(filepath.Join(dir, "second_test.go"), []byte("package main\nimport \"testing\"\nfunc TestSecond(t *testing.T){ panic(\"aborted\") }\n"), 0600)
-	t.Run("panic after assertion", expectIncomplete)
-	must(os.Remove(filepath.Join(dir, "second_test.go")))
+	second := filepath.Join(dir, "second_test.go")
+	for _, tc := range []struct{ name, src string }{
+		{"panic after assertion", `func TestSecond(t *testing.T) { panic("aborted") }`},
+		{"panic after suite summary", `func TestMain(m *testing.M) { m.Run(); panic("aborted") }`},
+		{"unexpected exit after assertion", "import \"os\"\nfunc TestSecond(t *testing.T) { os.Exit(2) }"},
+	} {
+		save(second, []byte("package main\nimport \"testing\"\n"+tc.src+"\n"), 0600)
+		t.Run(tc.name, expectIncomplete)
+	}
+	save(second, []byte("package main\nimport \"testing\"\nfunc TestSecond(t *testing.T){ select {} }\n"), 0600)
+	out, err := h.run("go", "test", "-json", "-count=1", "-timeout=100ms", job.Package)
+	if err == nil || !strings.Contains(string(out), "test timed out") || completedTestFailure(out) {
+		t.Fatalf("expected an interrupted suite on timeout: %v\n%s", err, out)
+	}
+	must(os.Remove(second))
 	save(filepath.Join(extra, "broken.go"), []byte("package other\nvar x = undefinedSymbol\n"), 0600)
 	t.Run("build error after failed package", expectIncomplete)
 }
@@ -253,7 +277,9 @@ func TestIncompleteTestStream(t *testing.T) {
 	if !completedTestFailure([]byte(prefix + summary + end)) {
 		t.Fatal("complete failure rejected")
 	}
-	for _, tail := range []string{timeout + end, timeout + summary + end, summary, end, summary + end + end} {
+	for _, tail := range []string{timeout + end, timeout + summary + end, summary, end, summary + end + end,
+		summary + strings.Replace(end, `"p"`, `"other"`, 1),
+		summary + strings.Replace(end, `"fail"`, `"fail","FailedBuild":"p"`, 1)} {
 		if completedTestFailure([]byte(prefix + tail)) {
 			t.Fatal("partial or interrupted test stream accepted")
 		}
